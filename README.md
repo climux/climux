@@ -156,9 +156,11 @@ Search is not supported.
 Mouse reporting is enabled while attached (SGR encoding, restored on exit).
 Click focuses a pane; the wheel scrolls copy mode, entering it when the pane
 app does not use the mouse; drag selects in copy mode, double-click selects a
-word, and `y` yanks. When the pane app enables mouse tracking (vim, htop, ...)
-events are forwarded to it in the encoding it asked for; hold `Shift` to select
-locally instead. Middle-click paste is not implemented.
+word, and `y` yanks. A left-press on the session name in the status row opens a
+session picker (select to switch sessions). When the pane app enables mouse
+tracking (vim, htop, ...) events are forwarded to it in the encoding it asked
+for; hold `Shift` to select locally instead. Middle-click paste is not
+implemented.
 
 ## Pane shell
 

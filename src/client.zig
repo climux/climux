@@ -165,6 +165,30 @@ fn copyExternal(io: std.Io, text: []const u8) void {
     }
 }
 
+fn queryCommand(alloc: std.mem.Allocator, sock_path: []const u8, cmd: protocol.CmdKind, name: []const u8) ![]u8 {
+    try ensureServer(alloc, sock_path);
+    const fd = try pty.connectUnix(sock_path);
+    defer pty.closeFd(fd);
+    try sendHello(alloc, fd, .{ .mode = .command, .cmd = cmd, .cols = 0, .rows = 0, .name = name });
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(alloc);
+    var tmp: [8192]u8 = undefined;
+    while (true) {
+        if (try protocol.parseFrame(buf.items)) |f| {
+            switch (f.tag) {
+                .result => return try alloc.dupe(u8, f.payload),
+                .err => return error.CommandFailed,
+                else => {},
+            }
+            try buf.replaceRange(alloc, 0, f.consumed, &.{});
+            continue;
+        }
+        const n = pty.readFd(fd, &tmp) catch return error.CommandFailed;
+        if (n == 0) return error.CommandFailed;
+        try buf.appendSlice(alloc, tmp[0..n]);
+    }
+}
+
 /// One-shot command (session new/list/kill, server kill). Returns process exit code.
 pub fn runCommand(alloc: std.mem.Allocator, sock_path: []const u8, cmd: protocol.CmdKind, name: []const u8) !u8 {
     try ensureServer(alloc, sock_path);
@@ -556,6 +580,251 @@ test "parseMouseAt parses SGR, X10 and rejects non-mouse" {
     try std.testing.expect(parseMouseAt("ab") == null);
 }
 
+// ---- popup menu (docs/plans/popup-menu.md) ----
+
+const Rect = struct { x: u16, y: u16, w: u16, h: u16 };
+
+const MenuItem = struct {
+    label: []const u8,
+    action: ?protocol.Action = null,
+    detach: bool = false,
+};
+
+const Menu = struct {
+    items: []const MenuItem,
+    selected: usize = 0,
+    x: u16,
+    y: u16,
+};
+
+const menu_items = [_]MenuItem{
+    .{ .label = "Split vertical", .action = .split_vertical },
+    .{ .label = "Split horizontal", .action = .split_horizontal },
+    .{ .label = "New window", .action = .new_window },
+    .{ .label = "Next window", .action = .next_window },
+    .{ .label = "Previous window", .action = .prev_window },
+    .{ .label = "Zoom", .action = .zoom_toggle },
+    .{ .label = "Copy mode", .action = .copy_mode },
+    .{ .label = "Kill pane", .action = .kill_pane },
+    .{ .label = "Kill window", .action = .kill_window },
+    .{ .label = "Detach", .action = null, .detach = true },
+};
+
+/// Pure menu geometry: the box is sized to the longest label + 2 for the
+/// borders and item count + 2 for the top/bottom borders, then clamped
+/// fully inside 0..cols x 0..(rows+1) (the status row is a valid menu area).
+fn menuLayout(m: Menu, cols: u16, rows: u16) Rect {
+    if (m.items.len == 0) return .{ .x = 0, .y = 0, .w = 0, .h = 0 };
+    var max_len: usize = 0;
+    for (m.items) |it| {
+        if (it.label.len > max_len) max_len = it.label.len;
+    }
+    const natural_w: usize = max_len + 2;
+    const natural_h: usize = m.items.len + 2;
+    const total_rows: u16 = rows + 1;
+    const w: u16 = @intCast(@min(natural_w, @as(usize, cols)));
+    const h: u16 = @intCast(@min(natural_h, @as(usize, total_rows)));
+    const x: u16 = if (w > 0) @intCast(@min(m.x, cols - w)) else 0;
+    const y: u16 = if (h > 0) @intCast(@min(m.y, total_rows - h)) else 0;
+    return .{ .x = x, .y = y, .w = w, .h = h };
+}
+
+fn drawMenu(out: *std.ArrayList(u8), alloc: std.mem.Allocator, m: *const Menu, rect: Rect) !void {
+    if (rect.w < 2 or rect.h < 2 or m.items.len == 0) return;
+    var cup: [32]u8 = undefined;
+    const inner: usize = @as(usize, rect.w) - 2;
+    var s = std.fmt.bufPrint(&cup, "\x1b[{d};{d}H", .{ rect.y + 1, rect.x + 1 }) catch return;
+    try out.appendSlice(alloc, s);
+    try out.appendSlice(alloc, "\x1b[0m┌");
+    for (0..inner) |_| try out.appendSlice(alloc, "─");
+    try out.appendSlice(alloc, "┐");
+    const max_rows: usize = @min(@as(usize, rect.h) - 2, m.items.len);
+    var i: usize = 0;
+    while (i < max_rows) : (i += 1) {
+        s = std.fmt.bufPrint(&cup, "\x1b[{d};{d}H", .{ rect.y + 1 + @as(u16, @intCast(i + 1)), rect.x + 1 }) catch continue;
+        try out.appendSlice(alloc, s);
+        try out.appendSlice(alloc, "\x1b[0m│");
+        const sel = i == m.selected;
+        if (sel) try out.appendSlice(alloc, "\x1b[0;7m");
+        const label = m.items[i].label;
+        const n: usize = @min(label.len, inner);
+        try out.appendSlice(alloc, label[0..n]);
+        for (n..inner) |_| try out.append(alloc, ' ');
+        if (sel) try out.appendSlice(alloc, "\x1b[0m");
+        try out.appendSlice(alloc, "│");
+    }
+    const bottom_row: u16 = rect.y + 1 + @as(u16, @intCast(max_rows + 1));
+    s = std.fmt.bufPrint(&cup, "\x1b[{d};{d}H", .{ bottom_row, rect.x + 1 }) catch return;
+    try out.appendSlice(alloc, s);
+    try out.appendSlice(alloc, "\x1b[0m└");
+    for (0..inner) |_| try out.appendSlice(alloc, "─");
+    try out.appendSlice(alloc, "┘\x1b[0m");
+}
+
+const MenuCmd = enum { up, down, activate, cancel };
+
+const MenuInput = struct {
+    state: enum { normal, esc, csi, ss3 } = .normal,
+    param: u32 = 0,
+
+    fn feed(self: *MenuInput, b: u8) ?MenuCmd {
+        switch (self.state) {
+            .normal => switch (b) {
+                'j' => return .down,
+                'k' => return .up,
+                '\r', '\n' => return .activate,
+                'q' => return .cancel,
+                0x1b => {
+                    self.state = .esc;
+                    return null;
+                },
+                else => return null,
+            },
+            .esc => {
+                self.state = .normal;
+                self.param = 0;
+                switch (b) {
+                    '[' => self.state = .csi,
+                    'O' => self.state = .ss3,
+                    else => return .cancel,
+                }
+                return null;
+            },
+            .csi => {
+                if (b >= 0x40 and b <= 0x7e) {
+                    self.state = .normal;
+                    self.param = 0;
+                    return switch (b) {
+                        'A' => .up,
+                        'B' => .down,
+                        else => null,
+                    };
+                }
+                if (b >= '0' and b <= '9') self.param = self.param * 10 + (b - '0');
+                return null;
+            },
+            .ss3 => {
+                self.state = .normal;
+                return switch (b) {
+                    'A' => .up,
+                    'B' => .down,
+                    else => null,
+                };
+            },
+        }
+    }
+
+    fn flush(self: *MenuInput) ?MenuCmd {
+        if (self.state != .esc) return null;
+        self.state = .normal;
+        return .cancel;
+    }
+};
+
+const MenuResolve = union(enum) {
+    action: protocol.Action,
+    detach,
+};
+
+fn resolveMenuItem(m: *const Menu, idx: usize) ?MenuResolve {
+    if (idx >= m.items.len) return null;
+    const item = m.items[idx];
+    if (item.action) |a| return .{ .action = a };
+    return .{ .detach = {} };
+}
+
+test "menuLayout clamps anchor and size" {
+    const m = Menu{ .items = &menu_items, .x = 0, .y = 0 };
+    const r0 = menuLayout(m, 80, 24);
+    try std.testing.expectEqual(@as(u16, 0), r0.x);
+    try std.testing.expectEqual(@as(u16, 0), r0.y);
+    // width = longest label + 2 borders, height = items + 2 borders
+    try std.testing.expectEqual(@as(u16, 18), r0.w); // "Split horizontal" = 16
+    try std.testing.expectEqual(@as(u16, 12), r0.h); // 10 items + 2
+
+    // anchor bottom-right clamps fully inside cols x (rows+1)
+    const m2 = Menu{ .items = &menu_items, .x = 200, .y = 200 };
+    const r2 = menuLayout(m2, 80, 24);
+    try std.testing.expectEqual(@as(u16, 62), r2.x); // 80-18
+    try std.testing.expectEqual(@as(u16, 13), r2.y); // 25-12
+
+    // terminal narrower than box clamps width/position
+    const r3 = menuLayout(m2, 10, 5);
+    try std.testing.expectEqual(@as(u16, 10), r3.w);
+    try std.testing.expectEqual(@as(u16, 6), r3.h); // rows+1 = 6
+    try std.testing.expectEqual(@as(u16, 0), r3.x);
+    try std.testing.expectEqual(@as(u16, 0), r3.y);
+
+    // zero items => zero rect
+    const empty = Menu{ .items = &.{}, .x = 5, .y = 5 };
+    const r4 = menuLayout(empty, 80, 24);
+    try std.testing.expectEqual(@as(u16, 0), r4.w);
+    try std.testing.expectEqual(@as(u16, 0), r4.h);
+}
+
+test "MenuInput maps keys and ESC forms" {
+    var mi = MenuInput{};
+    try std.testing.expectEqual(MenuCmd.down, mi.feed('j').?);
+    try std.testing.expectEqual(MenuCmd.up, mi.feed('k').?);
+    try std.testing.expectEqual(MenuCmd.activate, mi.feed('\r').?);
+    try std.testing.expectEqual(MenuCmd.activate, mi.feed('\n').?);
+    try std.testing.expectEqual(MenuCmd.cancel, mi.feed('q').?);
+    // arrows
+    try std.testing.expect(mi.feed(0x1b) == null);
+    try std.testing.expect(mi.feed('[') == null);
+    try std.testing.expectEqual(MenuCmd.up, mi.feed('A').?);
+    try std.testing.expect(mi.feed(0x1b) == null);
+    try std.testing.expect(mi.feed('[') == null);
+    try std.testing.expectEqual(MenuCmd.down, mi.feed('B').?);
+    // SS3 arrows
+    try std.testing.expect(mi.feed(0x1b) == null);
+    try std.testing.expect(mi.feed('O') == null);
+    try std.testing.expectEqual(MenuCmd.up, mi.feed('A').?);
+    // lone ESC resolves to cancel on flush
+    var mi2 = MenuInput{};
+    try std.testing.expect(mi2.feed(0x1b) == null);
+    try std.testing.expectEqual(MenuCmd.cancel, mi2.flush().?);
+    // ESC followed by unknown => cancel
+    var mi3 = MenuInput{};
+    _ = mi3.feed(0x1b);
+    try std.testing.expectEqual(MenuCmd.cancel, mi3.feed('x').?);
+    // unknown key
+    try std.testing.expect(mi.feed('z') == null);
+}
+
+test "drawMenu renders bordered box with selection" {
+    const a = std.testing.allocator;
+    const items = [_]MenuItem{ .{ .label = "One" }, .{ .label = "Two" } };
+    const m = Menu{ .items = &items, .selected = 1, .x = 0, .y = 0 };
+    const rect = menuLayout(m, 20, 10);
+    var out = std.ArrayList(u8).empty;
+    defer out.deinit(a);
+    try drawMenu(&out, a, &m, rect);
+    // positioned at 1;1
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "\x1b[1;1H") != null);
+    // borders
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "┌") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "┘") != null);
+    // selected row has reverse video and label
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "\x1b[0;7mTwo") != null);
+    // unselected row has label without reverse immediately before it
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "│One") != null);
+}
+
+test "resolveMenuItem maps detach and actions" {
+    const detach = resolveMenuItem(&Menu{ .items = &menu_items, .selected = 0, .x = 0, .y = 0 }, 9).?;
+    switch (detach) {
+        .detach => {},
+        .action => return error.TestUnexpectedResult,
+    }
+    const act = resolveMenuItem(&Menu{ .items = &menu_items, .selected = 0, .x = 0, .y = 0 }, 0).?;
+    switch (act) {
+        .action => |a| try std.testing.expectEqual(protocol.Action.split_vertical, a),
+        .detach => return error.TestUnexpectedResult,
+    }
+    try std.testing.expect(resolveMenuItem(&Menu{ .items = &menu_items, .selected = 0, .x = 0, .y = 0 }, 99) == null);
+}
+
 const Client = struct {
     alloc: std.mem.Allocator,
     panes: std.ArrayList(PaneState) = .empty,
@@ -571,6 +840,64 @@ const Client = struct {
     motion_on: bool = false, // outer terminal any-motion (1003) reporting state
     got_snapshot: bool = false,
     early_err: ?[]u8 = null,
+    menu: ?Menu = null,
+    menu_input: MenuInput = .{},
+    menu_kind: enum { none, actions, sessions } = .none,
+    menu_owned_items: std.ArrayList(MenuItem) = .empty,
+    menu_owned_labels: std.ArrayList([]u8) = .empty,
+
+    fn menuRect(self: *const Client) ?Rect {
+        const m = self.menu orelse return null;
+        return menuLayout(m, self.cols, self.rows);
+    }
+
+    fn clearMenu(self: *Client) void {
+        for (self.menu_owned_labels.items) |s| self.alloc.free(s);
+        self.menu_owned_labels.clearRetainingCapacity();
+        self.menu_owned_items.clearRetainingCapacity();
+        self.menu = null;
+        self.menu_input = .{};
+        self.menu_kind = .none;
+    }
+
+    fn openSessionMenu(self: *Client, sock_path: []const u8, anchor_x: u16, anchor_y: u16) !void {
+        self.clearMenu();
+        const raw = queryCommand(self.alloc, sock_path, .list_sessions, "") catch return;
+        defer self.alloc.free(raw);
+        var it = std.mem.splitScalar(u8, raw, '\n');
+        while (it.next()) |line| {
+            if (line.len == 0) continue;
+            // format: "name: N windows"
+            const colon = std.mem.indexOf(u8, line, ":") orelse line.len;
+            const name = line[0..colon];
+            if (name.len == 0) continue;
+            const dup = try self.alloc.dupe(u8, name);
+            try self.menu_owned_labels.append(self.alloc, dup);
+        }
+        if (self.menu_owned_labels.items.len == 0) return;
+        for (self.menu_owned_labels.items) |name| {
+            try self.menu_owned_items.append(self.alloc, .{ .label = name });
+        }
+        // select current session if present
+        var sel: usize = 0;
+        for (self.menu_owned_labels.items, 0..) |name, i| {
+            if (std.mem.eql(u8, name, self.name)) { sel = i; break; }
+        }
+        self.menu = .{ .items = self.menu_owned_items.items, .selected = sel, .x = anchor_x, .y = anchor_y };
+        self.menu_input = .{};
+        self.menu_kind = .sessions;
+    }
+
+    fn menuItemAt(self: *const Client, x: u16, y: u16) ?usize {
+        const rect = self.menuRect() orelse return null;
+        if (rect.w < 2 or rect.h < 2) return null;
+        if (x < rect.x + 1 or x + 1 >= rect.x + rect.w) return null;
+        if (y < rect.y + 1) return null;
+        const row: usize = y - (rect.y + 1);
+        const max_rows: usize = @min(@as(usize, rect.h) - 2, self.menu.?.items.len);
+        if (row >= max_rows) return null;
+        return row;
+    }
 
     fn activePane(self: *Client) ?PaneState {
         for (self.panes.items) |p| if (p.active) return p;
@@ -647,7 +974,12 @@ const Client = struct {
         try out.appendSlice(self.alloc, text);
         for (text.len..self.cols) |_| try out.append(self.alloc, ' ');
         try out.appendSlice(self.alloc, "\x1b[0m");
-        if (self.activePane()) |ap| try cursorSeq(&out, self.alloc, ap);
+        if (self.menu) |*m| {
+            const rect = menuLayout(m.*, self.cols, self.rows);
+            try drawMenu(&out, self.alloc, m, rect);
+        } else if (self.activePane()) |ap| {
+            try cursorSeq(&out, self.alloc, ap);
+        }
         try pty.writeAllRaw(1, out.items);
     }
     fn drawPane(self: *Client, id: u32) !void {
@@ -712,7 +1044,8 @@ fn termSize() struct { cols: u16, rows: u16 } {
     return .{ .cols = 80, .rows = 23 };
 }
 
-pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, name: []const u8, prefix: u8) !u8 {
+pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, name: []const u8, prefix: u8, switch_to: *?[]u8) !u8 {
+    switch_to.* = null;
     try ensureServer(alloc, sock_path);
     const fd = try pty.connectUnix(sock_path);
     defer pty.closeFd(fd);
@@ -738,6 +1071,9 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
         cl.panes.deinit(alloc);
         if (cl.name.len > 0) alloc.free(cl.name);
         if (cl.early_err) |e| alloc.free(e);
+        cl.clearMenu();
+        cl.menu_owned_items.deinit(alloc);
+        cl.menu_owned_labels.deinit(alloc);
     }
     var inbuf = std.ArrayList(u8).empty;
     defer inbuf.deinit(alloc);
@@ -777,7 +1113,73 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
             var mi: usize = 0;
             while (mi < n) {
                 if (parseMouseAt(stdinbuf[mi..n])) |m| {
-                    try sendMouse(alloc, fd, m.ev);
+                    if (cl.menu != null) {
+                        // Menu owns all mouse input while open.
+                        if (m.ev.kind == mouse_motion or m.ev.kind == mouse_drag) {
+                            if (cl.menuItemAt(m.ev.x, m.ev.y)) |idx| {
+                                if (cl.menu) |*menu| menu.selected = idx;
+                                cl.drawAll() catch {};
+                            }
+                        } else if (m.ev.kind == mouse_press) {
+                            if (cl.menuItemAt(m.ev.x, m.ev.y)) |idx| {
+                                if (cl.menu) |*menu| menu.selected = idx;
+                                if (cl.menu_kind == .sessions) {
+                                    if (idx < cl.menu_owned_labels.items.len) {
+                                        const target = cl.menu_owned_labels.items[idx];
+                                        if (!std.mem.eql(u8, target, cl.name)) {
+                                            switch_to.* = try alloc.dupe(u8, target);
+                                        }
+                                    }
+                                    cl.clearMenu();
+                                    if (switch_to.* != null) {
+                                        sendFrame(alloc, fd, .detach, "") catch {};
+                                        exit_msg = "";
+                                        break :outer;
+                                    }
+                                    cl.drawAll() catch {};
+                                } else if (cl.menu) |*menu| {
+                                    if (resolveMenuItem(menu, idx)) |res| {
+                                        cl.clearMenu();
+                                        switch (res) {
+                                            .action => |act| {
+                                                const one = [_]u8{@intFromEnum(act)};
+                                                sendFrame(alloc, fd, .action, &one) catch {};
+                                                if (act == .copy_mode) {
+                                                    cl.copy_mode = true;
+                                                    cl.copy_input = .{};
+                                                }
+                                            },
+                                            .detach => {
+                                                sendFrame(alloc, fd, .detach, "") catch {};
+                                                exit_msg = "";
+                                                break :outer;
+                                            },
+                                        }
+                                        cl.drawAll() catch {};
+                                    } else {
+                                        cl.clearMenu();
+                                        cl.drawAll() catch {};
+                                    }
+                                }
+                            } else {
+                                cl.clearMenu();
+                                cl.drawAll() catch {};
+                            }
+                        } else if (m.ev.kind == mouse_wheel_up or m.ev.kind == mouse_wheel_down) {
+                            cl.clearMenu();
+                            cl.drawAll() catch {};
+                        }
+                        // releases/others: ignored while menu open
+                    } else {
+                        // Click on session name in status row opens session picker.
+                        const name_end: u16 = @intCast(@min(cl.name.len + 1, @as(usize, std.math.maxInt(u16))));
+                        if (m.ev.kind == mouse_press and m.ev.y == cl.rows and m.ev.x >= 1 and m.ev.x <= name_end) {
+                            cl.openSessionMenu(sock_path, m.ev.x, m.ev.y) catch {};
+                            cl.drawAll() catch {};
+                        } else {
+                            try sendMouse(alloc, fd, m.ev);
+                        }
+                    }
                     mi += m.len;
                 } else {
                     stdinbuf[kept] = stdinbuf[mi];
@@ -790,6 +1192,75 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
             var actions = std.ArrayList(u8).empty;
             defer actions.deinit(alloc);
             for (stdinbuf[0..kept]) |byte| {
+                if (cl.menu != null) {
+                    if (cl.menu_input.feed(byte)) |cmd| {
+                        switch (cmd) {
+                            .up => {
+                                if (cl.menu) |*menu| {
+                                    const n_items = menu.items.len;
+                                    if (n_items > 0) {
+                                        if (menu.selected == 0) menu.selected = n_items - 1 else menu.selected -= 1;
+                                    }
+                                }
+                                cl.drawAll() catch {};
+                            },
+                            .down => {
+                                if (cl.menu) |*menu| {
+                                    const n_items = menu.items.len;
+                                    if (n_items > 0) menu.selected = (menu.selected + 1) % n_items;
+                                }
+                                cl.drawAll() catch {};
+                            },
+                            .cancel => {
+                                cl.clearMenu();
+                                cl.drawAll() catch {};
+                            },
+                            .activate => {
+                                if (cl.menu) |*menu| {
+                                    const idx = menu.selected;
+                                    if (cl.menu_kind == .sessions) {
+                                        if (idx < cl.menu_owned_labels.items.len) {
+                                            const target = cl.menu_owned_labels.items[idx];
+                                            if (!std.mem.eql(u8, target, cl.name)) {
+                                                switch_to.* = try alloc.dupe(u8, target);
+                                            }
+                                        }
+                                        cl.clearMenu();
+                                        if (switch_to.* != null) {
+                                            if (fwd.items.len > 0) try sendFrame(alloc, fd, .input, fwd.items);
+                                            sendFrame(alloc, fd, .detach, "") catch {};
+                                            exit_msg = "";
+                                            break :outer;
+                                        }
+                                        cl.drawAll() catch {};
+                                    } else if (resolveMenuItem(menu, idx)) |res| {
+                                        cl.clearMenu();
+                                        switch (res) {
+                                            .action => |act| {
+                                                try actions.append(alloc, @intFromEnum(act));
+                                                if (act == .copy_mode) {
+                                                    cl.copy_mode = true;
+                                                    cl.copy_input = .{};
+                                                }
+                                            },
+                                            .detach => {
+                                                if (fwd.items.len > 0) try sendFrame(alloc, fd, .input, fwd.items);
+                                                try sendFrame(alloc, fd, .detach, "");
+                                                exit_msg = "";
+                                                break :outer;
+                                            },
+                                        }
+                                        cl.drawAll() catch {};
+                                    } else {
+                                        cl.clearMenu();
+                                        cl.drawAll() catch {};
+                                    }
+                                }
+                            },
+                        }
+                    }
+                    continue;
+                }
                 if (cl.copy_mode) {
                     // Copy-mode keys never reach the pane; they become actions.
                     if (cl.copy_input.feed(byte)) |act| {
@@ -837,6 +1308,14 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                     try fwd.append(alloc, byte);
                 }
             }
+            if (cl.menu != null) {
+                if (cl.menu_input.flush()) |cmd| {
+                    if (cmd == .cancel) {
+                        cl.clearMenu();
+                        cl.drawAll() catch {};
+                    }
+                }
+            }
             if (cl.copy_mode) {
                 // Resolve a trailing lone ESC at the end of this read.
                 if (cl.copy_input.flush()) |act| {
@@ -882,7 +1361,11 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                                     defer resp.deinit(alloc);
                                     // resp (DSR replies) already written to the PTY by the server; ignore here.
                                     p.grid.feed(payload[4..], &resp) catch {};
-                                    cl.drawPane(pid) catch {};
+                                    if (cl.menu != null) {
+                                        cl.drawAll() catch {};
+                                    } else {
+                                        cl.drawPane(pid) catch {};
+                                    }
                                     break;
                                 }
                             }
