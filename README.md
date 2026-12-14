@@ -12,6 +12,16 @@ Several clients may attach to one session at once: they share the same view and
 pane output, any client's input drives the shared active pane, and the session
 is sized to the smallest attached terminal.
 
+## Install
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/climux/climux/master/install.sh | sh
+```
+
+Installs the latest release binary to `$HOME/.local/bin` (`INSTALL_DIR`
+overrides). Supported release targets: `x86_64-linux-musl`,
+`aarch64-linux-musl`, `x86_64-macos`, `aarch64-macos`.
+
 ## Build & test
 
 Requires Zig 0.16.
