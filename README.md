@@ -132,15 +132,21 @@ active.
 
 | Key | Action |
 | --- | --- |
-| `Up` / `k`, `Down` / `j` | scroll one line |
+| `Up` / `k`, `Down` / `j` | move the cursor one line (the view follows) |
+| `Left` / `h`, `Right` / `l` | move the cursor one column |
 | `PgUp` / `b`, `PgDn` / `f` / Space | scroll one page |
 | `Home` / `g` | oldest retained line |
 | `End` / `G` | live bottom |
+| `v` | start, extend or clear a character-wise selection |
+| `y` | yank the selection to the system clipboard and exit |
 | `q`, `Esc` | exit copy mode |
 
 While scrolled back the view stays anchored as new output arrives; at the
-bottom (offset 0) live output follows again. Copy mode is view-only: no
-selection, yank, search or mouse.
+bottom (offset 0) live output follows again. `y` with no selection just exits.
+Yank sends OSC 52 to the outer terminal and also pipes the text to
+`xclip`, `xsel` or `wl-copy` when one is available (st and others ignore
+OSC 52 unless enabled, e.g. `allowwindowops = 1` in st's `config.h`). Search
+and mouse are not supported.
 
 ## Pane shell
 
@@ -152,10 +158,9 @@ immediately (recover with `climux config unset shell`).
 
 ## Deferred / not in MVP
 
-- Search, selection and yank in copy mode
+- Search
 - Mouse support
 - Full-screen `vim`/`htop` fidelity (the VT emulator covers an MVP sequence subset)
 - Layout presets
 - Scripting / control-mode compatibility
 - Non-Linux platforms
-- Persistence across server restart

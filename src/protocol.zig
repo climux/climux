@@ -16,6 +16,7 @@ pub const Tag = enum(u8) {
     exit = 22, // text
     result = 23, // text (one-shot command reply)
     err = 24, // text
+    clipboard = 25,
     _,
 };
 
@@ -44,6 +45,10 @@ pub const Action = enum(u8) {
     copy_page_down = 22,
     copy_home = 23, // oldest retained line
     copy_end = 24, // live bottom
+    copy_left = 25,
+    copy_right = 26,
+    copy_toggle = 27,
+    copy_yank = 28,
 };
 
 pub const HelloMode = enum(u8) { attach = 0, command = 1 };
@@ -112,6 +117,20 @@ pub const PaneSnap = struct {
     cur_fg: u16 = 0xFFFF, cur_bg: u16 = 0xFFFF, cur_attrs: u8 = 0,
     scroll_top: u16 = 0, scroll_bottom: u16 = 0, saved_cx: u16 = 0, saved_cy: u16 = 0,
     alt: bool = false, pending_wrap: bool = false, saved_main: ?[]vt.Cell = null,
+    copy_view: ?CopyView = null,
+};
+
+/// Copy-mode selection view for the pane in copy mode: viewport coords.
+/// cursor = copy cursor (viewport row/col); sel_* = bounding box of anchor
+/// and cursor (inclusive), clamped to the grid. Always present while copy
+/// mode is active: without an anchor the selection is the cursor cell.
+pub const CopyView = struct {
+    cursor_row: u16,
+    cursor_col: u16,
+    sel_row_start: u16,
+    sel_row_end: u16,
+    sel_col_start: u16,
+    sel_col_end: u16,
 };
 
 pub const Snapshot = struct {
@@ -150,6 +169,12 @@ pub fn snapshotPayload(alloc: std.mem.Allocator, s: Snapshot) ![]u8 {
         for (p.cells) |c| {
             try w32(&b, alloc, @intCast(c.cp));
             try w16(&b, alloc, c.fg); try w16(&b, alloc, c.bg); try b.append(alloc, c.attrs);
+        }
+        try b.append(alloc, @intFromBool(p.copy_view != null));
+        if (p.copy_view) |cv| {
+            try w16(&b, alloc, cv.cursor_row); try w16(&b, alloc, cv.cursor_col);
+            try w16(&b, alloc, cv.sel_row_start); try w16(&b, alloc, cv.sel_row_end);
+            try w16(&b, alloc, cv.sel_col_start); try w16(&b, alloc, cv.sel_col_end);
         }
     }
     return b.toOwnedSlice(alloc);
@@ -201,6 +226,13 @@ pub fn parseSnapshot(alloc: std.mem.Allocator, p: []const u8) !Snapshot {
         panes[i] = .{ .id = id, .x = x, .y = y, .w = w, .h = h, .active = active, .curx = curx, .cury = cury, .grid_cols = gc, .grid_rows = gr, .cells = &.{}, .copy_offset = copy_offset, .cur_fg = cur_fg, .cur_bg = cur_bg, .cur_attrs = cur_attrs, .scroll_top = scroll_top, .scroll_bottom = scroll_bottom, .saved_cx = saved_cx, .saved_cy = saved_cy, .alt = alt, .pending_wrap = pending_wrap };
         if (has_saved) panes[i].saved_main = try readCells(alloc, &r, n);
         panes[i].cells = try readCells(alloc, &r, n);
+        if ((try r.rd8()) != 0) {
+            panes[i].copy_view = .{
+                .cursor_row = try r.rd16(), .cursor_col = try r.rd16(),
+                .sel_row_start = try r.rd16(), .sel_row_end = try r.rd16(),
+                .sel_col_start = try r.rd16(), .sel_col_end = try r.rd16(),
+            };
+        }
     }
     return .{ .cols = cols, .rows = rows, .active_win = aw, .win_count = wc, .name = name, .panes = panes };
 }
@@ -249,6 +281,7 @@ test "snapshot round-trip" {
         .{
             .id = 7, .x = 1, .y = 2, .w = 3, .h = 4, .active = true, .curx = 1, .cury = 1, .grid_cols = 2, .grid_rows = 1, .cells = &cells,
             .cur_fg = 1, .cur_bg = 2, .cur_attrs = 3, .scroll_top = 0, .scroll_bottom = 0, .saved_cx = 1, .saved_cy = 0, .alt = true, .pending_wrap = true, .saved_main = &saved,
+            .copy_view = .{ .cursor_row = 3, .cursor_col = 1, .sel_row_start = 1, .sel_row_end = 4, .sel_col_start = 0, .sel_col_end = 2 },
         },
         .{
             .id = 8, .x = 0, .y = 0, .w = 2, .h = 1, .active = false, .curx = 0, .cury = 0, .grid_cols = 2, .grid_rows = 1, .cells = &cells, .copy_offset = 5,
@@ -275,4 +308,32 @@ test "snapshot round-trip" {
     try std.testing.expectEqual(@as(u8, 1), back.panes[0].cells[0].attrs);
     try std.testing.expectEqual(@as(u16, 0), back.panes[0].copy_offset); // default preserved
     try std.testing.expectEqual(@as(u16, 5), back.panes[1].copy_offset); // nonzero preserved
+    try std.testing.expect(back.panes[0].copy_view != null);
+    const cv = back.panes[0].copy_view.?;
+    try std.testing.expectEqual(@as(u16, 3), cv.cursor_row);
+    try std.testing.expectEqual(@as(u16, 1), cv.cursor_col);
+    try std.testing.expectEqual(@as(u16, 1), cv.sel_row_start);
+    try std.testing.expectEqual(@as(u16, 4), cv.sel_row_end);
+    try std.testing.expectEqual(@as(u16, 0), cv.sel_col_start);
+    try std.testing.expectEqual(@as(u16, 2), cv.sel_col_end);
+    try std.testing.expect(back.panes[1].copy_view == null); // default preserved
+}
+
+test "frame round-trip clipboard tag and new copy actions" {
+    const a = std.testing.allocator;
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(a);
+    try appendFrame(a, &buf, .action, &.{@intFromEnum(Action.copy_left)});
+    try appendFrame(a, &buf, .action, &.{@intFromEnum(Action.copy_yank)});
+    try appendFrame(a, &buf, .clipboard, "hello");
+    const f1 = (try parseFrame(buf.items)).?;
+    try std.testing.expectEqual(Tag.action, f1.tag);
+    try std.testing.expectEqual(Action.copy_left, std.enums.fromInt(Action, f1.payload[0]) orelse return error.BadAction);
+    const f2 = (try parseFrame(buf.items[f1.consumed..])).?;
+    try std.testing.expectEqual(Tag.action, f2.tag);
+    try std.testing.expectEqual(Action.copy_yank, std.enums.fromInt(Action, f2.payload[0]) orelse return error.BadAction);
+    const f3 = (try parseFrame(buf.items[f1.consumed + f2.consumed..])).?;
+    try std.testing.expectEqual(Tag.clipboard, f3.tag);
+    try std.testing.expectEqualStrings("hello", f3.payload);
+    try std.testing.expectEqual(@as(u8, 25), @as(u8, @intFromEnum(Tag.clipboard)));
 }

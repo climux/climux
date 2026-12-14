@@ -24,7 +24,18 @@ const Window = struct {
     active_pane: u32,
     zoomed: bool = false,
 };
-const Copy = struct { pane: u32, offset: usize }; // offset = lines back from live (0 = live)
+// Copy-mode state (server-owned). cursor/anchor use absolute line ids:
+// ids < hlen are history lines, ids in [hlen, hlen+g.rows-1] are live grid rows.
+const Pos = struct { line: usize, col: usize };
+fn posEq(a: Pos, b: Pos) bool {
+    return a.line == b.line and a.col == b.col;
+}
+const Copy = struct {
+    pane: u32,
+    offset: usize, // lines back from live (0 = live)
+    cursor: Pos,
+    anchor: ?Pos = null,
+};
 const Session = struct {
     name: []u8,
     windows: std.ArrayList(*Window) = .empty,
@@ -43,6 +54,78 @@ const Client = struct {
     greeted: bool = false,
     close_after: bool = false,
 };
+
+const SelRect = struct { x0: usize, x1: usize, y0: usize, y1: usize };
+const VPos = struct { row: usize, col: usize };
+
+/// Total virtual line count: retained history lines plus live grid rows.
+fn totalLines(g: *vt.Grid) usize {
+    const hlen: usize = if (g.history) |h| h.len else 0;
+    return hlen + g.rows;
+}
+
+/// Copy cursor initialized from the pane grid cursor (line ids absolute).
+fn initialCopyCursor(g: *vt.Grid) Pos {
+    const hlen: usize = if (g.history) |h| h.len else 0;
+    return .{
+        .line = @min(hlen + g.cy, totalLines(g) - 1),
+        .col = @min(g.cx, g.cols - 1),
+    };
+}
+
+/// Move the copy cursor one line; the viewport scrolls only when the cursor
+/// leaves it, so the cursor moves visibly and the view follows at the edges.
+fn moveCopyCursor(cp: *Copy, g: *vt.Grid, up: bool) void {
+    const hlen: usize = if (g.history) |h| h.len else 0;
+    const total = hlen + g.rows;
+    if (up) {
+        if (cp.cursor.line > 0) cp.cursor.line -= 1;
+    } else {
+        if (cp.cursor.line < total - 1) cp.cursor.line += 1;
+    }
+    const top_id = hlen - @min(cp.offset, hlen);
+    if (cp.cursor.line < top_id) {
+        cp.offset = @min(cp.offset + (top_id - cp.cursor.line), hlen);
+    } else if (cp.cursor.line > top_id + g.rows - 1) {
+        cp.offset -|= cp.cursor.line - (top_id + g.rows - 1);
+    }
+}
+
+/// Selection bounding box (anchor..cursor, inclusive) mapped to copy-viewport
+/// coords, clamped to the grid. Rows/cols are viewport indices.
+fn selectionRect(g: *vt.Grid, anchor: Pos, cursor: Pos, off: usize) SelRect {
+    const hlen: usize = if (g.history) |h| h.len else 0;
+    const top_id: usize = hlen - @min(off, hlen);
+    var al = anchor.line;
+    if (cursor.line < al) al = cursor.line;
+    var bl = anchor.line;
+    if (cursor.line > bl) bl = cursor.line;
+    var ac = anchor.col;
+    if (cursor.col < ac) ac = cursor.col;
+    var bc = anchor.col;
+    if (cursor.col > bc) bc = cursor.col;
+    const y0 = al -| top_id;
+    var y1 = bl -| top_id;
+    if (y1 >= g.rows) y1 = g.rows - 1;
+    if (y1 < y0) y1 = y0;
+    var x0 = ac;
+    if (x0 >= g.cols) x0 = g.cols - 1;
+    var x1 = bc;
+    if (x1 >= g.cols) x1 = g.cols - 1;
+    if (x1 < x0) x1 = x0;
+    return .{ .x0 = x0, .x1 = x1, .y0 = y0, .y1 = y1 };
+}
+
+/// Map an absolute position to copy-viewport coords.
+fn viewportPos(g: *vt.Grid, pos: Pos, off: usize) VPos {
+    const hlen: usize = if (g.history) |h| h.len else 0;
+    const top_id: usize = hlen - @min(off, hlen);
+    var y = pos.line -| top_id;
+    if (y >= g.rows) y = g.rows - 1;
+    var x = pos.col;
+    if (x >= g.cols) x = g.cols - 1;
+    return .{ .row = y, .col = x };
+}
 
 pub const Server = struct {
     alloc: std.mem.Allocator,
@@ -199,6 +282,23 @@ pub const Server = struct {
                     }
                     cells = s.view_scratch.items;
                 }
+                // copy_view for the pane in copy mode: the copy cursor is always
+                // shown; without an anchor the selection rect is that one cell.
+                var copy_view: ?protocol.CopyView = null;
+                if (sess.copy) |cp| {
+                    if (cp.pane == pl.id) {
+                        const vp = viewportPos(g, cp.cursor, off);
+                        const rect = selectionRect(g, cp.anchor orelse cp.cursor, cp.cursor, off);
+                        copy_view = .{
+                            .cursor_row = @intCast(vp.row),
+                            .cursor_col = @intCast(vp.col),
+                            .sel_row_start = @intCast(rect.y0),
+                            .sel_row_end = @intCast(rect.y1),
+                            .sel_col_start = @intCast(rect.x0),
+                            .sel_col_end = @intCast(rect.x1),
+                        };
+                    }
+                }
                 try snaps.append(s.alloc, .{
                     .id = pl.id, .x = pl.rect.x, .y = pl.rect.y, .w = pl.rect.w, .h = pl.rect.h,
                     .active = pl.id == win.active_pane,
@@ -209,6 +309,7 @@ pub const Server = struct {
                     .scroll_top = @intCast(g.scroll_top), .scroll_bottom = @intCast(g.scroll_bottom),
                     .saved_cx = @intCast(g.saved_cx), .saved_cy = @intCast(g.saved_cy),
                     .alt = g.alt, .pending_wrap = g.pending_wrap, .saved_main = g.saved_main,
+                    .copy_view = copy_view,
                 });
             }
         }
@@ -350,7 +451,8 @@ pub const Server = struct {
             },
             .copy_mode => {
                 if (s.activePane(sess)) |p| {
-                    sess.copy = .{ .pane = p.id, .offset = 0 };
+                    // cursor starts at the pane grid cursor; line ids are absolute
+                    sess.copy = .{ .pane = p.id, .offset = 0, .cursor = initialCopyCursor(p.grid), .anchor = null };
                     s.sendSnapshot(sess) catch {};
                 }
             },
@@ -358,7 +460,66 @@ pub const Server = struct {
                 sess.copy = null;
                 s.sendSnapshot(sess) catch {};
             },
-            .copy_up, .copy_down, .copy_page_up, .copy_page_down, .copy_home, .copy_end => {
+            .copy_left, .copy_right => {
+                const cp = if (sess.copy) |*cp| cp else return;
+                const pane = s.findPane(cp.pane) orelse {
+                    sess.copy = null;
+                    return;
+                };
+                const g = pane.grid;
+                if (act == .copy_left) {
+                    if (cp.cursor.col > 0) cp.cursor.col -= 1;
+                } else {
+                    cp.cursor.col = @min(g.cols - 1, cp.cursor.col + 1);
+                }
+                s.sendSnapshot(sess) catch {};
+            },
+            .copy_up, .copy_down => {
+                const cp = if (sess.copy) |*cp| cp else return;
+                const pane = s.findPane(cp.pane) orelse {
+                    sess.copy = null;
+                    return;
+                };
+                const g = pane.grid;
+                moveCopyCursor(cp, g, act == .copy_up);
+                s.sendSnapshot(sess) catch {};
+            },
+            .copy_toggle => {
+                const cp = if (sess.copy) |*cp| cp else return;
+                if (cp.anchor == null) {
+                    cp.anchor = cp.cursor;
+                } else if (posEq(cp.anchor.?, cp.cursor)) {
+                    cp.anchor = null;
+                } else {
+                    cp.anchor = cp.cursor;
+                }
+                s.sendSnapshot(sess) catch {};
+            },
+            .copy_yank => {
+                const cp = if (sess.copy) |*cp| cp else return;
+                if (cp.anchor == null or posEq(cp.anchor.?, cp.cursor)) {
+                    // no selection: exit copy mode without a clipboard frame
+                    sess.copy = null;
+                    s.sendSnapshot(sess) catch {};
+                    return;
+                }
+                const pane = s.findPane(cp.pane) orelse {
+                    sess.copy = null;
+                    return;
+                };
+                const g = pane.grid;
+                const off: usize = cp.offset;
+                const rect = selectionRect(g, cp.anchor.?, cp.cursor, off);
+                const text = vt.selectionText(g, rect.x0, rect.x1, rect.y0, rect.y1, off) catch return;
+                for (s.clients.items) |cl| {
+                    if (!attachedTo(cl, sess)) continue;
+                    s.sendFrame(cl.fd, .clipboard, text);
+                }
+                cp.anchor = null;
+                sess.copy = null;
+                s.sendSnapshot(sess) catch {};
+            },
+            .copy_page_up, .copy_page_down, .copy_home, .copy_end => {
                 const cp = if (sess.copy) |*cp| cp else return;
                 const pane = s.findPane(cp.pane) orelse {
                     sess.copy = null;
@@ -369,8 +530,6 @@ pub const Server = struct {
                 if (g.alt) {
                     cp.offset = 0; // no scrollback on the alt screen
                 } else switch (act) {
-                    .copy_up => cp.offset = @min(cp.offset + 1, hlen),
-                    .copy_down => cp.offset -|= 1,
                     .copy_page_up => cp.offset = @min(cp.offset + g.rows, hlen),
                     .copy_page_down => cp.offset -|= g.rows,
                     .copy_home => cp.offset = hlen,
@@ -1804,15 +1963,21 @@ test "integration: copy-mode scroll composes history viewport and anchors on out
     defer freeSnapshot(alloc, live);
     try std.testing.expectEqual(@as(u16, 0), live.panes[0].copy_offset);
 
-    // One line back: the bottom viewport row shows the live grid's second-to-last row.
+    // copy_up moves the cursor inside the viewport; the view follows only once
+    // the cursor reaches the top edge.
     try sendAction(alloc, fd, .copy_up);
     snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
-    try std.testing.expectEqual(@as(u16, 1), snap.panes[0].copy_offset);
-    const gw: usize = snap.panes[0].grid_cols;
-    for (0..gw) |x| {
-        try std.testing.expect(std.meta.eql(live.panes[0].cells[22 * gw + x], snap.panes[0].cells[23 * gw + x]));
-    }
+    try std.testing.expectEqual(@as(u16, 0), snap.panes[0].copy_offset);
     freeSnapshot(alloc, snap);
+    var followed = false;
+    for (0..40) |_| {
+        try sendAction(alloc, fd, .copy_up);
+        snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+        if (snap.panes[0].copy_offset > 0) followed = true;
+        freeSnapshot(alloc, snap);
+        if (followed) break;
+    }
+    try std.testing.expect(followed);
 
     // Page up adds the pane row count; home goes to the oldest, end returns live.
     try sendAction(alloc, fd, .copy_page_up);
@@ -1830,15 +1995,15 @@ test "integration: copy-mode scroll composes history viewport and anchors on out
 
     // Scrolled back while output arrives: the offset anchors with the new lines
     // instead of the view jumping to other content.
-    try sendAction(alloc, fd, .copy_up);
+    try sendAction(alloc, fd, .copy_page_up);
     snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
-    try std.testing.expectEqual(@as(u16, 1), snap.panes[0].copy_offset);
+    try std.testing.expectEqual(@as(u16, 24), snap.panes[0].copy_offset);
     freeSnapshot(alloc, snap);
     try sendTag(alloc, fd, .input, "seq 200 260; echo MK$((6*7))\n");
     try expectPaneOutput(alloc, fd, &buf, "MK42");
-    try sendAction(alloc, fd, .copy_down);
+    try sendAction(alloc, fd, .copy_page_down);
     snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
-    try std.testing.expect(snap.panes[0].copy_offset >= 61); // grew by the 61 new lines, then -1
+    try std.testing.expect(snap.panes[0].copy_offset >= 61); // grew by the 61 new lines, then -24
     freeSnapshot(alloc, snap);
 
     // Exit drops copy state and restores live cells.
@@ -1846,6 +2011,89 @@ test "integration: copy-mode scroll composes history viewport and anchors on out
     snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
     try std.testing.expectEqual(@as(u16, 0), snap.panes[0].copy_offset);
     freeSnapshot(alloc, snap);
+}
+
+test "integration: copy-mode selection yank sends clipboard and exits" {
+    const alloc = std.testing.allocator;
+    var path_buf: [128]u8 = undefined;
+    const path = std.fmt.bufPrint(&path_buf, "/tmp/climux-it-yank-{d}.sock", .{pty.myPid()}) catch unreachable;
+    const pid = try spawnTestServer(path);
+    defer killServerChild(pid);
+
+    const fd = try connectRetry(path);
+    defer pty.closeFd(fd);
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(alloc);
+
+    try sendHello(alloc, fd, "yank", 80, 24);
+    var snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    freeSnapshot(alloc, snap);
+
+    try sendTag(alloc, fd, .input, "printf 'ABCDEFGHIJ\\n'\n");
+    try expectPaneOutput(alloc, fd, &buf, "ABCDEFGHIJ");
+    drainFrames(alloc, fd, &buf);
+
+    // Cursor starts on the prompt row right below the output. Up one row is the
+    // output line; anchor there, then drive on the observed copy view instead of
+    // a fixed count: snapshots can lag behind queued pane-output frames, so keep
+    // pressing left until the view reports the cursor at col 0, then right x4
+    // selects "ABCDE".
+    try sendAction(alloc, fd, .copy_mode);
+    snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    freeSnapshot(alloc, snap);
+    try sendAction(alloc, fd, .copy_up);
+    snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    freeSnapshot(alloc, snap);
+    try sendAction(alloc, fd, .copy_toggle);
+    snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    freeSnapshot(alloc, snap);
+    // Hammer left (the server queues one snapshot per action, so reading one
+    // snapshot per extra left never catches up), then read until the copy view
+    // itself reports the cursor at col 0. Derive the expected text from that
+    // view instead of assuming a prompt width.
+    for (0..40) |_| try sendAction(alloc, fd, .copy_left);
+    var sel: ?protocol.CopyView = null;
+    for (0..400) |_| {
+        snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+        if (snap.panes[0].copy_view) |cv| {
+            if (cv.cursor_col == 0 and cv.sel_col_start == 0) sel = cv;
+        }
+        freeSnapshot(alloc, snap);
+        if (sel != null) break;
+    }
+    const cv = sel orelse return error.NoCopyView;
+    try std.testing.expectEqual(cv.sel_row_start, cv.sel_row_end);
+    const end: usize = @min(@as(usize, cv.sel_col_end), 9);
+    const expected = "ABCDEFGHIJ"[0 .. end + 1];
+    try sendAction(alloc, fd, .copy_yank);
+
+    const clip = (try waitFrameTag(alloc, fd, &buf, .clipboard, 40)) orelse return error.ClipboardTimeout;
+    defer alloc.free(clip.payload);
+    try std.testing.expectEqualStrings(expected, clip.payload);
+
+    snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    try std.testing.expectEqual(@as(u16, 0), snap.panes[0].copy_offset);
+    try std.testing.expect(snap.panes[0].copy_view == null);
+    freeSnapshot(alloc, snap);
+
+    // y with no selection exits copy mode and sends no clipboard frame.
+    try sendAction(alloc, fd, .copy_mode);
+    snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    freeSnapshot(alloc, snap);
+    try sendAction(alloc, fd, .copy_yank);
+    var got_clip = false;
+    var got_snap = false;
+    for (0..40) |_| {
+        const f = (try readFrameTimeout(fd, &buf, alloc, 3000)) orelse break;
+        alloc.free(f.payload);
+        if (f.tag == .clipboard) got_clip = true;
+        if (f.tag == .snapshot) {
+            got_snap = true;
+            break;
+        }
+    }
+    try std.testing.expect(got_snap);
+    try std.testing.expect(!got_clip);
 }
 
 fn snapContains(snap: protocol.Snapshot, needle: []const u8) bool {

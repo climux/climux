@@ -513,6 +513,24 @@ pub const Grid = struct {
     }
 };
 
+/// Extract the text of the inclusive cell rect (x0..=x1, y0..=y1) as seen
+/// through the copy-mode viewport (`offset` lines back from the live grid).
+/// cp==0 cells are skipped; rows are joined with `\n`.
+pub fn selectionText(g: *Grid, x0: usize, x1: usize, y0: usize, y1: usize, offset: usize) ![]u8 {
+    var list = std.ArrayList(u8).empty;
+    for (y0..y1 + 1) |y| {
+        if (y > y0) try list.append(g.alloc, '\n');
+        for (x0..x1 + 1) |x| {
+            const cp = g.viewCell(x, y, offset).cp;
+            if (cp == 0) continue;
+            var buf: [4]u8 = undefined;
+            const n = std.unicode.utf8Encode(cp, buf[0..]) catch continue;
+            try list.appendSlice(g.alloc, buf[0..n]);
+        }
+    }
+    return list.toOwnedSlice(g.alloc);
+}
+
 fn lineStr(g: *Grid, y: usize, buf: []u8) []const u8 {
     var n: usize = 0;
     for (0..g.cols) |x| {
@@ -602,6 +620,32 @@ test "wrap and scroll at bottom, utf8" {
     try g.feed("g", &resp); // wraps, scrolls
     try std.testing.expectEqualStrings("d\xc3\xa9f", trimmed(g, 0, &buf));
     try std.testing.expectEqualStrings("g", trimmed(g, 1, &buf));
+}
+
+test "selectionText extracts inclusive rect, rows joined by newline" {
+    const a = std.testing.allocator;
+    var g = try Grid.init(a, 4, 3);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("ab\r\ncd\r\nef", &resp);
+    const text = try selectionText(g, 0, 1, 0, 1, 0);
+    defer a.free(text);
+    try std.testing.expectEqualStrings("ab\ncd", text);
+    const t2 = try selectionText(g, 0, 0, 2, 2, 0);
+    defer a.free(t2);
+    try std.testing.expectEqualStrings("e", t2);
+}
+
+test "selectionText skips cp 0 cells" {
+    const a = std.testing.allocator;
+    var g = try Grid.init(a, 2, 1);
+    defer g.deinit();
+    g.cells[0] = .{ .cp = 0 };
+    g.cells[1] = .{ .cp = 'x' };
+    const text = try selectionText(g, 0, 1, 0, 0, 0);
+    defer a.free(text);
+    try std.testing.expectEqualStrings("x", text);
 }
 
 fn histLine(cp: u21) [2]Cell {

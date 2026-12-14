@@ -87,7 +87,7 @@ fn run(init: std.process.Init) !u8 {
     if (items.len == 0) {
         const sock_path = try pty.socketPath(alloc);
         defer alloc.free(sock_path);
-        return client.runAttach(alloc, sock_path, cfg.default_session, cfg.prefix);
+        return client.runAttach(init.io, alloc, sock_path, cfg.default_session, cfg.prefix);
     }
     const cmd = items[0];
     const rest = items[1..];
@@ -109,7 +109,7 @@ fn run(init: std.process.Init) !u8 {
             }
             const rc = try client.runCommand(alloc, sock_path, .new_session, n);
             if (rc != 0) return rc;
-            return client.runAttach(alloc, sock_path, n, cfg.prefix);
+            return client.runAttach(init.io, alloc, sock_path, n, cfg.prefix);
         }
         if (std.mem.eql(u8, verb, "list")) {
             if (r2.len > 0) return unknownArg(r2[0]);
@@ -145,7 +145,7 @@ fn run(init: std.process.Init) !u8 {
             std.debug.print("climux: bad session name\n", .{});
             return 1;
         }
-        return client.runAttach(alloc, sock_path, n, cfg.prefix);
+        return client.runAttach(init.io, alloc, sock_path, n, cfg.prefix);
     }
     return unknownCmd(cmd);
 }
