@@ -2,6 +2,7 @@
 //! or the foreground `server start` daemon. One binary, three roles (plan Option B).
 const std = @import("std");
 const protocol = @import("protocol.zig");
+const config = @import("config.zig");
 const pty = @import("pty.zig");
 const server_mod = @import("server.zig");
 const client = @import("client.zig");
@@ -14,6 +15,10 @@ const usage =
     \\       climux session kill NAME
     \\       climux server start
     \\       climux server kill
+    \\       climux config set KEY VALUE
+    \\       climux config unset KEY
+    \\       climux config get KEY
+    \\       climux config list
     \\
 ;
 
@@ -55,23 +60,35 @@ fn run(init: std.process.Init) !u8 {
     while (it.next()) |a| try args.append(alloc, a);
     const items = args.items;
 
-    if (items.len == 0) {
-        const sock_path = try pty.socketPath(alloc);
-        defer alloc.free(sock_path);
-        return client.runAttach(alloc, sock_path, "default");
+    // `config`: edits or shows the config file. `set`/`unset` never evaluate it;
+    // `get`/`list` evaluate inside runCommand. No subcommand touches the socket.
+    if (items.len > 0 and std.mem.eql(u8, items[0], "config")) {
+        return config.runCommand(init.arena.allocator(), init.io, init.environ_map, items[1..]);
     }
-    const cmd = items[0];
-    const rest = items[1..];
 
-    // `server start`: foreground daemon in-process (was the hidden-daemon check)
-    if (std.mem.eql(u8, cmd, "server") and rest.len > 0 and std.mem.eql(u8, rest[0], "start")) {
-        if (rest.len > 1) return unknownArg(rest[1]);
+    // Evaluated once, by the client/argv process only; strings live in the arena.
+    const cfg = config.load(init.arena.allocator(), init.io, init.environ_map);
+
+    // `server start`: foreground daemon in-process (was the hidden-daemon check).
+    // The server never evaluates the config: it receives the shell string.
+    if (items.len > 0 and std.mem.eql(u8, items[0], "server") and
+        items.len > 1 and std.mem.eql(u8, items[1], "start"))
+    {
+        if (items.len > 2) return unknownArg(items[2]);
         const arena_alloc = init.arena.allocator();
         const sock = try pty.socketPath(arena_alloc);
-        var srv = server_mod.Server{ .alloc = arena_alloc, .shell = "/bin/bash" };
+        var srv = server_mod.Server{ .alloc = arena_alloc, .shell = cfg.shell };
         try srv.runSocket(sock);
         return 0;
     }
+
+    if (items.len == 0) {
+        const sock_path = try pty.socketPath(alloc);
+        defer alloc.free(sock_path);
+        return client.runAttach(alloc, sock_path, cfg.default_session, cfg.prefix);
+    }
+    const cmd = items[0];
+    const rest = items[1..];
 
     const sock_path = try pty.socketPath(alloc);
     defer alloc.free(sock_path);
@@ -83,14 +100,14 @@ fn run(init: std.process.Init) !u8 {
         if (std.mem.eql(u8, verb, "new")) {
             if (r2.len > 0 and dashName(r2[0])) return unknownArg(r2[0]);
             if (r2.len > 1) return unknownArg(r2[1]);
-            const n = if (r2.len == 1) r2[0] else "default";
+            const n = if (r2.len == 1) r2[0] else cfg.default_session;
             if (!validName(n)) {
                 std.debug.print("climux: bad session name\n", .{});
                 return 1;
             }
             const rc = try client.runCommand(alloc, sock_path, .new_session, n);
             if (rc != 0) return rc;
-            return client.runAttach(alloc, sock_path, n);
+            return client.runAttach(alloc, sock_path, n, cfg.prefix);
         }
         if (std.mem.eql(u8, verb, "list")) {
             if (r2.len > 0) return unknownArg(r2[0]);
@@ -121,12 +138,12 @@ fn run(init: std.process.Init) !u8 {
     if (std.mem.eql(u8, cmd, "attach")) {
         if (rest.len > 0 and dashName(rest[0])) return unknownArg(rest[0]);
         if (rest.len > 1) return unknownArg(rest[1]);
-        const n = if (rest.len == 1) rest[0] else "default";
+        const n = if (rest.len == 1) rest[0] else cfg.default_session;
         if (!validName(n)) {
             std.debug.print("climux: bad session name\n", .{});
             return 1;
         }
-        return client.runAttach(alloc, sock_path, n);
+        return client.runAttach(alloc, sock_path, n, cfg.prefix);
     }
     return unknownCmd(cmd);
 }

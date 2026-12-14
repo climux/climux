@@ -7,7 +7,8 @@ pub const Placed = struct { id: u32, rect: Rect };
 pub const Node = struct {
     kind: union(enum) {
         leaf: u32,
-        split: struct { vertical: bool, left: *Node, right: *Node },
+        // ratio = permille share of the left/top child.
+        split: struct { vertical: bool, ratio: u16 = 500, left: *Node, right: *Node },
     },
     pub fn leaf(alloc: std.mem.Allocator, id: u32) !*Node {
         const n = try alloc.create(Node);
@@ -27,7 +28,7 @@ pub fn compute(node: *Node, rect: Rect, out: *std.ArrayList(Placed), alloc: std.
                     try compute(s.left, rect, out, alloc);
                     return;
                 }
-                const lw = (rect.w - 1) / 2;
+                const lw = splitSize(rect.w - 1, s.ratio);
                 try compute(s.left, .{ .x = rect.x, .y = rect.y, .w = lw, .h = rect.h }, out, alloc);
                 try compute(s.right, .{ .x = rect.x + lw + 1, .y = rect.y, .w = rect.w - lw - 1, .h = rect.h }, out, alloc);
             } else {
@@ -36,7 +37,7 @@ pub fn compute(node: *Node, rect: Rect, out: *std.ArrayList(Placed), alloc: std.
                     try compute(s.left, rect, out, alloc);
                     return;
                 }
-                const lh = (rect.h - 1) / 2;
+                const lh = splitSize(rect.h - 1, s.ratio);
                 try compute(s.left, .{ .x = rect.x, .y = rect.y, .w = rect.w, .h = lh }, out, alloc);
                 try compute(s.right, .{ .x = rect.x, .y = rect.y + lh + 1, .w = rect.w, .h = rect.h - lh - 1 }, out, alloc);
             }
@@ -44,8 +45,21 @@ pub fn compute(node: *Node, rect: Rect, out: *std.ArrayList(Placed), alloc: std.
     }
 }
 
+/// Left/top size for `avail` usable cells. u32 math: avail ≤ 999, ratio ≤ 900.
+fn splitSize(avail: u16, ratio: u16) u16 {
+    const raw = @as(u32, avail) * @as(u32, ratio) / 1000;
+    return @intCast(std.math.clamp(raw, 1, @as(u32, avail - 1)));
+}
+
 fn firstLeafId(n: *Node) u32 {
     return switch (n.kind) { .leaf => |id| id, .split => |s| firstLeafId(s.left) };
+}
+
+fn containsLeaf(n: *Node, id: u32) bool {
+    return switch (n.kind) {
+        .leaf => |leaf_id| leaf_id == id,
+        .split => |s| containsLeaf(s.left, id) or containsLeaf(s.right, id),
+    };
 }
 
 pub fn collectIds(node: *Node, out: *std.ArrayList(u32), alloc: std.mem.Allocator) !void {
@@ -93,6 +107,35 @@ fn removeInner(node: *Node, target: u32) ?*Node {
             return node;
         },
     }
+}
+
+/// Move the deepest border matching `dir` (0 left,1 down,2 up,3 right) toward
+/// leaf `target`. Returns false if nothing matched or the clamp blocked a change.
+pub fn grow(node: *Node, target: u32, dir: u8, delta: u16) bool {
+    const want_vertical = dir == 0 or dir == 3;
+    const want_right = dir == 0 or dir == 2; // active pane is the right/bottom child
+    const increase = dir == 1 or dir == 3;
+    var match: ?*Node = null;
+    var cur = node;
+    while (true) switch (cur.kind) {
+        .leaf => |id| {
+            if (id != target) return false;
+            break;
+        },
+        .split => |s| {
+            const in_right = containsLeaf(s.right, target);
+            if (!in_right and !containsLeaf(s.left, target)) return false;
+            if (s.vertical == want_vertical and in_right == want_right) match = cur;
+            cur = if (in_right) s.right else s.left;
+        },
+    };
+    const m = match orelse return false;
+    const old = m.kind.split.ratio;
+    const raw = @as(i32, old) + (if (increase) @as(i32, delta) else -@as(i32, delta));
+    const next: u16 = @intCast(std.math.clamp(raw, 100, 900));
+    if (next == old) return false;
+    m.kind.split.ratio = next;
+    return true;
 }
 
 /// Neighbor focus by geometry. dir: 0 left,1 down,2 up,3 right.
@@ -200,4 +243,107 @@ test "removeLeaf replaces with sibling; neighbor focus" {
     try std.testing.expectEqual(@as(?u32, 3), neighbor(placed.items, 2, 1));
     try std.testing.expectEqual(@as(?u32, 1), neighbor(placed.items, 2, 0));
     try std.testing.expectEqual(@as(?u32, null), neighbor(placed.items, 1, 0));
+}
+
+test "compute ratio 500 matches even split" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try Node.leaf(a, 1);
+    _ = try splitLeaf(root, 1, true, 2, a);
+    var placed = std.ArrayList(Placed).empty;
+    defer placed.deinit(a);
+    try compute(root, .{ .x = 0, .y = 0, .w = 41, .h = 10 }, &placed, a);
+    try std.testing.expectEqual(@as(usize, 2), placed.items.len);
+    try std.testing.expectEqual(Rect{ .x = 0, .y = 0, .w = 20, .h = 10 }, placed.items[0].rect);
+    try std.testing.expectEqual(Rect{ .x = 21, .y = 0, .w = 20, .h = 10 }, placed.items[1].rect);
+}
+
+test "compute ratio 250/750 on 41-wide vertical split" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try Node.leaf(a, 1);
+    _ = try splitLeaf(root, 1, true, 2, a);
+    var placed = std.ArrayList(Placed).empty;
+    defer placed.deinit(a);
+    root.kind.split.ratio = 250;
+    try compute(root, .{ .x = 0, .y = 0, .w = 41, .h = 10 }, &placed, a);
+    try std.testing.expectEqual(Rect{ .x = 0, .y = 0, .w = 10, .h = 10 }, placed.items[0].rect);
+    try std.testing.expectEqual(Rect{ .x = 11, .y = 0, .w = 30, .h = 10 }, placed.items[1].rect);
+    placed.clearRetainingCapacity();
+    root.kind.split.ratio = 750;
+    try compute(root, .{ .x = 0, .y = 0, .w = 41, .h = 10 }, &placed, a);
+    try std.testing.expectEqual(Rect{ .x = 0, .y = 0, .w = 30, .h = 10 }, placed.items[0].rect);
+    try std.testing.expectEqual(Rect{ .x = 31, .y = 0, .w = 10, .h = 10 }, placed.items[1].rect);
+    for (placed.items) |p| try std.testing.expect(p.rect.w > 0 and p.rect.x + p.rect.w <= 41);
+}
+
+test "grow direction table on simple splits" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // vertical [1 | 2]: right grows the left pane, left grows the right pane
+    const v = try Node.leaf(a, 1);
+    _ = try splitLeaf(v, 1, true, 2, a);
+    try std.testing.expect(grow(v, 1, 3, 50));
+    try std.testing.expectEqual(@as(u16, 550), v.kind.split.ratio);
+    try std.testing.expect(grow(v, 2, 0, 50));
+    try std.testing.expectEqual(@as(u16, 500), v.kind.split.ratio);
+    try std.testing.expect(!grow(v, 1, 0, 50)); // left, but active pane is left child
+    try std.testing.expect(!grow(v, 2, 3, 50)); // right, but active pane is right child
+    try std.testing.expect(!grow(v, 1, 1, 50)); // down needs a horizontal split
+    // horizontal [3 / 4]: down grows the top pane, up grows the bottom pane
+    const h = try Node.leaf(a, 3);
+    _ = try splitLeaf(h, 3, false, 4, a);
+    try std.testing.expect(grow(h, 3, 1, 50));
+    try std.testing.expectEqual(@as(u16, 550), h.kind.split.ratio);
+    try std.testing.expect(grow(h, 4, 2, 50));
+    try std.testing.expectEqual(@as(u16, 500), h.kind.split.ratio);
+    try std.testing.expect(!grow(h, 3, 2, 50)); // up, but active pane is top child
+    try std.testing.expect(!grow(h, 4, 1, 50)); // down, but active pane is bottom child
+}
+
+test "grow picks deepest matching split in nested tree" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // root vertical [A=1 | B horizontal [C=2 / D=3]]
+    const root = try Node.leaf(a, 1);
+    _ = try splitLeaf(root, 1, true, 2, a);
+    _ = try splitLeaf(root, 2, false, 3, a);
+    try std.testing.expect(grow(root, 2, 1, 50)); // down -> inner B split
+    try std.testing.expectEqual(@as(u16, 500), root.kind.split.ratio);
+    try std.testing.expectEqual(@as(u16, 550), root.kind.split.right.kind.split.ratio);
+    try std.testing.expect(!grow(root, 2, 3, 50)); // right -> no-op: C is in root's right half
+    try std.testing.expect(grow(root, 2, 0, 50)); // left -> root split
+    try std.testing.expectEqual(@as(u16, 450), root.kind.split.ratio);
+}
+
+test "grow clamps at 100/900" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try Node.leaf(a, 1);
+    _ = try splitLeaf(root, 1, true, 2, a);
+    while (grow(root, 1, 3, 50)) {}
+    try std.testing.expectEqual(@as(u16, 900), root.kind.split.ratio);
+    try std.testing.expect(!grow(root, 1, 3, 50));
+    while (grow(root, 2, 0, 50)) {}
+    try std.testing.expectEqual(@as(u16, 100), root.kind.split.ratio);
+    try std.testing.expect(!grow(root, 2, 0, 50));
+}
+
+test "compute ratio 900 on 1000-wide rect does not overflow" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try Node.leaf(a, 1);
+    _ = try splitLeaf(root, 1, true, 2, a);
+    root.kind.split.ratio = 900;
+    var placed = std.ArrayList(Placed).empty;
+    defer placed.deinit(a);
+    try compute(root, .{ .x = 0, .y = 0, .w = 1000, .h = 24 }, &placed, a);
+    try std.testing.expectEqual(Rect{ .x = 0, .y = 0, .w = 899, .h = 24 }, placed.items[0].rect);
+    try std.testing.expectEqual(Rect{ .x = 900, .y = 0, .w = 100, .h = 24 }, placed.items[1].rect);
 }

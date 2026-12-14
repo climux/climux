@@ -35,6 +35,10 @@ climux session list
 climux session kill NAME
 climux server start
 climux server kill
+climux config set KEY VALUE
+climux config unset KEY
+climux config get KEY
+climux config list
 ```
 
 - Bare `climux` attaches to `default`, creating it if it does not exist.
@@ -54,9 +58,50 @@ The client and server rendezvous on a Unix socket:
 2. otherwise `$XDG_RUNTIME_DIR/climux-<uid>.sock`;
 3. otherwise `/tmp/climux-<uid>.sock`.
 
+## Configuration
+
+Optional config file: a POSIX sh script, evaluated once at client startup.
+Path precedence:
+
+1. `CLIMUX_CONFIG`
+2. `$XDG_CONFIG_HOME/climux/config`
+3. `$HOME/.config/climux/config`
+
+Example:
+
+```sh
+#!/bin/sh
+prefix=C-b
+default_session=work
+shell=/bin/bash
+```
+
+Settings are the shell variables `prefix` (`C-<letter>`, default `C-a`),
+`default_session` (default `default`) and `shell` (the pane shell, default
+`/bin/bash`). Shell logic is allowed since it is a script.
+
+Manage the file with `climux config`:
+
+- `set KEY VALUE` validates and writes one assignment (appended last);
+- `unset KEY` removes every `KEY=` line;
+- `get KEY` prints one effective value;
+- `list` prints all effective values (`prefix=…`, `default_session=…`,
+  `shell=…`).
+
+`set`/`unset` edit in place with an atomic write and keep unrelated lines
+(shebang, comments, custom logic); values containing shell metacharacters are
+rejected because the file is sourced. `get`/`list` evaluate the file, so they
+show what climux would actually use. Changes apply on the next start: a
+running server keeps its shell and prefix.
+
+The config is executable code running with your own privileges (same trust as
+`~/.bashrc`). It is evaluated only by the client/argv process, never by the
+server; evaluation has a 2 s timeout and errors keep the defaults (never
+fatal).
+
 ## Key bindings
 
-Prefix key: `Ctrl-A` (hardcoded).
+Prefix key: `Ctrl-A` (default; configurable, see Configuration).
 
 | Key | Action |
 | --- | --- |
@@ -64,6 +109,7 @@ Prefix key: `Ctrl-A` (hardcoded).
 | `Ctrl-A \|` | split left/right |
 | `Ctrl-A -` | split top/bottom |
 | `Ctrl-A h/j/k/l` | focus left/down/up/right |
+| `Ctrl-A H/J/K/L` | resize pane left/down/up/right |
 | `Ctrl-A c` | new window |
 | `Ctrl-A n` / `Ctrl-A p` | next / previous window |
 | `Ctrl-A x` | kill pane |
@@ -73,18 +119,19 @@ Any other key after the prefix is forwarded to the pane as-is.
 
 ## Pane shell
 
-Panes run `/bin/bash`. Query-waiting shells such as fish block until terminal
-queries are answered, and climux's VT layer does not answer them yet, so the
-shell is not configurable.
+Panes run the `shell` setting, `/bin/bash` by default. Query-waiting shells
+such as fish block until terminal queries are answered, and climux's VT layer
+does not answer them yet, so forwarded input can be swallowed; prefer a shell
+that does not wait for replies. A nonexistent path makes new panes exit
+immediately (recover with `climux config unset shell`).
 
 ## Deferred / not in MVP
 
 - Copy-mode, scrollback history and search
 - Mouse support
-- Config file
 - Multiple simultaneous clients per session (a second attach is rejected)
 - Full-screen `vim`/`htop` fidelity (the VT emulator covers an MVP sequence subset)
-- Manual split resizing, zoom and layout presets
+- Zoom and layout presets
 - Scripting / control-mode compatibility
 - Non-Linux platforms
 - Persistence across server restart

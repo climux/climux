@@ -31,6 +31,10 @@ pub const Action = enum(u8) {
     kill_window = 9,
     next_window = 10,
     prev_window = 11,
+    resize_left = 12,
+    resize_down = 13,
+    resize_up = 14,
+    resize_right = 15,
 };
 
 pub const HelloMode = enum(u8) { attach = 0, command = 1 };

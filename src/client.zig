@@ -266,6 +266,7 @@ const Client = struct {
     win: u16 = 0,
     win_count: u16 = 0,
     prefix: bool = false,
+    prefix_byte: u8 = 0x01,
     got_snapshot: bool = false,
     early_err: ?[]u8 = null,
 
@@ -389,7 +390,7 @@ fn termSize() struct { cols: u16, rows: u16 } {
     return .{ .cols = 80, .rows = 23 };
 }
 
-pub fn runAttach(alloc: std.mem.Allocator, sock_path: []const u8, name: []const u8) !u8 {
+pub fn runAttach(alloc: std.mem.Allocator, sock_path: []const u8, name: []const u8, prefix: u8) !u8 {
     try ensureServer(alloc, sock_path);
     const fd = try pty.connectUnix(sock_path);
     defer pty.closeFd(fd);
@@ -406,7 +407,7 @@ pub fn runAttach(alloc: std.mem.Allocator, sock_path: []const u8, name: []const 
     const raw = makeRaw();
     defer if (raw) restoreTermios();
 
-    var cl = Client{ .alloc = alloc, .name = try alloc.dupe(u8, "") };
+    var cl = Client{ .alloc = alloc, .name = try alloc.dupe(u8, ""), .prefix_byte = prefix };
     defer {
         for (cl.panes.items) |p| p.grid.deinit();
         cl.panes.deinit(alloc);
@@ -451,7 +452,9 @@ pub fn runAttach(alloc: std.mem.Allocator, sock_path: []const u8, name: []const 
             for (stdinbuf[0..n]) |byte| {
                 if (cl.prefix) {
                     cl.prefix = false;
-                    switch (byte) {
+                    if (byte == cl.prefix_byte) {
+                        try fwd.append(alloc, byte);
+                    } else switch (byte) {
                         'd' => {
                             if (fwd.items.len > 0) try sendFrame(alloc, fd, .input, fwd.items);
                             try sendFrame(alloc, fd, .detach, "");
@@ -464,14 +467,17 @@ pub fn runAttach(alloc: std.mem.Allocator, sock_path: []const u8, name: []const 
                         'j' => try actions.append(alloc, @intFromEnum(protocol.Action.focus_down)),
                         'k' => try actions.append(alloc, @intFromEnum(protocol.Action.focus_up)),
                         'l' => try actions.append(alloc, @intFromEnum(protocol.Action.focus_right)),
+                        'H' => try actions.append(alloc, @intFromEnum(protocol.Action.resize_left)),
+                        'J' => try actions.append(alloc, @intFromEnum(protocol.Action.resize_down)),
+                        'K' => try actions.append(alloc, @intFromEnum(protocol.Action.resize_up)),
+                        'L' => try actions.append(alloc, @intFromEnum(protocol.Action.resize_right)),
                         'c' => try actions.append(alloc, @intFromEnum(protocol.Action.new_window)),
                         'n' => try actions.append(alloc, @intFromEnum(protocol.Action.next_window)),
                         'p' => try actions.append(alloc, @intFromEnum(protocol.Action.prev_window)),
                         'x' => try actions.append(alloc, @intFromEnum(protocol.Action.kill_pane)),
-                        0x01 => try fwd.append(alloc, 0x01),
                         else => try fwd.append(alloc, byte),
                     }
-                } else if (byte == 0x01) {
+                } else if (byte == cl.prefix_byte) {
                     cl.prefix = true;
                 } else {
                     try fwd.append(alloc, byte);

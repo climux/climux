@@ -270,6 +270,10 @@ pub const Server = struct {
                 if (layout.neighbor(placed.items, win.active_pane, dir)) |nid| win.active_pane = nid;
                 s.relayout(sess) catch {};
             },
+            .resize_left, .resize_down, .resize_up, .resize_right => {
+                const dir: u8 = switch (act) { .resize_left => 0, .resize_down => 1, .resize_up => 2, else => 3 };
+                if (layout.grow(win.tree, win.active_pane, dir, 50)) s.relayout(sess) catch {};
+            },
             .new_window => {
                 _ = s.newWindow(sess, sess.cols, sess.rows) catch return;
                 sess.active_win = sess.windows.items.len - 1;
@@ -1234,4 +1238,139 @@ test "integration: rapid attach/detach cycles leave server healthy" {
         if (std.mem.indexOf(u8, out.items, "42") != null) saw42 = true;
     }
     try std.testing.expect(saw42);
+}
+
+test "integration: resize adjusts split, ratio survives terminal resize, kill fills window" {
+    const alloc = std.testing.allocator;
+    var path_buf: [128]u8 = undefined;
+    const path = std.fmt.bufPrint(&path_buf, "/tmp/climux-it-resize-{d}.sock", .{pty.myPid()}) catch unreachable;
+    const pid = try spawnTestServer(path);
+    defer killServerChild(pid);
+
+    const fd = try connectRetry(path);
+    defer pty.closeFd(fd);
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(alloc);
+
+    try sendHello(alloc, fd, "resize", 80, 24);
+    var snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    freeSnapshot(alloc, snap);
+
+    try sendAction(alloc, fd, .split_vertical);
+    snap = (try waitSnapshot(alloc, fd, &buf, 2)) orelse return error.SnapshotTimeout;
+    freeSnapshot(alloc, snap);
+
+    // resize_right moves the border only when the active pane is the left one
+    try sendAction(alloc, fd, .focus_left);
+    snap = (try waitSnapshot(alloc, fd, &buf, 2)) orelse return error.SnapshotTimeout;
+    var left_id: u32 = 0;
+    var right_id: u32 = 0;
+    var left_w0: u16 = 0;
+    var right_w0: u16 = 0;
+    for (snap.panes) |p| {
+        if (p.active) {
+            left_id = p.id;
+            left_w0 = p.w;
+            try std.testing.expectEqual(@as(u16, 0), p.x); // focus_left landed on the left pane
+        } else {
+            right_id = p.id;
+            right_w0 = p.w;
+        }
+    }
+    freeSnapshot(alloc, snap);
+    try std.testing.expect(left_id != 0 and right_id != 0);
+    try std.testing.expectEqual(@as(u16, 80), left_w0 + 1 + right_w0);
+
+    // edge no-op: the left pane has no border to its left, so no snapshot is sent
+    try sendAction(alloc, fd, .resize_left);
+    var noop_snap = false;
+    while (true) {
+        const f = (try readFrameTimeout(fd, &buf, alloc, 500)) orelse break;
+        defer alloc.free(f.payload);
+        if (f.tag == .snapshot) noop_snap = true;
+    }
+    try std.testing.expect(!noop_snap);
+
+    try sendAction(alloc, fd, .resize_right);
+    snap = (try waitSnapshot(alloc, fd, &buf, 2)) orelse return error.SnapshotTimeout;
+    var left_w1: u16 = 0;
+    var left_h1: u16 = 0;
+    var right_w1: u16 = 0;
+    for (snap.panes) |p| {
+        if (p.id == left_id) {
+            left_w1 = p.w;
+            left_h1 = p.h;
+        } else {
+            right_w1 = p.w;
+        }
+    }
+    freeSnapshot(alloc, snap);
+    try std.testing.expect(left_w1 > left_w0);
+    try std.testing.expect(right_w1 < right_w0);
+    try std.testing.expectEqual(@as(u16, 80), left_w1 + 1 + right_w1);
+
+    // stty size in the (active, left) pane reports the new rows/cols
+    try sendTag(alloc, fd, .input, "stty size\n");
+    var want_buf: [32]u8 = undefined;
+    const want = std.fmt.bufPrint(&want_buf, "{d} {d}", .{ left_h1, left_w1 }) catch unreachable;
+    var saw_stty = false;
+    var guard: usize = 0;
+    while (!saw_stty and guard < 40) : (guard += 1) {
+        const f = (try readFrameTimeout(fd, &buf, alloc, 3000)) orelse break;
+        defer alloc.free(f.payload);
+        if (f.tag == .pane_output and f.payload.len > 4 and std.mem.indexOf(u8, f.payload[4..], want) != null) saw_stty = true;
+    }
+    try std.testing.expect(saw_stty);
+
+    // terminal resize keeps the ratio: left ~55% of the usable width, panes still tile
+    var rp: [4]u8 = undefined;
+    std.mem.writeInt(u16, rp[0..2], 120, .little);
+    std.mem.writeInt(u16, rp[2..4], 30, .little);
+    try sendTag(alloc, fd, .resize, &rp);
+    snap = (try waitSnapshot(alloc, fd, &buf, 2)) orelse return error.SnapshotTimeout;
+    var lx: u16 = 0;
+    var lw: u16 = 0;
+    var rx: u16 = 0;
+    var rw: u16 = 0;
+    var lh: u16 = 0;
+    var rh: u16 = 0;
+    for (snap.panes) |p| {
+        if (p.id == left_id) {
+            lx = p.x;
+            lw = p.w;
+            lh = p.h;
+        } else {
+            rx = p.x;
+            rw = p.w;
+            rh = p.h;
+        }
+    }
+    freeSnapshot(alloc, snap);
+    try std.testing.expectEqual(@as(u16, 0), lx);
+    try std.testing.expectEqual(lw + 1, rx);
+    try std.testing.expectEqual(@as(u16, 120), lw + 1 + rw);
+    try std.testing.expectEqual(@as(u16, 30), lh);
+    try std.testing.expectEqual(@as(u16, 30), rh);
+    const permille = @as(u32, lw) * 1000 / 119; // 550 after one resize_right, within rounding
+    try std.testing.expect(permille >= 525 and permille <= 575);
+
+    // kill the resized pane: survivor fills the window and its stty size matches
+    try sendAction(alloc, fd, .kill_pane);
+    snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    try std.testing.expectEqual(@as(u16, 0), snap.panes[0].x);
+    try std.testing.expectEqual(@as(u16, 0), snap.panes[0].y);
+    try std.testing.expectEqual(@as(u16, 120), snap.panes[0].w);
+    try std.testing.expectEqual(@as(u16, 30), snap.panes[0].h);
+    try std.testing.expectEqual(right_id, snap.panes[0].id);
+    freeSnapshot(alloc, snap);
+
+    try sendTag(alloc, fd, .input, "stty size\n");
+    var saw_stty2 = false;
+    guard = 0;
+    while (!saw_stty2 and guard < 40) : (guard += 1) {
+        const f = (try readFrameTimeout(fd, &buf, alloc, 3000)) orelse break;
+        defer alloc.free(f.payload);
+        if (f.tag == .pane_output and f.payload.len > 4 and std.mem.indexOf(u8, f.payload[4..], "30 120") != null) saw_stty2 = true;
+    }
+    try std.testing.expect(saw_stty2);
 }
