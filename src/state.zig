@@ -4,7 +4,7 @@ const std = @import("std");
 const vt = @import("vt.zig");
 
 pub const magic = "CLS1";
-pub const version: u8 = 1;
+pub const version: u8 = 2;
 
 const max_name: usize = 64;
 const max_dim: usize = 1000;
@@ -32,6 +32,7 @@ pub const Window = struct {
     active_pane: u32,
     tree: []const u8,
     panes: []const Pane,
+    name: []const u8 = "",
 };
 
 pub const Session = struct {
@@ -98,6 +99,9 @@ pub fn encode(alloc: std.mem.Allocator, snap: Snapshot) ![]u8 {
             try putU32(&out, alloc, win.active_pane);
             try putU16(&out, alloc, std.math.cast(u16, win.tree.len) orelse return error.TooMany);
             try putBytes(&out, alloc, win.tree);
+            if (win.name.len > max_name) return error.NameTooLong;
+            try putU16(&out, alloc, @intCast(win.name.len));
+            try putBytes(&out, alloc, win.name);
             try putU16(&out, alloc, std.math.cast(u16, win.panes.len) orelse return error.TooMany);
             for (win.panes) |p| {
                 if (p.cwd.len > 4096) return error.NameTooLong;
@@ -198,13 +202,17 @@ pub fn decode(alloc: std.mem.Allocator, bytes: []const u8) ?Snapshot {
             const tree_len = r.u16v() orelse return null;
             if (tree_len == 0) return null;
             const tree_bytes = r.take(tree_len) orelse return null;
+            const wname_len = r.u16v() orelse return null;
+            if (wname_len > max_name) return null;
+            const wname_bytes = r.take(wname_len) orelse return null;
             const pane_count = r.u16v() orelse return null;
             if (pane_count == 0 or pane_count > max_count) return null;
 
             const tree = alloc.dupe(u8, tree_bytes) catch return null;
-            const panes = alloc.alloc(Pane, pane_count) catch { alloc.free(tree); return null; };
+            const wname = alloc.dupe(u8, wname_bytes) catch { alloc.free(tree); return null; };
+            const panes = alloc.alloc(Pane, pane_count) catch { alloc.free(wname); alloc.free(tree); return null; };
             for (panes) |*p| p.* = .{ .id = 0, .grid_cols = 0, .grid_rows = 0, .cwd = &.{}, .hist_cols = 0, .hist_cells = &.{} };
-            win_slot.* = .{ .zoomed = zoomed_b == 1, .active_pane = active_pane, .tree = tree, .panes = panes };
+            win_slot.* = .{ .zoomed = zoomed_b == 1, .active_pane = active_pane, .tree = tree, .panes = panes, .name = wname };
 
             for (panes) |*pane_slot| {
                 const id = r.u32v() orelse return null;
@@ -259,6 +267,7 @@ fn freeWindow(alloc: std.mem.Allocator, win: Window) void {
     for (win.panes) |p| freePane(alloc, p);
     if (win.panes.len > 0) alloc.free(win.panes);
     if (win.tree.len > 0) alloc.free(win.tree);
+    if (win.name.len > 0) alloc.free(win.name);
 }
 fn freeSession(alloc: std.mem.Allocator, sess: Session) void {
     for (sess.windows) |win| freeWindow(alloc, win);
@@ -404,7 +413,7 @@ test "state decode rejects missing/truncated/wrong-magic/wrong-version" {
     // wrong magic
     try std.testing.expect(decode(a, "NOPE\x01\x00\x00") == null);
     // wrong version
-    try std.testing.expect(decode(a, "CLS1\x02\x00\x00") == null);
+    try std.testing.expect(decode(a, "CLS1\x01\x00\x00") == null);
     // truncated header
     try std.testing.expect(decode(a, "CLS") == null);
 

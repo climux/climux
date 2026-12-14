@@ -123,6 +123,7 @@ Prefix key: `Ctrl-A` (default; configurable, see Configuration).
 | `Ctrl-A z` | zoom active pane (toggle full window) |
 | `Ctrl-A [` | enter copy mode (scrollback; `q`/Esc exits) |
 | `Ctrl-A /` | search (prompt; Enter finds, `n`/`N` next/prev in copy mode) |
+| `Ctrl-A :` | command mode (run a climux command without the `climux` prefix) |
 | `Ctrl-A Ctrl-A` | send a literal `Ctrl-A` to the pane |
 
 Any key after the prefix not listed above is forwarded to the pane as-is.
@@ -152,6 +153,13 @@ Yank sends OSC 52 to the outer terminal and also pipes the text to
 ignore OSC 52 unless enabled, e.g. `allowwindowops = 1` in st's `config.h`).
 Search: `Ctrl-A /` opens a prompt; Enter jumps to a match; in copy mode `n`/`N` repeat next/prev. Literal, case-insensitive.
 
+### Command mode
+
+`Ctrl-A :` opens a `:` prompt on the status row. Type a climux command without
+the leading `climux` (for example `window close`, `window rename job-a`,
+`session close`, `session rename work`, `config set shell /bin/bash`) and press
+Enter; Esc cancels.
+
 ## Mouse
 
 Mouse reporting is enabled while attached (SGR encoding, restored on exit).
@@ -163,7 +171,7 @@ locally instead. Middle-click paste is not implemented.
 
 Status row (tabs): left-press the session name to switch sessions; left-press a
 window tab to activate it; middle-press a window tab to close it; right-press a
-window tab for a Rename/Close menu (Rename not implemented yet); left-press `+`
+window tab for a Rename/Close menu (Rename opens a status-row prompt); left-press `+`
 to create a window. The active pane's cwd is shown on the right side.
 
 ## Pane shell
@@ -173,10 +181,3 @@ such as fish block until terminal queries are answered, and climux's VT layer
 does not answer them yet, so forwarded input can be swallowed; prefer a shell
 that does not wait for replies. A nonexistent path makes new panes exit
 immediately (recover with `climux config unset shell`).
-
-## Deferred / not in MVP
-
-- Full-screen `vim`/`htop` fidelity (the VT emulator covers an MVP sequence subset)
-- Layout presets
-- Scripting / control-mode compatibility
-- Windows (macOS/BSD port in progress: `docs/plans/non-linux-platforms.md`)
