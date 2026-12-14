@@ -109,6 +109,74 @@ fn removeInner(node: *Node, target: u32) ?*Node {
     }
 }
 
+/// Drag-resize: if (x,y) lies on a split border inside rect, set that split's
+/// ratio so the border follows the pointer. Returns true if a split changed.
+pub fn resizeAt(node: *Node, rect: Rect, x: u16, y: u16) bool {
+    return resizeAtInner(node, rect, x, y, false);
+}
+
+/// Like resizeAt but accepts any point within the split rect (for an active drag).
+pub fn resizeAtLoose(node: *Node, rect: Rect, x: u16, y: u16) bool {
+    return resizeAtInner(node, rect, x, y, true);
+}
+
+fn resizeAtInner(node: *Node, rect: Rect, x: u16, y: u16, loose: bool) bool {
+    switch (node.kind) {
+        .leaf => return false,
+        .split => {
+            const s = node.kind.split;
+            if (s.vertical) {
+                if (rect.w < 3) return false;
+                const lw = splitSize(rect.w - 1, s.ratio);
+                const border_x = rect.x + lw;
+                const in_y = y >= rect.y and y < rect.y + rect.h;
+                if (in_y and x == border_x) {
+                    return setSplitRatio(node, rect.w - 1, if (x > rect.x) x - rect.x else 1);
+                }
+                if (loose and in_y and x >= rect.x and x < rect.x + rect.w) {
+                    // Prefer a deeper split that also contains the point.
+                    if (x < border_x) {
+                        if (resizeAtInner(s.left, .{ .x = rect.x, .y = rect.y, .w = lw, .h = rect.h }, x, y, true)) return true;
+                    } else if (x > border_x) {
+                        if (resizeAtInner(s.right, .{ .x = rect.x + lw + 1, .y = rect.y, .w = rect.w - lw - 1, .h = rect.h }, x, y, true)) return true;
+                    }
+                    return setSplitRatio(node, rect.w - 1, if (x > rect.x) @min(x - rect.x, rect.w - 1) else 1);
+                }
+                if (x < border_x) return resizeAtInner(s.left, .{ .x = rect.x, .y = rect.y, .w = lw, .h = rect.h }, x, y, loose);
+                if (x > border_x) return resizeAtInner(s.right, .{ .x = rect.x + lw + 1, .y = rect.y, .w = rect.w - lw - 1, .h = rect.h }, x, y, loose);
+                return false;
+            } else {
+                if (rect.h < 3) return false;
+                const lh = splitSize(rect.h - 1, s.ratio);
+                const border_y = rect.y + lh;
+                const in_x = x >= rect.x and x < rect.x + rect.w;
+                if (in_x and y == border_y) {
+                    return setSplitRatio(node, rect.h - 1, if (y > rect.y) y - rect.y else 1);
+                }
+                if (loose and in_x and y >= rect.y and y < rect.y + rect.h) {
+                    if (y < border_y) {
+                        if (resizeAtInner(s.left, .{ .x = rect.x, .y = rect.y, .w = rect.w, .h = lh }, x, y, true)) return true;
+                    } else if (y > border_y) {
+                        if (resizeAtInner(s.right, .{ .x = rect.x, .y = rect.y + lh + 1, .w = rect.w, .h = rect.h - lh - 1 }, x, y, true)) return true;
+                    }
+                    return setSplitRatio(node, rect.h - 1, if (y > rect.y) @min(y - rect.y, rect.h - 1) else 1);
+                }
+                if (y < border_y) return resizeAtInner(s.left, .{ .x = rect.x, .y = rect.y, .w = rect.w, .h = lh }, x, y, loose);
+                if (y > border_y) return resizeAtInner(s.right, .{ .x = rect.x, .y = rect.y + lh + 1, .w = rect.w, .h = rect.h - lh - 1 }, x, y, loose);
+                return false;
+            }
+        },
+    }
+}
+
+fn setSplitRatio(node: *Node, avail: u16, want: u16) bool {
+    const raw = @as(u32, want) * 1000 / @as(u32, avail);
+    const next: u16 = @intCast(std.math.clamp(raw, @as(u32, 100), @as(u32, 900)));
+    if (next == node.kind.split.ratio) return false;
+    node.kind.split.ratio = next;
+    return true;
+}
+
 /// Move the deepest border matching `dir` (0 left,1 down,2 up,3 right) toward
 /// leaf `target`. Returns false if nothing matched or the clamp blocked a change.
 pub fn grow(node: *Node, target: u32, dir: u8, delta: u16) bool {

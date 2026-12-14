@@ -54,6 +54,7 @@ const Session = struct {
     cols: u16 = 80,
     rows: u16 = 24,
     copy: ?Copy = null,
+    border_drag: bool = false,
 };
 const Client = struct {
     fd: i32,
@@ -744,7 +745,30 @@ pub const Server = struct {    alloc: std.mem.Allocator,
     }
 
     fn handleMouse(s: *Server, sess: *Session, ev: protocol.MouseEvent) !void {
-        const pane = s.hitPane(sess, ev.x, ev.y) orelse return;
+        if (ev.kind == protocol.MouseKind.release) sess.border_drag = false;
+        if (sess.border_drag and ev.kind == protocol.MouseKind.drag) {
+            if (activeWindow(sess)) |win| {
+                if (layout.resizeAtLoose(win.tree, .{ .x = 0, .y = 0, .w = sess.cols, .h = sess.rows }, ev.x, ev.y)) {
+                    win.zoomed = false;
+                    s.relayout(sess) catch {};
+                }
+            }
+            return;
+        }
+        const maybe_pane = s.hitPane(sess, ev.x, ev.y);
+        if (maybe_pane == null) {
+            if (ev.kind == protocol.MouseKind.press) {
+                if (activeWindow(sess)) |win| {
+                    if (layout.resizeAt(win.tree, .{ .x = 0, .y = 0, .w = sess.cols, .h = sess.rows }, ev.x, ev.y)) {
+                        sess.border_drag = true;
+                        win.zoomed = false;
+                        s.relayout(sess) catch {};
+                    }
+                }
+            }
+            return;
+        }
+        const pane = maybe_pane.?;
         const win = pane.window;
         const g = pane.grid;
         const vp = VPos{ .row = ev.y - pane.rect.y, .col = ev.x - pane.rect.x };

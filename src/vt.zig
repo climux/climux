@@ -124,6 +124,12 @@ pub const Grid = struct {
     alt: bool = false,
     mouse_mode: u8 = 0, // app-requested mouse tracking bits (mouse_* constants)
     pending_wrap: bool = false,
+    autowrap: bool = true, // DECAWM ?7
+    origin_mode: bool = false, // DECOM ?6
+    cursor_visible: bool = true, // DECTCEM ?25
+    bracketed_paste: bool = false, // ?2004
+    focus_events: bool = false, // ?1004
+    last_cp: u21 = ' ', // for REP (CSI b)
     history: ?History = null, // enabled only for server-side panes
     state: State = .ground,
     csi_buf: [64]u8 = undefined,
@@ -235,15 +241,24 @@ pub const Grid = struct {
     }
     fn putCp(g: *Grid, cp: u21) void {
         if (g.pending_wrap) {
-            g.pending_wrap = false;
-            g.cx = 0;
-            g.linefeed();
+            if (!g.autowrap) {
+                g.pending_wrap = false;
+                // overwrite last column
+            } else {
+                g.pending_wrap = false;
+                g.cx = 0;
+                g.linefeed();
+            }
         }
-        if (g.cx >= g.cols) { g.pending_wrap = true; return; }
         if (g.cy >= g.rows) return;
         g.cells[g.cy * g.cols + g.cx] = .{ .cp = cp, .fg = g.cur_fg, .bg = g.cur_bg, .attrs = g.cur_attrs };
-        g.cx += 1;
-        if (g.cx >= g.cols) { g.cx = g.cols - 1; g.pending_wrap = true; }
+        g.last_cp = cp;
+        if (g.cx + 1 >= g.cols) {
+            g.cx = g.cols - 1;
+            g.pending_wrap = g.autowrap;
+        } else {
+            g.cx += 1;
+        }
     }
     fn eraseRange(g: *Grid, from: usize, to_excl: usize) void {
         for (from..@min(to_excl, g.cells.len)) |i| g.cells[i] = g.blank();
@@ -280,6 +295,9 @@ pub const Grid = struct {
         g.cur_fg = 0xFFFF; g.cur_bg = 0xFFFF; g.cur_attrs = 0;
         g.scroll_top = 0; g.scroll_bottom = g.rows - 1;
         g.pending_wrap = false;
+        g.autowrap = true; g.origin_mode = false; g.cursor_visible = true;
+        g.bracketed_paste = false; g.focus_events = false; g.last_cp = ' ';
+        g.mouse_mode = 0;
     }
 
     fn sgr(g: *Grid, params: []const i32) void {
@@ -352,18 +370,28 @@ pub const Grid = struct {
         const params = pbuf[0..n];
         const p0 = paramOr(params, 0, 1);
         switch (final) {
-            'A' => g.cy = g.cy -| @as(usize, @intCast(@max(0, p0))),
-            'B' => g.cy = @min(g.rows - 1, g.cy + @as(usize, @intCast(@max(0, p0)))),
+            'A' => {
+                const top = if (g.origin_mode) g.scroll_top else 0;
+                g.cy = if (g.cy >= top + @as(usize, @intCast(@max(0, p0)))) g.cy - @as(usize, @intCast(@max(0, p0))) else top;
+            },
+            'B' => {
+                const bot = if (g.origin_mode) g.scroll_bottom else g.rows - 1;
+                g.cy = @min(bot, g.cy + @as(usize, @intCast(@max(0, p0))));
+            },
             'C' => g.cx = @min(g.cols - 1, g.cx + @as(usize, @intCast(@max(0, p0)))),
             'D' => g.cx = g.cx -| @as(usize, @intCast(@max(0, p0))),
-            'E' => { g.cy = @min(g.rows - 1, g.cy + @as(usize, @intCast(@max(0, p0)))); g.cx = 0; },
-            'F' => { g.cy = g.cy -| @as(usize, @intCast(@max(0, p0))); g.cx = 0; },
+            'E' => { const bot = if (g.origin_mode) g.scroll_bottom else g.rows - 1; g.cy = @min(bot, g.cy + @as(usize, @intCast(@max(0, p0)))); g.cx = 0; },
+            'F' => { const top = if (g.origin_mode) g.scroll_top else 0; const nup: usize = @intCast(@max(0, p0)); g.cy = if (g.cy >= top + nup) g.cy - nup else top; g.cx = 0; },
             'G' => g.cx = @min(g.cols - 1, @as(usize, @intCast(@max(0, p0))) -| 1),
-            'd' => g.cy = @min(g.rows - 1, @as(usize, @intCast(@max(0, p0))) -| 1),
+            'd' => {
+                const rr: usize = @as(usize, @intCast(@max(0, p0))) -| 1;
+                g.cy = if (g.origin_mode) @min(g.scroll_bottom, g.scroll_top + rr) else @min(g.rows - 1, rr);
+            },
             'H', 'f' => {
                 const row = paramOr(params, 0, 1);
                 const col = if (params.len > 1) paramOr(params, 1, 1) else 1;
-                g.cy = @min(g.rows - 1, @as(usize, @intCast(@max(0, row))) -| 1);
+                const rr: usize = @as(usize, @intCast(@max(0, row))) -| 1;
+                g.cy = if (g.origin_mode) @min(g.scroll_bottom, g.scroll_top + rr) else @min(g.rows - 1, rr);
                 g.cx = @min(g.cols - 1, @as(usize, @intCast(@max(0, col))) -| 1);
             },
             'J' => {
@@ -417,6 +445,11 @@ pub const Grid = struct {
                 const cnt: usize = @min(g.cols - g.cx, @as(usize, @intCast(@max(0, p0))));
                 for (g.cx..g.cx + cnt) |x| g.cells[g.cy * g.cols + x] = g.blank();
             },
+            'b' => if (!g.csi_special) {
+                const cnt: usize = @intCast(@max(0, p0));
+                var i: usize = 0;
+                while (i < cnt) : (i += 1) g.putCp(g.last_cp);
+            },
             'm' => if (!g.csi_special) g.sgr(params),
             'r' => {
                 if (!g.csi_special) {
@@ -425,7 +458,7 @@ pub const Grid = struct {
                     if (n > 0 and params[0] > 0) top = @min(g.rows - 1, @as(usize, @intCast(params[0])) - 1);
                     if (n > 1 and params[1] > 0) bot = @min(g.rows - 1, @as(usize, @intCast(params[1])) - 1);
                     if (top < bot) { g.scroll_top = top; g.scroll_bottom = bot; }
-                    g.cx = 0; g.cy = 0; g.pending_wrap = false;
+                    g.cx = 0; g.cy = if (g.origin_mode) g.scroll_top else 0; g.pending_wrap = false;
                 }
             },
             's' => if (!g.csi_special) { g.saved_cx = g.cx; g.saved_cy = g.cy; },
@@ -436,6 +469,12 @@ pub const Grid = struct {
                     for (params) |mode| {
                         switch (mode) {
                             47, 1047, 1049 => if (on) try g.enterAlt() else g.exitAlt(),
+                            6 => { g.origin_mode = on; g.cx = 0; g.cy = if (on) g.scroll_top else 0; g.pending_wrap = false; },
+                            7 => g.autowrap = on,
+                            25 => g.cursor_visible = on,
+                            2004 => g.bracketed_paste = on,
+                            1004 => g.focus_events = on,
+                            1 => {}, // DECCKM - cursor key mode; client forwards raw keys, no-op
                             // Mouse tracking: button/drag/motion and the
                             // encodings are each mutually exclusive.
                             9, 1000, 1002, 1003, 1005, 1006, 1015 => {
@@ -475,11 +514,32 @@ pub const Grid = struct {
             },
             // DA1 only: a reported xterm version (DA2) would enable modifyOtherKeys.
             'c' => if (!g.csi_special and (n == 0 or params[0] == 0)) try resp.appendSlice(alloc, "\x1b[?1;2c"),
-            // DECRQM: conservative "not recognized" — the grid tracks no mode state.
+            // DECRQM: report actual state for modes we track.
             'p' => if (g.csi_private and g.csi_dollar) {
                 var tmp: [32]u8 = undefined;
                 const mode: i32 = if (n > 0) params[0] else 0;
-                const s = std.fmt.bufPrint(&tmp, "\x1b[?{d};0$y", .{mode}) catch "";
+                const set: bool = switch (mode) {
+                    1 => false, // DECCKM
+                    6 => g.origin_mode,
+                    7 => g.autowrap,
+                    25 => g.cursor_visible,
+                    47, 1047, 1049 => g.alt,
+                    1004 => g.focus_events,
+                    2004 => g.bracketed_paste,
+                    9 => (g.mouse_mode & mouse_x10) != 0,
+                    1000 => (g.mouse_mode & mouse_button) != 0,
+                    1002 => (g.mouse_mode & mouse_drag) != 0,
+                    1003 => (g.mouse_mode & mouse_motion) != 0,
+                    1005 => (g.mouse_mode & mouse_utf8) != 0,
+                    1006 => (g.mouse_mode & mouse_sgr) != 0,
+                    1015 => (g.mouse_mode & mouse_urxvt) != 0,
+                    else => {
+                        const s = std.fmt.bufPrint(&tmp, "\x1b[?{d};0$y", .{mode}) catch "";
+                        try resp.appendSlice(alloc, s);
+                        return;
+                    },
+                };
+                const s = std.fmt.bufPrint(&tmp, "\x1b[?{d};{d}$y", .{ mode, @as(u8, if (set) 1 else 2) }) catch "";
                 try resp.appendSlice(alloc, s);
             },
             else => {},
@@ -861,7 +921,7 @@ test "tracks mouse private modes" {
     try std.testing.expect(g.mouse_mode == 0);
 }
 
-test "DA1 and DECRQM reply conservatively, DA2 stays silent" {
+test "DA1 and DECRQM reply truthfully, DA2 stays silent" {
     const a = std.testing.allocator;
     const g = try Grid.init(a, 10, 5);
     defer g.deinit();
@@ -873,11 +933,17 @@ test "DA1 and DECRQM reply conservatively, DA2 stays silent" {
     try g.feed("\x1b[0c", &resp);
     try std.testing.expectEqualStrings("\x1b[?1;2c", resp.items);
     resp.clearRetainingCapacity();
+    // ?25 cursor visible defaults on -> set (1)
     try g.feed("\x1b[?25$p", &resp);
-    try std.testing.expectEqualStrings("\x1b[?25;0$y", resp.items);
+    try std.testing.expectEqualStrings("\x1b[?25;1$y", resp.items);
     resp.clearRetainingCapacity();
-    try g.feed("\x1b[?1049$p", &resp); // tracked mode still reports "not recognized"
-    try std.testing.expectEqualStrings("\x1b[?1049;0$y", resp.items);
+    // alt screen off -> reset (2)
+    try g.feed("\x1b[?1049$p", &resp);
+    try std.testing.expectEqualStrings("\x1b[?1049;2$y", resp.items);
+    resp.clearRetainingCapacity();
+    // unknown mode -> not recognized (0)
+    try g.feed("\x1b[?999$p", &resp);
+    try std.testing.expectEqualStrings("\x1b[?999;0$y", resp.items);
     resp.clearRetainingCapacity();
     try g.feed("\x1b[>c", &resp); // DA2: no xterm version, ever
     try std.testing.expectEqualStrings("", resp.items);
