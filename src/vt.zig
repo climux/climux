@@ -90,6 +90,18 @@ pub const History = struct {
     }
 };
 
+fn rgbTo256(r: u8, g: u8, b: u8) u16 {
+    if (r == g and g == b) {
+        if (r < 8) return 16;
+        if (r > 248) return 231;
+        return @intCast(232 + (@as(u16, r) - 8) * 24 / 247);
+    }
+    const ri: u16 = @as(u16, r) * 5 / 255;
+    const gi: u16 = @as(u16, g) * 5 / 255;
+    const bi: u16 = @as(u16, b) * 5 / 255;
+    return 16 + 36 * ri + 6 * gi + bi;
+}
+
 const State = enum { ground, esc, csi, osc, osc_esc, dcs, esc_skip, hash_skip };
 
 pub const Grid = struct {
@@ -294,7 +306,12 @@ pub const Grid = struct {
                         if (is_fg) g.cur_fg = idx else g.cur_bg = idx;
                         i += 2;
                     } else if (i + 4 < n and ps[i + 1] == 2) {
-                        i += 4; // truecolor: stored as default (deferred per plan)
+                        const rv: u8 = @intCast(@max(0, @min(255, ps[i + 2])));
+                        const gv: u8 = @intCast(@max(0, @min(255, ps[i + 3])));
+                        const bv: u8 = @intCast(@max(0, @min(255, ps[i + 4])));
+                        const idx = rgbTo256(rv, gv, bv);
+                        if (is_fg) g.cur_fg = idx else g.cur_bg = idx;
+                        i += 4;
                     } else if (i + 1 < n) i += 1;
                 },
                 39 => g.cur_fg = 0xFFFF,
