@@ -113,6 +113,7 @@ Prefix key: `Ctrl-A` (default; configurable, see Configuration).
 | `Ctrl-A c` | new window |
 | `Ctrl-A n` / `Ctrl-A p` | next / previous window |
 | `Ctrl-A x` | kill pane |
+| `Ctrl-A z` | zoom active pane (toggle full window) |
 | `Ctrl-A Ctrl-A` | send a literal `Ctrl-A` to the pane |
 
 Any other key after the prefix is forwarded to the pane as-is.
@@ -131,7 +132,7 @@ immediately (recover with `climux config unset shell`).
 - Mouse support
 - Multiple simultaneous clients per session (a second attach is rejected)
 - Full-screen `vim`/`htop` fidelity (the VT emulator covers an MVP sequence subset)
-- Zoom and layout presets
+- Layout presets
 - Scripting / control-mode compatibility
 - Non-Linux platforms
 - Persistence across server restart

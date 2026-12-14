@@ -3,7 +3,7 @@ const std = @import("std");
 pub const vt = @import("vt.zig");
 
 pub const max_frame = 1 << 20;
-pub const version: u8 = 1;
+pub const version: u8 = 2;
 
 pub const Tag = enum(u8) {
     hello = 1, // client->server: ver, mode, cmd, cols u16, rows u16, name
@@ -35,6 +35,15 @@ pub const Action = enum(u8) {
     resize_down = 13,
     resize_up = 14,
     resize_right = 15,
+    zoom_toggle = 16, // toggle full-window zoom of the active pane (prefix z)
+    copy_mode = 17, // enter view-only copy mode at the live bottom (prefix [)
+    copy_exit = 18,
+    copy_up = 19,
+    copy_down = 20,
+    copy_page_up = 21,
+    copy_page_down = 22,
+    copy_home = 23, // oldest retained line
+    copy_end = 24, // live bottom
 };
 
 pub const HelloMode = enum(u8) { attach = 0, command = 1 };
@@ -92,12 +101,14 @@ pub fn parseHello(p: []const u8) !Hello {
 // name_len u16 + name, then per pane: id u32, x u16, y u16, w u16, h u16,
 // active u8, curx u16, cury u16, gcols u16, grows u16,
 // cur_fg u16, cur_bg u16, cur_attrs u8, scroll_top u16, scroll_bottom u16,
-// saved_cx u16, saved_cy u16, alt u8, pending_wrap u8, has_saved u8,
-// [saved_main cells if has_saved], cells[grows*gcols]
+// saved_cx u16, saved_cy u16, alt u8, pending_wrap u8, copy_offset u16,
+// has_saved u8, [saved_main cells if has_saved], cells[grows*gcols]
 // each cell: cp u32, fg u16, bg u16, attrs u8 (9 bytes, little-endian).
+// copy_offset: 0 = live; > 0 = cells are the copy-mode viewport, that many
+// lines back from the bottom (the client suppresses pane_output meanwhile).
 pub const PaneSnap = struct {
     id: u32, x: u16, y: u16, w: u16, h: u16, active: bool, curx: u16, cury: u16,
-    grid_cols: u16, grid_rows: u16, cells: []vt.Cell,
+    grid_cols: u16, grid_rows: u16, cells: []vt.Cell, copy_offset: u16 = 0,
     cur_fg: u16 = 0xFFFF, cur_bg: u16 = 0xFFFF, cur_attrs: u8 = 0,
     scroll_top: u16 = 0, scroll_bottom: u16 = 0, saved_cx: u16 = 0, saved_cy: u16 = 0,
     alt: bool = false, pending_wrap: bool = false, saved_main: ?[]vt.Cell = null,
@@ -130,6 +141,7 @@ pub fn snapshotPayload(alloc: std.mem.Allocator, s: Snapshot) ![]u8 {
         try w16(&b, alloc, p.scroll_top); try w16(&b, alloc, p.scroll_bottom);
         try w16(&b, alloc, p.saved_cx); try w16(&b, alloc, p.saved_cy);
         try b.append(alloc, @intFromBool(p.alt)); try b.append(alloc, @intFromBool(p.pending_wrap));
+        try w16(&b, alloc, p.copy_offset);
         try b.append(alloc, @intFromBool(p.saved_main != null));
         if (p.saved_main) |sm| for (sm) |c| {
             try w32(&b, alloc, @intCast(c.cp));
@@ -183,9 +195,10 @@ pub fn parseSnapshot(alloc: std.mem.Allocator, p: []const u8) !Snapshot {
         const scroll_top = try r.rd16(); const scroll_bottom = try r.rd16();
         const saved_cx = try r.rd16(); const saved_cy = try r.rd16();
         const alt = (try r.rd8()) != 0; const pending_wrap = (try r.rd8()) != 0;
+        const copy_offset = try r.rd16();
         const has_saved = (try r.rd8()) != 0;
         const n: usize = @as(usize, gc) * gr;
-        panes[i] = .{ .id = id, .x = x, .y = y, .w = w, .h = h, .active = active, .curx = curx, .cury = cury, .grid_cols = gc, .grid_rows = gr, .cells = &.{}, .cur_fg = cur_fg, .cur_bg = cur_bg, .cur_attrs = cur_attrs, .scroll_top = scroll_top, .scroll_bottom = scroll_bottom, .saved_cx = saved_cx, .saved_cy = saved_cy, .alt = alt, .pending_wrap = pending_wrap };
+        panes[i] = .{ .id = id, .x = x, .y = y, .w = w, .h = h, .active = active, .curx = curx, .cury = cury, .grid_cols = gc, .grid_rows = gr, .cells = &.{}, .copy_offset = copy_offset, .cur_fg = cur_fg, .cur_bg = cur_bg, .cur_attrs = cur_attrs, .scroll_top = scroll_top, .scroll_bottom = scroll_bottom, .saved_cx = saved_cx, .saved_cy = saved_cy, .alt = alt, .pending_wrap = pending_wrap };
         if (has_saved) panes[i].saved_main = try readCells(alloc, &r, n);
         panes[i].cells = try readCells(alloc, &r, n);
     }

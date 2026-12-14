@@ -21,6 +21,7 @@ const Pane = struct {
 const Window = struct {
     tree: *layout.Node,
     active_pane: u32,
+    zoomed: bool = false,
 };
 const Session = struct {
     name: []u8,
@@ -111,6 +112,10 @@ pub const Server = struct {
         var out = std.ArrayList(layout.Placed).empty;
         if (sess.windows.items.len == 0) return out;
         const win = sess.windows.items[@min(sess.active_win, sess.windows.items.len - 1)];
+        if (win.zoomed) {
+            try out.append(s.alloc, .{ .id = win.active_pane, .rect = .{ .x = 0, .y = 0, .w = sess.cols, .h = sess.rows } });
+            return out;
+        }
         try layout.compute(win.tree, .{ .x = 0, .y = 0, .w = sess.cols, .h = sess.rows }, &out, s.alloc);
         return out;
     }
@@ -170,6 +175,7 @@ pub const Server = struct {
             if (p == pane) { _ = s.panes.swapRemove(i); break; }
         }
         // remove leaf from tree
+        win.zoomed = false; // any pane destruction exits zoom (kill_pane and shell exit alike)
         var scratch: layout.Node = undefined;
         if (win.tree.kind == .leaf and win.tree.kind.leaf == pane.id) {
             // last pane in window -> remove window
@@ -253,6 +259,7 @@ pub const Server = struct {
         const win = activeWindow(sess) orelse return;
         switch (act) {
             .split_vertical, .split_horizontal => {
+                win.zoomed = false;
                 // only if active pane has room (checked coarsely via current grid)
                 const cur = s.activePane(sess) orelse return;
                 const vertical = act == .split_vertical;
@@ -265,14 +272,20 @@ pub const Server = struct {
                 s.relayout(sess) catch {};
             },
             .focus_left, .focus_down, .focus_up, .focus_right => {
+                win.zoomed = false; // compute neighbors on the real tree
                 const placed = s.placedFor(sess) catch return;
                 const dir: u8 = switch (act) { .focus_left => 0, .focus_down => 1, .focus_up => 2, else => 3 };
                 if (layout.neighbor(placed.items, win.active_pane, dir)) |nid| win.active_pane = nid;
                 s.relayout(sess) catch {};
             },
             .resize_left, .resize_down, .resize_up, .resize_right => {
+                win.zoomed = false; // a resize key must visibly move a border
                 const dir: u8 = switch (act) { .resize_left => 0, .resize_down => 1, .resize_up => 2, else => 3 };
                 if (layout.grow(win.tree, win.active_pane, dir, 50)) s.relayout(sess) catch {};
+            },
+            .zoom_toggle => {
+                win.zoomed = !win.zoomed;
+                s.relayout(sess) catch {};
             },
             .new_window => {
                 _ = s.newWindow(sess, sess.cols, sess.rows) catch return;
@@ -1373,4 +1386,94 @@ test "integration: resize adjusts split, ratio survives terminal resize, kill fi
         if (f.tag == .pane_output and f.payload.len > 4 and std.mem.indexOf(u8, f.payload[4..], "30 120") != null) saw_stty2 = true;
     }
     try std.testing.expect(saw_stty2);
+}
+
+test "integration: zoom toggles active pane to full window and restores layout" {
+    const alloc = std.testing.allocator;
+    var path_buf: [128]u8 = undefined;
+    const path = std.fmt.bufPrint(&path_buf, "/tmp/climux-it-zoom-{d}.sock", .{pty.myPid()}) catch unreachable;
+    const pid = try spawnTestServer(path);
+    defer killServerChild(pid);
+
+    const fd = try connectRetry(path);
+    defer pty.closeFd(fd);
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(alloc);
+
+    // 1. attach 80x24, split -> 2 panes
+    try sendHello(alloc, fd, "zoom", 80, 24);
+    var snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    freeSnapshot(alloc, snap);
+
+    try sendAction(alloc, fd, .split_vertical);
+    snap = (try waitSnapshot(alloc, fd, &buf, 2)) orelse return error.SnapshotTimeout;
+    var id0: u32 = 0;
+    var id1: u32 = 0;
+    for (snap.panes, 0..) |p, i| {
+        if (i == 0) id0 = p.id else id1 = p.id;
+    }
+    freeSnapshot(alloc, snap);
+    try std.testing.expect(id0 != 0 and id1 != 0 and id0 != id1);
+
+    // 2. zoom -> one pane, active, at the full window rect
+    try sendAction(alloc, fd, .zoom_toggle);
+    snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    try std.testing.expect(snap.panes[0].active);
+    try std.testing.expectEqual(@as(u16, 0), snap.panes[0].x);
+    try std.testing.expectEqual(@as(u16, 0), snap.panes[0].y);
+    try std.testing.expectEqual(@as(u16, 80), snap.panes[0].w);
+    try std.testing.expectEqual(@as(u16, 24), snap.panes[0].h);
+    freeSnapshot(alloc, snap);
+
+    // 3. the PTY really is the full window size while zoomed
+    try sendTag(alloc, fd, .input, "stty size\n");
+    var saw_stty = false;
+    var guard: usize = 0;
+    while (!saw_stty and guard < 40) : (guard += 1) {
+        const f = (try readFrameTimeout(fd, &buf, alloc, 3000)) orelse break;
+        defer alloc.free(f.payload);
+        if (f.tag == .pane_output and f.payload.len > 4 and std.mem.indexOf(u8, f.payload[4..], "24 80") != null) saw_stty = true;
+    }
+    try std.testing.expect(saw_stty);
+
+    // 4. unzoom -> 2 panes, same ids, still tiling 80 columns
+    try sendAction(alloc, fd, .zoom_toggle);
+    snap = (try waitSnapshot(alloc, fd, &buf, 2)) orelse return error.SnapshotTimeout;
+    var sum_w: u16 = 0;
+    var saw0 = false;
+    var saw1 = false;
+    for (snap.panes) |p| {
+        sum_w += p.w;
+        if (p.id == id0) saw0 = true;
+        if (p.id == id1) saw1 = true;
+    }
+    freeSnapshot(alloc, snap);
+    try std.testing.expect(saw0 and saw1);
+    try std.testing.expectEqual(@as(u16, 80), sum_w + 1);
+
+    // 5. zoom then focus_left -> auto-unzoom, left pane active at x == 0
+    try sendAction(alloc, fd, .zoom_toggle);
+    try sendAction(alloc, fd, .focus_left);
+    snap = (try waitSnapshot(alloc, fd, &buf, 2)) orelse return error.SnapshotTimeout;
+    var active_x: u16 = 1;
+    for (snap.panes) |p| if (p.active) {
+        active_x = p.x;
+    };
+    freeSnapshot(alloc, snap);
+    try std.testing.expectEqual(@as(u16, 0), active_x);
+
+    // 6. zoom then split -> auto-unzoom then split -> 3 panes
+    try sendAction(alloc, fd, .zoom_toggle);
+    try sendAction(alloc, fd, .split_vertical);
+    snap = (try waitSnapshot(alloc, fd, &buf, 3)) orelse return error.SnapshotTimeout;
+    freeSnapshot(alloc, snap);
+
+    // 7. zoom then kill -> auto-unzoom then kill -> 2 panes tiled
+    try sendAction(alloc, fd, .zoom_toggle);
+    try sendAction(alloc, fd, .kill_pane);
+    snap = (try waitSnapshot(alloc, fd, &buf, 2)) orelse return error.SnapshotTimeout;
+    sum_w = 0;
+    for (snap.panes) |p| sum_w += p.w;
+    freeSnapshot(alloc, snap);
+    try std.testing.expectEqual(@as(u16, 80), sum_w + 1);
 }

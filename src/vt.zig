@@ -12,6 +12,74 @@ pub const attr_bold: u8 = 1;
 pub const attr_reverse: u8 = 2;
 pub const attr_underline: u8 = 4;
 
+/// Scrollback lines retained per server pane. Constant by decision (no config key).
+pub const history_cap: usize = 2000;
+
+/// Bounded ring of scrolled-off lines, embedded in Grid only for server panes.
+/// Memory: cap * stride * @sizeOf(Cell) (Cell is 12 bytes) ~= 1.9 MB at 80 cols.
+pub const History = struct {
+    alloc: std.mem.Allocator,
+    cells: []Cell, // stride * cap, flat ring
+    stride: usize, // allocated line width
+    cols: usize, // logical line width (<= stride)
+    cap: usize,
+    head: usize = 0, // slot of the oldest retained line
+    len: usize = 0, // retained lines, 0..cap
+    total: u64 = 0, // lines ever pushed; monotonic, used for growth detection
+
+    pub fn init(alloc: std.mem.Allocator, cap: usize, cols: usize) !History {
+        const c = @max(cap, 1);
+        const w = @max(cols, 1);
+        const h = History{ .alloc = alloc, .cells = try alloc.alloc(Cell, c * w), .stride = w, .cols = w, .cap = c };
+        @memset(h.cells, .{});
+        return h;
+    }
+    pub fn deinit(h: *History) void {
+        h.alloc.free(h.cells);
+    }
+    fn slot(h: *History, i: usize) []Cell {
+        return h.cells[((h.head + i) % h.cap) * h.stride ..][0..h.stride];
+    }
+    /// Line i in 0..len, 0 = oldest retained.
+    pub fn line(h: *History, i: usize) []Cell {
+        return h.slot(i)[0..h.cols];
+    }
+    pub fn push(h: *History, src: []const Cell) void {
+        const dst = h.slot(h.len); // when full, (head + cap) % cap == head
+        @memset(dst, .{});
+        const n = @min(h.cols, src.len);
+        @memcpy(dst[0..n], src[0..n]);
+        if (h.len == h.cap) h.head = (h.head + 1) % h.cap else h.len += 1;
+        h.total += 1;
+    }
+    pub fn clear(h: *History) void {
+        h.len = 0;
+        h.head = 0;
+    }
+    /// Width change without reflow: truncate/pad retained lines in place, or
+    /// reallocate only when the new width exceeds the allocated stride.
+    pub fn resize(h: *History, new_cols: usize) !void {
+        const nc = @max(new_cols, 1);
+        if (nc == h.cols) return;
+        if (nc <= h.stride) {
+            if (nc > h.cols) for (0..h.len) |i| @memset(h.slot(i)[h.cols..nc], .{});
+            h.cols = nc;
+            return;
+        }
+        const cells = try h.alloc.alloc(Cell, h.cap * nc);
+        @memset(cells, .{});
+        for (0..h.len) |i| {
+            const src = h.line(i);
+            @memcpy(cells[i * nc .. i * nc + src.len], src);
+        }
+        h.alloc.free(h.cells);
+        h.cells = cells;
+        h.stride = nc;
+        h.cols = nc;
+        h.head = 0;
+    }
+};
+
 const State = enum { ground, esc, csi, osc, osc_esc, dcs, esc_skip, hash_skip };
 
 pub const Grid = struct {
@@ -31,6 +99,7 @@ pub const Grid = struct {
     scroll_bottom: usize,
     alt: bool = false,
     pending_wrap: bool = false,
+    history: ?History = null, // enabled only for server-side panes
     state: State = .ground,
     csi_buf: [64]u8 = undefined,
     csi_len: usize = 0,
@@ -51,13 +120,30 @@ pub const Grid = struct {
     pub fn deinit(g: *Grid) void {
         g.alloc.free(g.cells);
         if (g.saved_main) |s| g.alloc.free(s);
+        if (g.history) |*h| h.deinit();
         g.alloc.destroy(g);
     }
     fn max(a: usize, b: usize) usize { return if (a > b) a else b; }
 
+    /// Allocate the scrollback ring. Idempotent; client grids never call it.
+    pub fn enableHistory(g: *Grid) !void {
+        if (g.history != null) return;
+        g.history = try History.init(g.alloc, history_cap, g.cols);
+    }
+
     pub fn cellAt(g: *Grid, x: usize, y: usize) Cell {
         if (x >= g.cols or y >= g.rows) return .{};
         return g.cells[y * g.cols + x];
+    }
+    /// Cell of the copy-mode viewport: history lines above the live grid,
+    /// `offset` lines back from the bottom (0 = live). Alt screen shows live.
+    pub fn viewCell(g: *Grid, x: usize, y: usize, offset: usize) Cell {
+        if (g.alt) return g.cellAt(x, y);
+        const h = if (g.history) |*hh| hh else return g.cellAt(x, y);
+        const off = @min(offset, h.len);
+        const idx = h.len - off + y;
+        if (idx < h.len) return if (x < h.cols) h.line(idx)[x] else .{};
+        return g.cellAt(x, idx - h.len);
     }
     fn blank(g: *Grid) Cell { return .{ .fg = g.cur_fg, .bg = g.cur_bg, .attrs = g.cur_attrs & attr_reverse }; }
 
@@ -83,6 +169,7 @@ pub const Grid = struct {
         }
         g.cols = c; g.rows = r;
         g.cx = @min(g.cx, c - 1); g.cy = @min(g.cy, r - 1);
+        if (g.history) |*h| try h.resize(c);
         g.scroll_top = 0; g.scroll_bottom = r - 1;
         g.pending_wrap = false;
     }
@@ -107,8 +194,13 @@ pub const Grid = struct {
         for (top..top + k) |yy| @memset(g.cells[yy * w .. (yy + 1) * w], .{});
     }
     fn linefeed(g: *Grid) void {
-        if (g.cy == g.scroll_bottom) g.scrollUp(g.scroll_top, g.scroll_bottom, 1)
-        else if (g.cy + 1 < g.rows) g.cy += 1;
+        if (g.cy == g.scroll_bottom) {
+            // Only a full-screen, normal-screen scroll becomes scrollback.
+            if (!g.alt and g.scroll_top == 0 and g.scroll_bottom == g.rows - 1) {
+                if (g.history) |*h| h.push(g.cells[0..g.cols]);
+            }
+            g.scrollUp(g.scroll_top, g.scroll_bottom, 1);
+        } else if (g.cy + 1 < g.rows) g.cy += 1;
     }
     fn reverseIndex(g: *Grid) void {
         if (g.cy == g.scroll_top) g.scrollDown(g.scroll_top, g.scroll_bottom, 1)
@@ -156,6 +248,7 @@ pub const Grid = struct {
     fn resetAll(g: *Grid) void {
         @memset(g.cells, .{});
         if (g.saved_main) |s| { g.alloc.free(s); g.saved_main = null; }
+        if (g.history) |*h| h.clear();
         g.alt = false; g.cx = 0; g.cy = 0;
         g.cur_fg = 0xFFFF; g.cur_bg = 0xFFFF; g.cur_attrs = 0;
         g.scroll_top = 0; g.scroll_bottom = g.rows - 1;
@@ -246,6 +339,11 @@ pub const Grid = struct {
                 switch (mode) {
                     0 => g.eraseRange(g.cy * g.cols + g.cx, g.cells.len),
                     1 => g.eraseRange(0, g.cy * g.cols + g.cx + 1),
+                    3 => {
+                        // CSI 3J also drops the scrollback (terminal convention).
+                        g.eraseRange(0, g.cells.len);
+                        if (g.history) |*h| h.clear();
+                    },
                     else => g.eraseRange(0, g.cells.len),
                 }
             },
@@ -481,4 +579,124 @@ test "wrap and scroll at bottom, utf8" {
     try g.feed("g", &resp); // wraps, scrolls
     try std.testing.expectEqualStrings("d\xc3\xa9f", trimmed(g, 0, &buf));
     try std.testing.expectEqualStrings("g", trimmed(g, 1, &buf));
+}
+
+fn histLine(cp: u21) [2]Cell {
+    return .{ .{ .cp = cp }, .{ .cp = cp } };
+}
+
+test "history ring push/wrap/clear" {
+    const a = std.testing.allocator;
+    var h = try History.init(a, 3, 2);
+    defer h.deinit();
+    h.push(&histLine('a'));
+    h.push(&histLine('b'));
+    try std.testing.expectEqual(@as(usize, 2), h.len);
+    try std.testing.expectEqual(@as(u21, 'a'), h.line(0)[0].cp);
+    h.push(&histLine('c'));
+    h.push(&histLine('d'));
+    try std.testing.expectEqual(@as(usize, 3), h.len); // capped
+    try std.testing.expectEqual(@as(u21, 'b'), h.line(0)[0].cp); // oldest retained
+    try std.testing.expectEqual(@as(u21, 'd'), h.line(2)[0].cp);
+    try std.testing.expectEqual(@as(u64, 4), h.total);
+    h.clear();
+    try std.testing.expectEqual(@as(usize, 0), h.len);
+    try std.testing.expectEqual(@as(u64, 4), h.total); // total stays monotonic
+}
+
+test "history resize truncates/pads without reflow" {
+    const a = std.testing.allocator;
+    var h = try History.init(a, 4, 3);
+    defer h.deinit();
+    h.push(&.{ .{ .cp = 'a' }, .{ .cp = 'b' }, .{ .cp = 'c' } });
+    h.push(&.{ .{ .cp = 'd' }, .{ .cp = 'e' }, .{ .cp = 'f' } });
+    try h.resize(5); // grow within stride: pad
+    try std.testing.expectEqual(@as(usize, 5), h.line(0).len);
+    try std.testing.expectEqual(@as(u21, 'c'), h.line(0)[2].cp);
+    try std.testing.expectEqual(@as(u21, ' '), h.line(0)[3].cp);
+    try h.resize(2); // shrink: truncate
+    try std.testing.expectEqual(@as(usize, 2), h.line(0).len);
+    try std.testing.expectEqual(@as(u21, 'b'), h.line(0)[1].cp);
+    try std.testing.expectEqual(@as(u21, 'e'), h.line(1)[1].cp);
+    try h.resize(6); // grow beyond stride: reallocate, order preserved
+    try std.testing.expectEqual(@as(usize, 6), h.line(1).len);
+    try std.testing.expectEqual(@as(u21, 'd'), h.line(1)[0].cp);
+    try std.testing.expectEqual(@as(u21, 'e'), h.line(1)[1].cp);
+    try std.testing.expectEqual(@as(u21, ' '), h.line(1)[2].cp);
+}
+
+test "history captures full-screen linefeed only" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 4, 3);
+    defer g.deinit();
+    try g.enableHistory();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("a\r\nb\r\nc\r\nd", &resp); // one full-screen scroll pushed "a"
+    try std.testing.expectEqual(@as(usize, 1), g.history.?.len);
+    try std.testing.expectEqual(@as(u21, 'a'), g.history.?.line(0)[0].cp);
+    // non-full-screen region scroll does not capture
+    try g.feed("\x1b[1;2r\x1b[2;1H\r\n", &resp);
+    try std.testing.expectEqual(@as(usize, 1), g.history.?.len);
+    // CSI L / CSI M do not capture
+    try g.feed("\x1b[1;1H\x1b[L\x1b[M", &resp);
+    try std.testing.expectEqual(@as(usize, 1), g.history.?.len);
+    // rows-only resize leaves history untouched
+    try g.resize(4, 5);
+    try std.testing.expectEqual(@as(usize, 1), g.history.?.len);
+}
+
+test "history is not captured on the alt screen" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 4, 2);
+    defer g.deinit();
+    try g.enableHistory();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("a\r\nb\r\nc", &resp);
+    try std.testing.expectEqual(@as(usize, 1), g.history.?.len);
+    try g.feed("\x1b[?1049h", &resp);
+    try g.feed("x\r\nx\r\nx\r\nx", &resp); // scrolling inside the alt app
+    try std.testing.expectEqual(@as(usize, 1), g.history.?.len);
+    try g.feed("\x1b[?1049l", &resp);
+    try g.feed("\r\n\r\n", &resp); // normal screen scrolls append again
+    try std.testing.expect(g.history.?.len > 1);
+}
+
+test "RIS and CSI 3J clear history, CSI 2J keeps it" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 4, 2);
+    defer g.deinit();
+    try g.enableHistory();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("a\r\nb\r\nc", &resp);
+    try std.testing.expectEqual(@as(usize, 1), g.history.?.len);
+    try g.feed("\x1b[2J", &resp);
+    try std.testing.expectEqual(@as(usize, 1), g.history.?.len);
+    try g.feed("\x1b[3J", &resp);
+    try std.testing.expectEqual(@as(usize, 0), g.history.?.len);
+    try g.feed("d\r\ne\r\nf", &resp);
+    try std.testing.expectEqual(@as(usize, 2), g.history.?.len);
+    try g.feed("\x1bc", &resp); // RIS
+    try std.testing.expectEqual(@as(usize, 0), g.history.?.len);
+}
+
+test "viewCell composes history then grid" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 3, 2);
+    defer g.deinit();
+    try g.enableHistory();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("a\r\nb\r\nc\r\nd", &resp); // captures "a" then "b"; grid rows = c, d
+    try std.testing.expectEqual(@as(usize, 2), g.history.?.len);
+    for (0..g.rows) |y| {
+        for (0..g.cols) |x| try std.testing.expectEqual(g.cellAt(x, y), g.viewCell(x, y, 0));
+    }
+    try std.testing.expectEqual(@as(u21, 'b'), g.viewCell(0, 0, 1).cp); // history line len-1
+    try std.testing.expectEqual(@as(u21, 'c'), g.viewCell(0, 1, 1).cp); // then live grid row 0
+    try std.testing.expectEqual(@as(u21, 'a'), g.viewCell(0, 0, 99).cp); // clamped to len
+    try g.feed("\x1b[?1049h", &resp);
+    try std.testing.expectEqual(g.cellAt(0, 0), g.viewCell(0, 0, 5)); // alt shows live
 }

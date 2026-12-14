@@ -5,6 +5,7 @@ const std = @import("std");
 const protocol = @import("protocol.zig");
 const vt = @import("vt.zig");
 const pty = @import("pty.zig");
+const config = @import("config.zig");
 
 const c = std.c;
 
@@ -329,7 +330,8 @@ const Client = struct {
         try out.appendSlice(self.alloc, s);
         var line: [512]u8 = undefined;
         const active_id: u32 = if (self.activePane()) |p| p.id else 0;
-        const text = std.fmt.bufPrint(&line, "[{s}] win {d}/{d} pane {d} panes={d} ", .{ self.name, self.win + 1, self.win_count, active_id, self.panes.items.len }) catch "";
+        var pbuf: [3]u8 = undefined;
+        const text = std.fmt.bufPrint(&line, "[{s}] win {d}/{d} pane {d} panes={d} {s} ", .{ self.name, self.win + 1, self.win_count, active_id, self.panes.items.len, config.prefixName(&pbuf, self.prefix_byte) }) catch "";
         try out.appendSlice(self.alloc, text);
         for (text.len..self.cols) |_| try out.append(self.alloc, ' ');
         try out.appendSlice(self.alloc, "\x1b[0m");
@@ -475,6 +477,7 @@ pub fn runAttach(alloc: std.mem.Allocator, sock_path: []const u8, name: []const 
                         'n' => try actions.append(alloc, @intFromEnum(protocol.Action.next_window)),
                         'p' => try actions.append(alloc, @intFromEnum(protocol.Action.prev_window)),
                         'x' => try actions.append(alloc, @intFromEnum(protocol.Action.kill_pane)),
+                        'z' => try actions.append(alloc, @intFromEnum(protocol.Action.zoom_toggle)),
                         else => try fwd.append(alloc, byte),
                     }
                 } else if (byte == cl.prefix_byte) {
