@@ -51,6 +51,7 @@ pub const Action = enum(u8) {
     copy_right = 26,
     copy_toggle = 27,
     copy_yank = 28,
+    select_window = 29, // payload: [u16 window_index LE]
 };
 
 pub const HelloMode = enum(u8) { attach = 0, command = 1 };pub const CmdKind = enum(u8) { none = 0, list_sessions = 1, kill_session = 2, kill_server = 3, new_session = 4 };

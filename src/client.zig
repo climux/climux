@@ -842,7 +842,8 @@ const Client = struct {
     early_err: ?[]u8 = null,
     menu: ?Menu = null,
     menu_input: MenuInput = .{},
-    menu_kind: enum { none, actions, sessions } = .none,
+    menu_kind: enum { none, actions, sessions, window_tab } = .none,
+    menu_window: u16 = 0,
     menu_owned_items: std.ArrayList(MenuItem) = .empty,
     menu_owned_labels: std.ArrayList([]u8) = .empty,
 
@@ -858,6 +859,22 @@ const Client = struct {
         self.menu = null;
         self.menu_input = .{};
         self.menu_kind = .none;
+    }
+
+    fn openWindowTabMenu(self: *Client, win_idx: u16, anchor_x: u16, anchor_y: u16) !void {
+        self.clearMenu();
+        const labels = [_][]const u8{ "Rename", "Close" };
+        for (labels) |name| {
+            const dup = try self.alloc.dupe(u8, name);
+            try self.menu_owned_labels.append(self.alloc, dup);
+        }
+        for (self.menu_owned_labels.items) |name| {
+            try self.menu_owned_items.append(self.alloc, .{ .label = name });
+        }
+        self.menu = .{ .items = self.menu_owned_items.items, .selected = 0, .x = anchor_x, .y = anchor_y };
+        self.menu_input = .{};
+        self.menu_kind = .window_tab;
+        self.menu_window = win_idx;
     }
 
     fn openSessionMenu(self: *Client, sock_path: []const u8, anchor_x: u16, anchor_y: u16) !void {
@@ -886,6 +903,20 @@ const Client = struct {
         self.menu = .{ .items = self.menu_owned_items.items, .selected = sel, .x = anchor_x, .y = anchor_y };
         self.menu_input = .{};
         self.menu_kind = .sessions;
+    }
+
+    fn hitWindowTab(self: *const Client, x: u16, y: u16) ?u16 {
+        if (y != self.rows) return null;
+        var tab_x: u16 = @intCast(@min(self.name.len + 3, @as(usize, std.math.maxInt(u16))));
+        var wi: u16 = 0;
+        while (wi < self.win_count) : (wi += 1) {
+            var tbuf: [16]u8 = undefined;
+            const t = std.fmt.bufPrint(&tbuf, " {d} ", .{wi + 1}) catch " ? ";
+            const w: u16 = @intCast(@min(t.len, @as(usize, std.math.maxInt(u16))));
+            if (x >= tab_x and x < tab_x + w) return wi;
+            tab_x +|= w;
+        }
+        return null;
     }
 
     fn menuItemAt(self: *const Client, x: u16, y: u16) ?usize {
@@ -968,11 +999,32 @@ const Client = struct {
         const s = std.fmt.bufPrint(&tmp, "\x1b[{d};1H\x1b[0;7m", .{srow}) catch "";
         try out.appendSlice(self.alloc, s);
         var line: [512]u8 = undefined;
-        const active_id: u32 = if (self.activePane()) |p| p.id else 0;
-        var pbuf: [3]u8 = undefined;
-        const text = std.fmt.bufPrint(&line, "[{s}] win {d}/{d} pane {d} panes={d} {s} ", .{ self.name, self.win + 1, self.win_count, active_id, self.panes.items.len, config.prefixName(&pbuf, self.prefix_byte) }) catch "";
-        try out.appendSlice(self.alloc, text);
-        for (text.len..self.cols) |_| try out.append(self.alloc, ' ');
+        // session name
+        const name_text = std.fmt.bufPrint(&line, "[{s}] ", .{self.name}) catch "[?] ";
+        try out.appendSlice(self.alloc, name_text);
+        var col_used: usize = name_text.len;
+        // window tabs: active is normal video, others inverse
+        var widx: u16 = 0;
+        while (widx < self.win_count) : (widx += 1) {
+            var tbuf: [16]u8 = undefined;
+            const t = std.fmt.bufPrint(&tbuf, " {d} ", .{widx + 1}) catch " ? ";
+            if (widx == self.win) {
+                try out.appendSlice(self.alloc, "\x1b[0m");
+                try out.appendSlice(self.alloc, t);
+                try out.appendSlice(self.alloc, "\x1b[0;7m");
+            } else {
+                try out.appendSlice(self.alloc, t);
+            }
+            col_used += t.len;
+            if (col_used >= self.cols) break;
+        }
+        // + tab
+        const plus = " + ";
+        try out.appendSlice(self.alloc, plus);
+        col_used += plus.len;
+        if (col_used < self.cols) {
+            for (col_used..self.cols) |_| try out.append(self.alloc, ' ');
+        }
         try out.appendSlice(self.alloc, "\x1b[0m");
         if (self.menu) |*m| {
             const rect = menuLayout(m.*, self.cols, self.rows);
@@ -1137,6 +1189,18 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                                         break :outer;
                                     }
                                     cl.drawAll() catch {};
+                                } else if (cl.menu_kind == .window_tab) {
+                                    const win_idx = cl.menu_window;
+                                    cl.clearMenu();
+                                    if (idx == 1) {
+                                        var p: [3]u8 = undefined;
+                                        p[0] = @intFromEnum(protocol.Action.select_window);
+                                        std.mem.writeInt(u16, p[1..3], win_idx, .little);
+                                        sendFrame(alloc, fd, .action, &p) catch {};
+                                        const one = [_]u8{@intFromEnum(protocol.Action.kill_window)};
+                                        sendFrame(alloc, fd, .action, &one) catch {};
+                                    }
+                                    cl.drawAll() catch {};
                                 } else if (cl.menu) |*menu| {
                                     if (resolveMenuItem(menu, idx)) |res| {
                                         cl.clearMenu();
@@ -1173,9 +1237,40 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                     } else {
                         // Click on session name in status row opens session picker.
                         const name_end: u16 = @intCast(@min(cl.name.len + 1, @as(usize, std.math.maxInt(u16))));
-                        if (m.ev.kind == mouse_press and m.ev.y == cl.rows and m.ev.x >= 1 and m.ev.x <= name_end) {
+                        // Compute "+" tab position (after session name + window tabs).
+                        var plus_x: u16 = @intCast(@min(cl.name.len + 3, @as(usize, std.math.maxInt(u16))));
+                        var wi: u16 = 0;
+                        while (wi < cl.win_count) : (wi += 1) {
+                            var tbuf: [16]u8 = undefined;
+                            const t = std.fmt.bufPrint(&tbuf, " {d} ", .{wi + 1}) catch " ? ";
+                            plus_x +|= @intCast(@min(t.len, @as(usize, std.math.maxInt(u16))));
+                        }
+                        const on_status = m.ev.y == cl.rows;
+                        const hit_tab = if (on_status) cl.hitWindowTab(m.ev.x, m.ev.y) else null;
+                        if (m.ev.kind == mouse_press and on_status and m.ev.x >= 1 and m.ev.x <= name_end) {
                             cl.openSessionMenu(sock_path, m.ev.x, m.ev.y) catch {};
                             cl.drawAll() catch {};
+                        } else if (m.ev.kind == mouse_press and m.ev.button == 0 and hit_tab != null) {
+                            // left click on window tab => activate
+                            var p: [3]u8 = undefined;
+                            p[0] = @intFromEnum(protocol.Action.select_window);
+                            std.mem.writeInt(u16, p[1..3], hit_tab.?, .little);
+                            sendFrame(alloc, fd, .action, &p) catch {};
+                        } else if (m.ev.kind == mouse_press and m.ev.button == 1 and hit_tab != null) {
+                            // middle click on window tab => close
+                            var p: [3]u8 = undefined;
+                            p[0] = @intFromEnum(protocol.Action.select_window);
+                            std.mem.writeInt(u16, p[1..3], hit_tab.?, .little);
+                            sendFrame(alloc, fd, .action, &p) catch {};
+                            const one = [_]u8{@intFromEnum(protocol.Action.kill_window)};
+                            sendFrame(alloc, fd, .action, &one) catch {};
+                        } else if (m.ev.kind == mouse_press and m.ev.button == 2 and hit_tab != null) {
+                            // right click on window tab => menu
+                            cl.openWindowTabMenu(hit_tab.?, m.ev.x, m.ev.y) catch {};
+                            cl.drawAll() catch {};
+                        } else if (m.ev.kind == mouse_press and on_status and m.ev.x >= plus_x and m.ev.x < plus_x +| 3) {
+                            const one = [_]u8{@intFromEnum(protocol.Action.new_window)};
+                            sendFrame(alloc, fd, .action, &one) catch {};
                         } else {
                             try sendMouse(alloc, fd, m.ev);
                         }
@@ -1232,6 +1327,20 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                                             exit_msg = "";
                                             break :outer;
                                         }
+                                        cl.drawAll() catch {};
+                                    } else if (cl.menu_kind == .window_tab) {
+                                        const win_idx = cl.menu_window;
+                                        cl.clearMenu();
+                                        if (idx == 1) {
+                                            // Close
+                                            var p: [3]u8 = undefined;
+                                            p[0] = @intFromEnum(protocol.Action.select_window);
+                                            std.mem.writeInt(u16, p[1..3], win_idx, .little);
+                                            sendFrame(alloc, fd, .action, &p) catch {};
+                                            const one = [_]u8{@intFromEnum(protocol.Action.kill_window)};
+                                            sendFrame(alloc, fd, .action, &one) catch {};
+                                        }
+                                        // idx == 0 Rename: no text-input UI yet
                                         cl.drawAll() catch {};
                                     } else if (resolveMenuItem(menu, idx)) |res| {
                                         cl.clearMenu();

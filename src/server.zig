@@ -662,6 +662,7 @@ pub const Server = struct {    alloc: std.mem.Allocator,
                 if (sess.windows.items.len > 0) sess.active_win = (sess.active_win + sess.windows.items.len - 1) % sess.windows.items.len;
                 s.relayout(sess) catch {};
             },
+            .select_window => {}, // handled in handleFrame (needs payload)
         }
     }
 
@@ -852,7 +853,19 @@ pub const Server = struct {    alloc: std.mem.Allocator,
                 if (payload.len < 1) return;
                 const act: protocol.Action = std.enums.fromInt(protocol.Action, payload[0]) orelse return;
                 if (cl.session_name) |name| {
-                    if (s.findSession(name)) |sess| s.doAction(sess, act);
+                    if (s.findSession(name)) |sess| {
+                        if (act == .select_window) {
+                            if (payload.len >= 3) {
+                                const idx = std.mem.readInt(u16, payload[1..3], .little);
+                                if (idx < sess.windows.items.len) {
+                                    sess.active_win = idx;
+                                    s.relayout(sess) catch {};
+                                }
+                            }
+                        } else {
+                            s.doAction(sess, act);
+                        }
+                    }
                 }
             },
             .mouse => {
