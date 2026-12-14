@@ -17,6 +17,8 @@ pub const Tag = enum(u8) {
     result = 23, // text (one-shot command reply)
     err = 24, // text
     clipboard = 25,
+    mouse = 28, // client->server: [u8 kind][u8 button][u8 mods][u16 x][u16 y]
+    pane_input = 29, // server->pane: [u32 pane_id][bytes] addressed input
     _,
 };
 
@@ -51,8 +53,24 @@ pub const Action = enum(u8) {
     copy_yank = 28,
 };
 
-pub const HelloMode = enum(u8) { attach = 0, command = 1 };
-pub const CmdKind = enum(u8) { none = 0, list_sessions = 1, kill_session = 2, kill_server = 3, new_session = 4 };
+pub const HelloMode = enum(u8) { attach = 0, command = 1 };pub const CmdKind = enum(u8) { none = 0, list_sessions = 1, kill_session = 2, kill_server = 3, new_session = 4 };
+
+/// Semantic mouse event carried by Tag.mouse:
+/// [kind][button][mods][x u16 LE][y u16 LE], 0-based screen cells.
+pub const MouseEvent = struct { kind: u8, button: u8, mods: u8, x: u16, y: u16 };
+pub const MouseKind = struct {
+    pub const press: u8 = 1;
+    pub const release: u8 = 2;
+    pub const drag: u8 = 3;
+    pub const motion: u8 = 4;
+    pub const wheel_up: u8 = 5;
+    pub const wheel_down: u8 = 6;
+};
+pub const MouseMods = struct {
+    pub const shift: u8 = 1;
+    pub const alt: u8 = 2;
+    pub const ctrl: u8 = 4;
+};
 
 pub const Hello = struct { mode: HelloMode, cmd: CmdKind, cols: u16, rows: u16, name: []const u8 };
 
@@ -114,6 +132,7 @@ pub fn parseHello(p: []const u8) !Hello {
 pub const PaneSnap = struct {
     id: u32, x: u16, y: u16, w: u16, h: u16, active: bool, curx: u16, cury: u16,
     grid_cols: u16, grid_rows: u16, cells: []vt.Cell, copy_offset: u16 = 0,
+    mouse_mode: u8 = 0, // vt.mouse_* bits: what the pane app asked for
     cur_fg: u16 = 0xFFFF, cur_bg: u16 = 0xFFFF, cur_attrs: u8 = 0,
     scroll_top: u16 = 0, scroll_bottom: u16 = 0, saved_cx: u16 = 0, saved_cy: u16 = 0,
     alt: bool = false, pending_wrap: bool = false, saved_main: ?[]vt.Cell = null,
@@ -161,6 +180,7 @@ pub fn snapshotPayload(alloc: std.mem.Allocator, s: Snapshot) ![]u8 {
         try w16(&b, alloc, p.saved_cx); try w16(&b, alloc, p.saved_cy);
         try b.append(alloc, @intFromBool(p.alt)); try b.append(alloc, @intFromBool(p.pending_wrap));
         try w16(&b, alloc, p.copy_offset);
+        try b.append(alloc, p.mouse_mode);
         try b.append(alloc, @intFromBool(p.saved_main != null));
         if (p.saved_main) |sm| for (sm) |c| {
             try w32(&b, alloc, @intCast(c.cp));
@@ -221,9 +241,10 @@ pub fn parseSnapshot(alloc: std.mem.Allocator, p: []const u8) !Snapshot {
         const saved_cx = try r.rd16(); const saved_cy = try r.rd16();
         const alt = (try r.rd8()) != 0; const pending_wrap = (try r.rd8()) != 0;
         const copy_offset = try r.rd16();
+        const mouse_mode = try r.rd8();
         const has_saved = (try r.rd8()) != 0;
         const n: usize = @as(usize, gc) * gr;
-        panes[i] = .{ .id = id, .x = x, .y = y, .w = w, .h = h, .active = active, .curx = curx, .cury = cury, .grid_cols = gc, .grid_rows = gr, .cells = &.{}, .copy_offset = copy_offset, .cur_fg = cur_fg, .cur_bg = cur_bg, .cur_attrs = cur_attrs, .scroll_top = scroll_top, .scroll_bottom = scroll_bottom, .saved_cx = saved_cx, .saved_cy = saved_cy, .alt = alt, .pending_wrap = pending_wrap };
+        panes[i] = .{ .id = id, .x = x, .y = y, .w = w, .h = h, .active = active, .curx = curx, .cury = cury, .grid_cols = gc, .grid_rows = gr, .cells = &.{}, .copy_offset = copy_offset, .mouse_mode = mouse_mode, .cur_fg = cur_fg, .cur_bg = cur_bg, .cur_attrs = cur_attrs, .scroll_top = scroll_top, .scroll_bottom = scroll_bottom, .saved_cx = saved_cx, .saved_cy = saved_cy, .alt = alt, .pending_wrap = pending_wrap };
         if (has_saved) panes[i].saved_main = try readCells(alloc, &r, n);
         panes[i].cells = try readCells(alloc, &r, n);
         if ((try r.rd8()) != 0) {
@@ -282,6 +303,7 @@ test "snapshot round-trip" {
             .id = 7, .x = 1, .y = 2, .w = 3, .h = 4, .active = true, .curx = 1, .cury = 1, .grid_cols = 2, .grid_rows = 1, .cells = &cells,
             .cur_fg = 1, .cur_bg = 2, .cur_attrs = 3, .scroll_top = 0, .scroll_bottom = 0, .saved_cx = 1, .saved_cy = 0, .alt = true, .pending_wrap = true, .saved_main = &saved,
             .copy_view = .{ .cursor_row = 3, .cursor_col = 1, .sel_row_start = 1, .sel_row_end = 4, .sel_col_start = 0, .sel_col_end = 2 },
+            .mouse_mode = 0b101,
         },
         .{
             .id = 8, .x = 0, .y = 0, .w = 2, .h = 1, .active = false, .curx = 0, .cury = 0, .grid_cols = 2, .grid_rows = 1, .cells = &cells, .copy_offset = 5,
@@ -308,6 +330,8 @@ test "snapshot round-trip" {
     try std.testing.expectEqual(@as(u8, 1), back.panes[0].cells[0].attrs);
     try std.testing.expectEqual(@as(u16, 0), back.panes[0].copy_offset); // default preserved
     try std.testing.expectEqual(@as(u16, 5), back.panes[1].copy_offset); // nonzero preserved
+    try std.testing.expectEqual(@as(u8, 0b101), back.panes[0].mouse_mode);
+    try std.testing.expectEqual(@as(u8, 0), back.panes[1].mouse_mode); // default preserved
     try std.testing.expect(back.panes[0].copy_view != null);
     const cv = back.panes[0].copy_view.?;
     try std.testing.expectEqual(@as(u16, 3), cv.cursor_row);

@@ -214,6 +214,7 @@ const PaneState = struct {
     grid: *vt.Grid,
     copy_offset: u16 = 0, // > 0: cells are the copy-mode viewport, suppress output
     copy_view: ?protocol.CopyView = null, // selection rect + copy cursor (viewport coords)
+    mouse_mode: u8 = 0, // app-requested mouse tracking bits (vt.mouse_*)
 };
 
 fn freeSnapshot(alloc: std.mem.Allocator, s: protocol.Snapshot) void {
@@ -449,6 +450,121 @@ test "clipboardSeq encodes OSC 52 with base64" {
     try std.testing.expectEqualStrings("\x1b]52;c;aGk=\x07", seq);
 }
 
+/// Semantic mouse event forwarded to the server (Tag.mouse payload).
+const MouseEvent = protocol.MouseEvent;
+const mouse_press = protocol.MouseKind.press;
+const mouse_release = protocol.MouseKind.release;
+const mouse_drag = protocol.MouseKind.drag;
+const mouse_motion = protocol.MouseKind.motion;
+const mouse_wheel_up = protocol.MouseKind.wheel_up;
+const mouse_wheel_down = protocol.MouseKind.wheel_down;
+
+/// Parse one complete mouse report at the start of `b`: SGR (\x1b[<b;x;yM/m)
+/// or the X10/UTF-8 form (\x1b[M b x y). Null when incomplete or not a report.
+fn parseMouseAt(b: []const u8) ?struct { ev: MouseEvent, len: usize } {
+    if (b.len < 3 or b[0] != 0x1b or b[1] != '[') return null;
+    if (b[2] == '<') {
+        var i: usize = 3;
+        var vals = [3]u32{ 0, 0, 0 };
+        var vi: usize = 0;
+        while (i < b.len) : (i += 1) {
+            const ch = b[i];
+            if (ch >= '0' and ch <= '9') {
+                vals[vi] = vals[vi] * 10 + (ch - '0');
+            } else if (ch == ';') {
+                if (vi == 2) return null;
+                vi += 1;
+            } else if ((ch == 'M' or ch == 'm') and vi == 2) {
+                return .{ .ev = mouseEvent(vals[0], vals[1] -| 1, vals[2] -| 1, ch == 'm'), .len = i + 1 };
+            } else return null;
+        }
+        return null;
+    }
+    if (b[2] == 'M') {
+        if (b.len < 4) return null;
+        const button: u32 = b[3] -| 32;
+        var i: usize = 4;
+        const x = decodeCp(b, &i) orelse return null;
+        const y = decodeCp(b, &i) orelse return null;
+        return .{ .ev = mouseEvent(button, x -| 33, y -| 33, false), .len = i };
+    }
+    return null;
+}
+
+fn decodeCp(b: []const u8, i: *usize) ?u32 {
+    if (i.* >= b.len) return null;
+    const l = std.unicode.utf8ByteSequenceLength(b[i.*]) catch return null;
+    if (i.* + l > b.len) return null;
+    const cp = std.unicode.utf8Decode(b[i.*..][0..l]) catch return null;
+    i.* += l;
+    return cp;
+}
+
+fn mouseEvent(raw: u32, x: u32, y: u32, sgr_release: bool) MouseEvent {
+    var mods: u8 = 0;
+    if (raw & 4 != 0) mods |= 1; // shift
+    if (raw & 8 != 0) mods |= 2; // alt
+    if (raw & 16 != 0) mods |= 4; // ctrl
+    const low: u8 = @intCast(raw & 3);
+    var kind: u8 = undefined;
+    var button: u8 = low;
+    if (raw & 64 != 0) {
+        kind = if (low & 1 == 0) mouse_wheel_up else mouse_wheel_down;
+        button = 3;
+    } else if (sgr_release) {
+        kind = mouse_release;
+    } else if (low == 3) {
+        kind = if (raw & 32 != 0) mouse_motion else mouse_release;
+        button = 3;
+    } else if (raw & 32 != 0) {
+        kind = mouse_drag;
+    } else {
+        kind = mouse_press;
+    }
+    return .{
+        .kind = kind,
+        .button = button,
+        .mods = mods,
+        .x = @intCast(@min(x, std.math.maxInt(u16))),
+        .y = @intCast(@min(y, std.math.maxInt(u16))),
+    };
+}
+
+fn sendMouse(alloc: std.mem.Allocator, fd: i32, ev: MouseEvent) !void {
+    var p: [7]u8 = undefined;
+    p[0] = ev.kind;
+    p[1] = ev.button;
+    p[2] = ev.mods;
+    std.mem.writeInt(u16, p[3..5], ev.x, .little);
+    std.mem.writeInt(u16, p[5..7], ev.y, .little);
+    try sendFrame(alloc, fd, .mouse, &p);
+}
+
+test "parseMouseAt parses SGR, X10 and rejects non-mouse" {
+    const p = parseMouseAt("\x1b[<0;10;5M").?;
+    try std.testing.expectEqual(mouse_press, p.ev.kind);
+    try std.testing.expectEqual(@as(u8, 0), p.ev.button);
+    try std.testing.expectEqual(@as(u16, 9), p.ev.x);
+    try std.testing.expectEqual(@as(u16, 4), p.ev.y);
+    try std.testing.expectEqual(@as(usize, 10), p.len);
+    const r = parseMouseAt("\x1b[<2;1;1m").?;
+    try std.testing.expectEqual(mouse_release, r.ev.kind);
+    try std.testing.expectEqual(@as(u8, 2), r.ev.button);
+    const w = parseMouseAt("\x1b[<64;1;1M").?;
+    try std.testing.expectEqual(mouse_wheel_up, w.ev.kind);
+    const d = parseMouseAt("\x1b[<32;3;4M").?;
+    try std.testing.expectEqual(mouse_drag, d.ev.kind);
+    // X10: button 0 at 1-based (1,1) -> 0-based (0,0)
+    const x = parseMouseAt("\x1b[M\x20\x21\x21").?;
+    try std.testing.expectEqual(mouse_press, x.ev.kind);
+    try std.testing.expectEqual(@as(u16, 0), x.ev.x);
+    try std.testing.expectEqual(@as(u16, 0), x.ev.y);
+    try std.testing.expectEqual(@as(usize, 6), x.len);
+    try std.testing.expect(parseMouseAt("\x1b[<0;10") == null);
+    try std.testing.expect(parseMouseAt("\x1b[A") == null);
+    try std.testing.expect(parseMouseAt("ab") == null);
+}
+
 const Client = struct {
     alloc: std.mem.Allocator,
     panes: std.ArrayList(PaneState) = .empty,
@@ -461,6 +577,7 @@ const Client = struct {
     prefix_byte: u8 = 0x01,
     copy_mode: bool = false,
     copy_input: CopyInput = .{},
+    motion_on: bool = false, // outer terminal any-motion (1003) reporting state
     got_snapshot: bool = false,
     early_err: ?[]u8 = null,
 
@@ -580,7 +697,17 @@ const Client = struct {
                 @memcpy(copy, sm);
                 g.saved_main = copy;
             }
-            try self.panes.append(self.alloc, .{ .id = sp.id, .x = sp.x, .y = sp.y, .w = sp.w, .h = sp.h, .active = sp.active, .grid = g, .copy_offset = sp.copy_offset, .copy_view = sp.copy_view });
+            try self.panes.append(self.alloc, .{ .id = sp.id, .x = sp.x, .y = sp.y, .w = sp.w, .h = sp.h, .active = sp.active, .grid = g, .copy_offset = sp.copy_offset, .copy_view = sp.copy_view, .mouse_mode = sp.mouse_mode });
+        }
+        // Any-motion reporting on the outer terminal only while some pane app
+        // asked for it (1003 floods the socket otherwise).
+        var want_motion = false;
+        for (self.panes.items) |p| {
+            if (p.mouse_mode & vt.mouse_motion != 0) want_motion = true;
+        }
+        if (want_motion != self.motion_on) {
+            self.motion_on = want_motion;
+            pty.writeAllRaw(1, if (want_motion) "\x1b[?1003h" else "\x1b[?1003l") catch {};
         }
         self.got_snapshot = true;
         try self.drawAll();
@@ -610,6 +737,9 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
     installSignals(pipefds[1]);
     const raw = makeRaw();
     defer if (raw) restoreTermios();
+    // Mouse reporting from the outer terminal; restored on every exit path.
+    pty.writeAllRaw(1, "\x1b[?1000h\x1b[?1002h\x1b[?1006h") catch {};
+    defer pty.writeAllRaw(1, "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l") catch {};
 
     var cl = Client{ .alloc = alloc, .name = try alloc.dupe(u8, ""), .prefix_byte = prefix };
     defer {
@@ -650,11 +780,25 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                 sendFrame(alloc, fd, .detach, "") catch {};
                 break;
             }
+            // Mouse reports are terminal events, not keys: strip them from the
+            // chunk (in place) before the copy/prefix machines see the bytes.
+            var kept: usize = 0;
+            var mi: usize = 0;
+            while (mi < n) {
+                if (parseMouseAt(stdinbuf[mi..n])) |m| {
+                    try sendMouse(alloc, fd, m.ev);
+                    mi += m.len;
+                } else {
+                    stdinbuf[kept] = stdinbuf[mi];
+                    kept += 1;
+                    mi += 1;
+                }
+            }
             var fwd = std.ArrayList(u8).empty;
             defer fwd.deinit(alloc);
             var actions = std.ArrayList(u8).empty;
             defer actions.deinit(alloc);
-            for (stdinbuf[0..n]) |byte| {
+            for (stdinbuf[0..kept]) |byte| {
                 if (cl.copy_mode) {
                     // Copy-mode keys never reach the pane; they become actions.
                     if (cl.copy_input.feed(byte)) |act| {

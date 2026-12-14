@@ -146,7 +146,16 @@ bottom (offset 0) live output follows again. `y` with no selection just exits.
 Yank sends OSC 52 to the outer terminal and also pipes the text to
 `xclip`, `xsel` or `wl-copy` when one is available (st and others ignore
 OSC 52 unless enabled, e.g. `allowwindowops = 1` in st's `config.h`). Search
-and mouse are not supported.
+is not supported.
+
+## Mouse
+
+Mouse reporting is enabled while attached (SGR encoding, restored on exit).
+Click focuses a pane; the wheel scrolls copy mode, entering it when the pane
+app does not use the mouse; drag selects in copy mode, double-click selects a
+word, and `y` yanks. When the pane app enables mouse tracking (vim, htop, ...)
+events are forwarded to it in the encoding it asked for; hold `Shift` to select
+locally instead. Middle-click paste is not implemented.
 
 ## Pane shell
 
@@ -159,7 +168,6 @@ immediately (recover with `climux config unset shell`).
 ## Deferred / not in MVP
 
 - Search
-- Mouse support
 - Full-screen `vim`/`htop` fidelity (the VT emulator covers an MVP sequence subset)
 - Layout presets
 - Scripting / control-mode compatibility

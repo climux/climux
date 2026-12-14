@@ -18,6 +18,7 @@ const Pane = struct {
     grid: *vt.Grid,
     session: *Session,
     window: *Window,
+    rect: layout.Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 }, // last laid-out screen box
 };
 const Window = struct {
     tree: *layout.Node,
@@ -127,8 +128,77 @@ fn viewportPos(g: *vt.Grid, pos: Pos, off: usize) VPos {
     return .{ .row = y, .col = x };
 }
 
-pub const Server = struct {
-    alloc: std.mem.Allocator,
+/// Absolute position of a copy-viewport cell.
+fn cellPos(g: *vt.Grid, off: usize, row: usize, col: usize) Pos {
+    const hlen: usize = if (g.history) |h| h.len else 0;
+    const top_id: usize = hlen - @min(off, hlen);
+    return .{ .line = top_id + @min(row, g.rows - 1), .col = @min(col, g.cols - 1) };
+}
+
+fn isWordCell(cell: vt.Cell) bool {
+    return cell.cp != 0 and cell.cp != ' ' and cell.cp != '\t';
+}
+
+/// Word (non-space run) around `pos`, clamped to its line.
+fn wordBounds(g: *vt.Grid, off: usize, pos: Pos) struct { start: Pos, end: Pos } {
+    const hlen: usize = if (g.history) |h| h.len else 0;
+    const top_id: usize = hlen - @min(off, hlen);
+    const y = pos.line -| top_id;
+    if (!isWordCell(g.viewCell(pos.col, y, off))) return .{ .start = pos, .end = pos };
+    var x0 = pos.col;
+    while (x0 > 0 and isWordCell(g.viewCell(x0 - 1, y, off))) x0 -= 1;
+    var x1 = pos.col;
+    while (x1 + 1 < g.cols and isWordCell(g.viewCell(x1 + 1, y, off))) x1 += 1;
+    return .{ .start = .{ .line = pos.line, .col = x0 }, .end = .{ .line = pos.line, .col = x1 } };
+}
+
+fn appendUtf8(out: *std.ArrayList(u8), alloc: std.mem.Allocator, cp: u21) !void {
+    var enc: [4]u8 = undefined;
+    const n = std.unicode.utf8Encode(cp, &enc) catch 1;
+    try out.appendSlice(alloc, enc[0..n]);
+}
+
+/// Encode a pane-relative mouse event in the protocol the pane app requested.
+fn encodeMouse(out: *std.ArrayList(u8), alloc: std.mem.Allocator, g: *vt.Grid, ev: protocol.MouseEvent) !void {
+    var b: u32 = 0;
+    var release = false;
+    switch (ev.kind) {
+        protocol.MouseKind.press => b = ev.button,
+        protocol.MouseKind.drag => b = 32 + ev.button,
+        protocol.MouseKind.motion => b = 32 + 3,
+        protocol.MouseKind.release => {
+            release = true;
+            b = ev.button;
+        },
+        protocol.MouseKind.wheel_up => b = 64,
+        protocol.MouseKind.wheel_down => b = 65,
+        else => return,
+    }
+    if (ev.mods & protocol.MouseMods.shift != 0) b += 4;
+    if (ev.mods & protocol.MouseMods.alt != 0) b += 8;
+    if (ev.mods & protocol.MouseMods.ctrl != 0) b += 16;
+    const x: u32 = @as(u32, ev.x) + 1;
+    const y: u32 = @as(u32, ev.y) + 1;
+    if (g.mouse_mode & vt.mouse_sgr != 0) {
+        var tmp: [40]u8 = undefined;
+        const fin: u8 = if (release) 'm' else 'M';
+        const str = std.fmt.bufPrint(&tmp, "\x1b[<{d};{d};{d}{c}", .{ b, x, y, fin }) catch return;
+        try out.appendSlice(alloc, str);
+    } else if (g.mouse_mode & vt.mouse_utf8 != 0) {
+        try out.appendSlice(alloc, "\x1b[M");
+        try out.append(alloc, @intCast(b + 32));
+        try appendUtf8(out, alloc, @intCast(@min(x + 32, 2047)));
+        try appendUtf8(out, alloc, @intCast(@min(y + 32, 2047)));
+    } else {
+        if (release) b = 3;
+        try out.appendSlice(alloc, "\x1b[M");
+        try out.append(alloc, @intCast(b + 32));
+        try out.append(alloc, @intCast(@min(x + 32, 223)));
+        try out.append(alloc, @intCast(@min(y + 32, 223)));
+    }
+}
+
+pub const Server = struct {    alloc: std.mem.Allocator,
     sessions: std.ArrayList(*Session) = .empty,
     panes: std.ArrayList(*Pane) = .empty,
     clients: std.ArrayList(*Client) = .empty,
@@ -252,6 +322,7 @@ pub const Server = struct {
         const placed = try s.placedFor(sess);
         for (placed.items) |pl| {
             const pane = s.findPane(pl.id) orelse continue;
+            pane.rect = pl.rect;
             if (pl.rect.w == 0 or pl.rect.h == 0) continue;
             pane.grid.resize(pl.rect.w, pl.rect.h) catch {};
             pane.grid.cx = @min(pane.grid.cx, @as(usize, pl.rect.w) - 1);
@@ -305,6 +376,7 @@ pub const Server = struct {
                     .curx = @intCast(g.cx), .cury = @intCast(g.cy),
                     .grid_cols = @intCast(g.cols), .grid_rows = @intCast(g.rows),
                     .cells = cells, .copy_offset = @intCast(off),
+                    .mouse_mode = g.mouse_mode,
                     .cur_fg = g.cur_fg, .cur_bg = g.cur_bg, .cur_attrs = g.cur_attrs,
                     .scroll_top = @intCast(g.scroll_top), .scroll_bottom = @intCast(g.scroll_bottom),
                     .saved_cx = @intCast(g.saved_cx), .saved_cy = @intCast(g.saved_cy),
@@ -583,6 +655,82 @@ pub const Server = struct {
         }
     }
 
+    fn hitPane(s: *Server, sess: *Session, x: u16, y: u16) ?*Pane {
+        const win = activeWindow(sess) orelse return null;
+        for (s.panes.items) |p| {
+            if (p.session != sess or p.window != win) continue;
+            const x0: u32 = p.rect.x;
+            const y0: u32 = p.rect.y;
+            if (x >= x0 and x < x0 + p.rect.w and y >= y0 and y < y0 + p.rect.h) return p;
+        }
+        return null;
+    }
+
+    fn handleMouse(s: *Server, sess: *Session, ev: protocol.MouseEvent) !void {
+        const pane = s.hitPane(sess, ev.x, ev.y) orelse return;
+        const win = pane.window;
+        const g = pane.grid;
+        const vp = VPos{ .row = ev.y - pane.rect.y, .col = ev.x - pane.rect.x };
+        const shift = ev.mods & protocol.MouseMods.shift != 0;
+
+        // App tracks the mouse: forward (Shift is the local-selection override).
+        if (!shift and g.mouse_mode != 0) {
+            var out = std.ArrayList(u8).empty;
+            defer out.deinit(s.alloc);
+            try encodeMouse(&out, s.alloc, g, .{ .kind = ev.kind, .button = ev.button, .mods = ev.mods, .x = @intCast(vp.col), .y = @intCast(vp.row) });
+            if (out.items.len > 0) pty.writeAllRaw(pane.fd, out.items) catch {};
+            return;
+        }
+
+        if (win.active_pane != pane.id) win.active_pane = pane.id;
+        switch (ev.kind) {
+            protocol.MouseKind.press => {
+                const off: usize = if (sess.copy) |cp| (if (cp.pane == pane.id) cp.offset else 0) else 0;
+                const pos = cellPos(g, off, vp.row, vp.col);
+                // A second press on an unextended one-cell selection = double click.
+                var dbl = false;
+                if (sess.copy) |cp| {
+                    if (cp.pane == pane.id and cp.anchor != null and posEq(cp.anchor.?, pos) and posEq(cp.cursor, pos)) dbl = true;
+                }
+                if (sess.copy == null or sess.copy.?.pane != pane.id) {
+                    sess.copy = .{ .pane = pane.id, .offset = 0, .cursor = pos, .anchor = pos };
+                } else if (sess.copy) |*cp| {
+                    cp.cursor = pos;
+                    cp.anchor = pos;
+                }
+                if (dbl) {
+                    if (sess.copy) |*cp| {
+                        const wb = wordBounds(g, cp.offset, pos);
+                        cp.anchor = wb.start;
+                        cp.cursor = wb.end;
+                    }
+                }
+                try s.sendSnapshot(sess);
+            },
+            protocol.MouseKind.drag => {
+                if (sess.copy) |*cp| {
+                    if (cp.pane == pane.id) {
+                        cp.cursor = cellPos(g, cp.offset, vp.row, vp.col);
+                        try s.sendSnapshot(sess);
+                    }
+                }
+            },
+            protocol.MouseKind.wheel_up, protocol.MouseKind.wheel_down => {
+                if (g.alt or g.history == null) return; // no scrollback on the alt screen
+                const up = ev.kind == protocol.MouseKind.wheel_up;
+                if (sess.copy == null or sess.copy.?.pane != pane.id) {
+                    sess.copy = .{ .pane = pane.id, .offset = 0, .cursor = cellPos(g, 0, vp.row, vp.col) };
+                }
+                if (sess.copy) |*cp| {
+                    const hlen: usize = if (g.history) |h| h.len else 0;
+                    if (up) cp.offset = @min(cp.offset + 3, hlen) else cp.offset -|= 3;
+                }
+                try s.sendSnapshot(sess);
+            },
+            else => {},
+        }
+    }
+
     fn handleHello(s: *Server, cl: *Client, payload: []const u8) !void {
         const h = protocol.parseHello(payload) catch {
             s.sendText(cl.fd, .err, "bad hello");
@@ -695,6 +843,19 @@ pub const Server = struct {
                 const act: protocol.Action = std.enums.fromInt(protocol.Action, payload[0]) orelse return;
                 if (cl.session_name) |name| {
                     if (s.findSession(name)) |sess| s.doAction(sess, act);
+                }
+            },
+            .mouse => {
+                if (payload.len < 7) return;
+                const ev = protocol.MouseEvent{
+                    .kind = payload[0],
+                    .button = payload[1],
+                    .mods = payload[2],
+                    .x = std.mem.readInt(u16, payload[3..5], .little),
+                    .y = std.mem.readInt(u16, payload[5..7], .little),
+                };
+                if (cl.session_name) |name| {
+                    if (s.findSession(name)) |sess| try s.handleMouse(sess, ev);
                 }
             },
             .hello => try s.handleHello(cl, payload),
@@ -1073,6 +1234,16 @@ fn sendTag(alloc: std.mem.Allocator, fd: i32, tag: Tag, payload: []const u8) !vo
 
 fn sendAction(alloc: std.mem.Allocator, fd: i32, act: protocol.Action) !void {
     try sendTag(alloc, fd, .action, &.{@intFromEnum(act)});
+}
+
+fn sendMouse(alloc: std.mem.Allocator, fd: i32, ev: protocol.MouseEvent) !void {
+    var p: [7]u8 = undefined;
+    p[0] = ev.kind;
+    p[1] = ev.button;
+    p[2] = ev.mods;
+    std.mem.writeInt(u16, p[3..5], ev.x, .little);
+    std.mem.writeInt(u16, p[5..7], ev.y, .little);
+    try sendTag(alloc, fd, .mouse, &p);
 }
 
 fn sendHello(alloc: std.mem.Allocator, fd: i32, name: []const u8, cols: u16, rows: u16) !void {
@@ -2096,8 +2267,87 @@ test "integration: copy-mode selection yank sends clipboard and exits" {
     try std.testing.expect(!got_clip);
 }
 
-fn snapContains(snap: protocol.Snapshot, needle: []const u8) bool {
-    if (needle.len == 0) return true;
+test "encodeMouse picks SGR, UTF-8 and X10 per tracked mode" {
+    const a = std.testing.allocator;
+    const g = try vt.Grid.init(a, 10, 4);
+    defer g.deinit();
+    var out = std.ArrayList(u8).empty;
+    defer out.deinit(a);
+
+    g.mouse_mode = vt.mouse_button | vt.mouse_sgr;
+    try encodeMouse(&out, a, g, .{ .kind = protocol.MouseKind.press, .button = 0, .mods = 0, .x = 2, .y = 1 });
+    try std.testing.expectEqualStrings("\x1b[<0;3;2M", out.items);
+    out.clearRetainingCapacity();
+    // SGR release keeps the button and uses the final 'm'.
+    try encodeMouse(&out, a, g, .{ .kind = protocol.MouseKind.release, .button = 2, .mods = 0, .x = 0, .y = 0 });
+    try std.testing.expectEqualStrings("\x1b[<2;1;1m", out.items);
+    out.clearRetainingCapacity();
+    // Wheel up with shift+ctrl: 64 + 4 + 16.
+    try encodeMouse(&out, a, g, .{ .kind = protocol.MouseKind.wheel_up, .button = 3, .mods = protocol.MouseMods.shift | protocol.MouseMods.ctrl, .x = 0, .y = 0 });
+    try std.testing.expectEqualStrings("\x1b[<84;1;1M", out.items);
+    out.clearRetainingCapacity();
+
+    // X10 form: ESC [ M, button+32, x+33, y+33.
+    g.mouse_mode = vt.mouse_button;
+    try encodeMouse(&out, a, g, .{ .kind = protocol.MouseKind.press, .button = 0, .mods = 0, .x = 0, .y = 0 });
+    try std.testing.expectEqualStrings("\x1b[M\x20\x21\x21", out.items);
+    out.clearRetainingCapacity();
+
+    // UTF-8 form (1005) matches X10 for small coordinates.
+    g.mouse_mode = vt.mouse_button | vt.mouse_utf8;
+    try encodeMouse(&out, a, g, .{ .kind = protocol.MouseKind.press, .button = 0, .mods = 0, .x = 0, .y = 0 });
+    try std.testing.expectEqualStrings("\x1b[M\x20\x21\x21", out.items);
+}
+
+test "integration: mouse wheel scrolls, drag selects and yanks" {
+    const alloc = std.testing.allocator;
+    var path_buf: [128]u8 = undefined;
+    const path = std.fmt.bufPrint(&path_buf, "/tmp/climux-it-mouse-{d}.sock", .{pty.myPid()}) catch unreachable;
+    const pid = try spawnTestServer(path);
+    defer killServerChild(pid);
+
+    const fd = try connectRetry(path);
+    defer pty.closeFd(fd);
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(alloc);
+
+    try sendHello(alloc, fd, "mouse", 80, 24);
+    var snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    freeSnapshot(alloc, snap);
+
+    try sendTag(alloc, fd, .input, "seq 1 100; echo MK$((40+2))\n");
+    try expectPaneOutput(alloc, fd, &buf, "MK42");
+    drainFrames(alloc, fd, &buf);
+
+    // Wheel up without app tracking enters copy mode and scrolls.
+    try sendMouse(alloc, fd, .{ .kind = protocol.MouseKind.wheel_up, .button = 3, .mods = 0, .x = 10, .y = 5 });
+    snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    try std.testing.expect(snap.panes[0].copy_offset > 0);
+    freeSnapshot(alloc, snap);
+
+    // Press + drag selects; the snapshot reports the growing selection rect.
+    try sendMouse(alloc, fd, .{ .kind = protocol.MouseKind.press, .button = 0, .mods = 0, .x = 0, .y = 5 });
+    snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    freeSnapshot(alloc, snap);
+    try sendMouse(alloc, fd, .{ .kind = protocol.MouseKind.drag, .button = 0, .mods = 0, .x = 5, .y = 5 });
+    snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    const cv = snap.panes[0].copy_view orelse return error.NoCopyView;
+    try std.testing.expectEqual(@as(u16, 0), cv.sel_col_start);
+    try std.testing.expectEqual(@as(u16, 5), cv.sel_col_end);
+    freeSnapshot(alloc, snap);
+
+    // Yank sends the selected text and returns to live.
+    try sendAction(alloc, fd, .copy_yank);
+    const clip = (try waitFrameTag(alloc, fd, &buf, .clipboard, 40)) orelse return error.ClipboardTimeout;
+    defer alloc.free(clip.payload);
+    try std.testing.expect(clip.payload.len > 0);
+    snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    try std.testing.expectEqual(@as(u16, 0), snap.panes[0].copy_offset);
+    try std.testing.expect(snap.panes[0].copy_view == null);
+    freeSnapshot(alloc, snap);
+}
+
+fn snapContains(snap: protocol.Snapshot, needle: []const u8) bool {    if (needle.len == 0) return true;
     for (snap.panes) |p| {
         if (p.cells.len < needle.len) continue;
         var i: usize = 0;

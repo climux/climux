@@ -15,6 +15,16 @@ pub const attr_underline: u8 = 4;
 /// Scrollback lines retained per server pane. Constant by decision (no config key).
 pub const history_cap: usize = 2000;
 
+/// Mouse tracking bits (`Grid.mouse_mode`): what the pane app enabled via
+/// DECSET/DECRST private modes.
+pub const mouse_x10: u8 = 1 << 0; // 9: press only, X10 encoding
+pub const mouse_button: u8 = 1 << 1; // 1000
+pub const mouse_drag: u8 = 1 << 2; // 1002
+pub const mouse_motion: u8 = 1 << 3; // 1003
+pub const mouse_utf8: u8 = 1 << 4; // 1005
+pub const mouse_sgr: u8 = 1 << 5; // 1006
+pub const mouse_urxvt: u8 = 1 << 6; // 1015
+
 /// Bounded ring of scrolled-off lines, embedded in Grid only for server panes.
 /// Memory: cap * stride * @sizeOf(Cell) (Cell is 12 bytes) ~= 1.9 MB at 80 cols.
 pub const History = struct {
@@ -100,6 +110,7 @@ pub const Grid = struct {
     scroll_top: usize = 0,
     scroll_bottom: usize,
     alt: bool = false,
+    mouse_mode: u8 = 0, // app-requested mouse tracking bits (mouse_* constants)
     pending_wrap: bool = false,
     history: ?History = null, // enabled only for server-side panes
     state: State = .ground,
@@ -408,6 +419,29 @@ pub const Grid = struct {
                     for (params) |mode| {
                         switch (mode) {
                             47, 1047, 1049 => if (on) try g.enterAlt() else g.exitAlt(),
+                            // Mouse tracking: button/drag/motion and the
+                            // encodings are each mutually exclusive.
+                            9, 1000, 1002, 1003, 1005, 1006, 1015 => {
+                                const bit: u8 = switch (mode) {
+                                    9 => mouse_x10,
+                                    1000 => mouse_button,
+                                    1002 => mouse_drag,
+                                    1003 => mouse_motion,
+                                    1005 => mouse_utf8,
+                                    1006 => mouse_sgr,
+                                    else => mouse_urxvt, // 1015
+                                };
+                                if (on) {
+                                    const group: u8 = switch (mode) {
+                                        9, 1000, 1002, 1003 => mouse_x10 | mouse_button | mouse_drag | mouse_motion,
+                                        1005, 1006, 1015 => mouse_utf8 | mouse_sgr | mouse_urxvt,
+                                        else => 0,
+                                    };
+                                    g.mouse_mode = (g.mouse_mode & ~group) | bit;
+                                } else {
+                                    g.mouse_mode &= ~bit;
+                                }
+                            },
                             else => {},
                         }
                     }
@@ -787,6 +821,27 @@ test "private/intermediate CSI takes no plain-CSI semantics" {
     try std.testing.expectEqual(attr_bold, g.cur_attrs);
     try std.testing.expectEqual(@as(u16, 1), g.cur_fg);
     try std.testing.expectEqual(@as(u16, 2), g.cur_bg);
+}
+
+test "tracks mouse private modes" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 10, 5);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("\x1b[?1000h\x1b[?1006h", &resp);
+    try std.testing.expect(g.mouse_mode & mouse_button != 0);
+    try std.testing.expect(g.mouse_mode & mouse_sgr != 0);
+    // button/drag/motion are exclusive
+    try g.feed("\x1b[?1002h", &resp);
+    try std.testing.expect(g.mouse_mode & mouse_drag != 0);
+    try std.testing.expect(g.mouse_mode & mouse_button == 0);
+    // encodings are exclusive
+    try g.feed("\x1b[?1005h", &resp);
+    try std.testing.expect(g.mouse_mode & mouse_utf8 != 0);
+    try std.testing.expect(g.mouse_mode & mouse_sgr == 0);
+    try g.feed("\x1b[?1002l\x1b[?1005l", &resp);
+    try std.testing.expect(g.mouse_mode == 0);
 }
 
 test "DA1 and DECRQM reply conservatively, DA2 stays silent" {
