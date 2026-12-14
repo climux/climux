@@ -2,7 +2,7 @@
 //! unix-socket calls, fd I/O. Everything poll-based on raw fds (plan §Design).
 const std = @import("std");
 const c = std.c;
-const linux = std.os.linux;
+const builtin = @import("builtin");
 
 extern "c" fn forkpty(amaster: *c_int, name: ?[*:0]u8, termp: ?*const std.posix.termios, winp: ?*const std.posix.winsize) c_int;
 extern "c" fn execve(path: [*:0]const u8, argv: [*:null]const ?[*:0]const u8, envp: [*:null]const ?[*:0]const u8) c_int;
@@ -17,31 +17,35 @@ extern "c" fn chdir(path: [*:0]const u8) c_int;
 // socket(2) via libc (fallback route chosen in Phase 0 spike: raw fds poll cleanly)
 const AF_UNIX: c_int = 1;
 const SOCK_STREAM: c_int = 1;
-const SOCK_CLOEXEC: c_int = 0o2000000;
+const un_path_max = @sizeOf(std.posix.sockaddr.un) - @offsetOf(std.posix.sockaddr.un, "path");
+const TIOCGWINSZ = std.posix.T.IOCGWINSZ;
+// Darwin's std.c.T defines only the get counterpart.
+const TIOCSWINSZ = if (@hasDecl(std.posix.T, "IOCSWINSZ")) std.posix.T.IOCSWINSZ else 0x80087467;
 extern "c" fn socket(domain: c_int, ty: c_int, protocol: c_int) c_int;
-extern "c" fn bind(fd: c_int, addr: *const SockaddrUn, len: u32) c_int;
+extern "c" fn bind(fd: c_int, addr: *const std.posix.sockaddr.un, len: std.posix.socklen_t) c_int;
 extern "c" fn listen(fd: c_int, backlog: c_int) c_int;
-extern "c" fn accept4(fd: c_int, addr: ?*SockaddrUn, len: ?*u32, flags: c_int) c_int;
-extern "c" fn connect(fd: c_int, addr: *const SockaddrUn, len: u32) c_int;
-extern "c" fn setsockopt(fd: c_int, level: c_int, optname: c_int, optval: *const anyopaque, optlen: u32) c_int;
+extern "c" fn accept(fd: c_int, addr: ?*std.posix.sockaddr.un, len: ?*std.posix.socklen_t) c_int;
+extern "c" fn connect(fd: c_int, addr: *const std.posix.sockaddr.un, len: std.posix.socklen_t) c_int;
 extern "c" fn chmod(path: [*:0]const u8, mode: u32) c_int;
 extern "c" fn getenv(name: [*:0]const u8) ?[*:0]u8;
+extern "c" fn proc_pidinfo(pid: c_int, flavor: c_int, arg: u64, buffer: *anyopaque, buffersize: c_int) c_int;
 
-const SockaddrUn = extern struct {
-    family: u16,
-    path: [108]u8,
-};
+fn setCloexec(fd: c_int) void {
+    _ = std.c.fcntl(fd, @as(c_int, std.posix.F.SETFD), @as(c_int, std.posix.FD_CLOEXEC));
+}
 
-pub const TIOCGWINSZ: u32 = 0x5413;
-pub const TIOCSWINSZ: u32 = 0x5414;
+// ioctl request numbers are unsigned long on Darwin; std.c.ioctl takes c_int.
+fn ioctlReq(req: usize) c_int {
+    return @bitCast(@as(u32, @truncate(req)));
+}
 
 pub fn setWinsize(fd: i32, cols: u16, rows: u16) void {
     var ws = std.posix.winsize{ .row = rows, .col = cols, .xpixel = 0, .ypixel = 0 };
-    _ = linux.ioctl(@intCast(fd), TIOCSWINSZ, @intFromPtr(&ws));
+    _ = std.c.ioctl(@intCast(fd), ioctlReq(TIOCSWINSZ), @intFromPtr(&ws));
 }
 pub fn getWinsize(fd: i32) ?std.posix.winsize {
     var ws = std.posix.winsize{ .row = 0, .col = 0, .xpixel = 0, .ypixel = 0 };
-    const rc = linux.ioctl(@intCast(fd), TIOCGWINSZ, @intFromPtr(&ws));
+    const rc = std.c.ioctl(@intCast(fd), ioctlReq(TIOCGWINSZ), @intFromPtr(&ws));
     if (rc != 0 or ws.col == 0 or ws.row == 0) return null;
     return ws;
 }
@@ -82,7 +86,7 @@ pub fn spawnPane(alloc: std.mem.Allocator, shell: []const u8, cols: u16, rows: u
         // async-signal-safe only: unblock all signals, reset SIGPIPE, chdir, exec.
         var empty = std.posix.sigemptyset();
         _ = sigprocmask(1, &empty, null); // SIG_UNBLOCK
-        _ = signal(13, 0); // SIGPIPE -> SIG_DFL
+        _ = signal(@intFromEnum(std.posix.SIG.PIPE), 0); // SIGPIPE -> SIG_DFL
         if (cwd_z) |cz| _ = chdir(cz.ptr); // ignore failure; bogus cwd => start in server cwd
         _ = execve(shell_z.ptr, @ptrCast(argv.ptr), @ptrCast(envp.ptr));
         c._exit(127);
@@ -95,7 +99,7 @@ pub fn killPid(pid: i32, sig: i32) void { _ = kill(pid, sig); }
 
 extern "c" fn fork() c_int;
 pub fn forkProcess() c_int { return fork(); }
-pub fn ignoreSigpipe() void { _ = signal(13, 1); } // SIGPIPE -> SIG_IGN
+pub fn ignoreSigpipe() void { _ = signal(@intFromEnum(std.posix.SIG.PIPE), 1); } // SIGPIPE -> SIG_IGN
 pub fn envGet(name: [:0]const u8) ?[]const u8 {
     const v = getenv(name.ptr) orelse return null;
     return std.mem.span(v);
@@ -112,19 +116,28 @@ pub fn socketPath(alloc: std.mem.Allocator) ![]u8 {
     return std.fmt.allocPrint(alloc, "/tmp/climux-{d}.sock", .{uid});
 }
 
-fn sockaddr(path: []const u8) SockaddrUn {
-    var sa = SockaddrUn{ .family = AF_UNIX, .path = [_]u8{0} ** 108 };
-    const n = @min(path.len, 107);
+fn sockaddr(path: []const u8) std.posix.sockaddr.un {
+    var sa = std.mem.zeroes(std.posix.sockaddr.un);
+    sa.family = @intCast(std.posix.AF.UNIX);
+    const n = @min(path.len, sa.path.len - 1);
     @memcpy(sa.path[0..n], path[0..n]);
+    if (@hasField(std.posix.sockaddr.un, "len")) sa.len = @intCast(sockLen(path));
     return sa;
 }
-fn sockLen(path: []const u8) u32 {
-    return @intCast(@sizeOf(u16) + @min(path.len, 107));
+fn sockLen(path: []const u8) std.posix.socklen_t {
+    const n = @min(path.len, un_path_max - 1);
+    return @intCast(@offsetOf(std.posix.sockaddr.un, "path") + n + 1);
+}
+
+fn openSocket() !c_int {
+    const fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return error.SocketFailed;
+    setCloexec(fd);
+    return fd;
 }
 
 pub fn listenUnix(path: []const u8) !i32 {
-    const fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (fd < 0) return error.SocketFailed;
+    const fd = try openSocket();
     errdefer _ = c.close(fd);
     var sa = sockaddr(path);
     if (bind(fd, &sa, sockLen(path)) != 0) return error.BindFailed;
@@ -139,15 +152,15 @@ pub fn chmodSocket(path: []const u8) void {
     _ = chmod(@ptrCast(&buf), 0o700);
 }
 pub fn acceptUnix(listener: i32) !i32 {
-    var sa: SockaddrUn = undefined;
-    var len: u32 = @sizeOf(SockaddrUn);
-    const fd = accept4(listener, &sa, &len, SOCK_CLOEXEC);
+    var sa: std.posix.sockaddr.un = undefined;
+    var len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.un);
+    const fd = accept(listener, &sa, &len);
     if (fd < 0) return error.AcceptFailed;
+    setCloexec(fd);
     return fd;
 }
 pub fn connectUnix(path: []const u8) !i32 {
-    const fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (fd < 0) return error.SocketFailed;
+    const fd = try openSocket();
     var sa = sockaddr(path);
     if (connect(fd, &sa, sockLen(path)) != 0) {
         _ = c.close(fd);
@@ -156,11 +169,12 @@ pub fn connectUnix(path: []const u8) !i32 {
     return fd;
 }
 
-pub const MSG_NOSIGNAL: c_int = 0x4000;
+// macOS has no MSG_NOSIGNAL; SIGPIPE must be ignored there instead (see ignoreSigpipe).
+const no_signal: c_int = if (@hasDecl(std.posix.MSG, "NOSIGNAL")) std.posix.MSG.NOSIGNAL else 0;
 pub fn writeAll(fd: i32, data: []const u8) !void {
     var off: usize = 0;
     while (off < data.len) {
-        const n = c.send(fd, data.ptr + off, data.len - off, MSG_NOSIGNAL);
+        const n = c.send(fd, data.ptr + off, data.len - off, no_signal);
         if (n < 0) {
             const e = std.c.errno(n);
             if (e == .INTR) continue;
@@ -203,22 +217,57 @@ pub fn unlinkPath(path: []const u8) void {
 }
 pub fn closeFd(fd: i32) void { _ = c.close(fd); }
 pub fn selfExePath(buf: []u8) ?[]u8 {
-    const n = c.readlink("/proc/self/exe", buf.ptr, buf.len);
-    if (n <= 0) return null;
-    return buf[0..@intCast(n)];
+    switch (builtin.os.tag) {
+        .linux => {
+            const n = c.readlink("/proc/self/exe", buf.ptr, buf.len);
+            if (n <= 0) return null;
+            return buf[0..@intCast(n)];
+        },
+        .macos, .ios, .tvos, .watchos, .visionos, .maccatalyst => {
+            var cap: u32 = @intCast(buf.len);
+            if (c._NSGetExecutablePath(buf.ptr, &cap) != 0) return null;
+            return std.mem.sliceTo(buf, 0);
+        },
+        // shortcut: BSD needs sysctl(KERN_PROC_PATHNAME); add when a BSD host exists
+        else => return null,
+    }
 }
 
+// XNU proc_info.h layout: vinfo_stat (112) + vi_type/vi_pad/fsid (16) + MAXPATHLEN.
+const VnodeInfoPath = extern struct {
+    stat: [112]u8,
+    vi_type: c_int,
+    vi_pad: c_int,
+    vi_fsid: [2]c_int,
+    path: [1024]u8,
+};
+const ProcVnodePathInfo = extern struct { cdir: VnodeInfoPath, rdir: VnodeInfoPath };
+
 pub fn readCwd(alloc: std.mem.Allocator, pid: i32) ?[]u8 {
-    var link_buf: [64]u8 = undefined;
-    const link = std.fmt.bufPrint(&link_buf, "/proc/{d}/cwd", .{pid}) catch return null;
-    var z: [64]u8 = undefined;
-    if (link.len >= z.len) return null;
-    @memcpy(z[0..link.len], link);
-    z[link.len] = 0;
-    var out: [4096]u8 = undefined;
-    const n = c.readlink(@ptrCast(&z), &out, out.len);
-    if (n <= 0) return null;
-    return alloc.dupe(u8, out[0..@intCast(n)]) catch null;
+    switch (builtin.os.tag) {
+        .linux => {
+            var link_buf: [64]u8 = undefined;
+            const link = std.fmt.bufPrint(&link_buf, "/proc/{d}/cwd", .{pid}) catch return null;
+            var z: [64]u8 = undefined;
+            if (link.len >= z.len) return null;
+            @memcpy(z[0..link.len], link);
+            z[link.len] = 0;
+            var out: [4096]u8 = undefined;
+            const n = c.readlink(@ptrCast(&z), &out, out.len);
+            if (n <= 0) return null;
+            return alloc.dupe(u8, out[0..@intCast(n)]) catch null;
+        },
+        .macos, .ios, .tvos, .watchos, .visionos, .maccatalyst => {
+            var info: ProcVnodePathInfo = undefined;
+            const n = proc_pidinfo(pid, 9, 0, &info, @sizeOf(ProcVnodePathInfo)); // PROC_PIDVNODEPATHINFO
+            if (n <= 0) return null;
+            const p = std.mem.sliceTo(&info.cdir.path, 0);
+            if (p.len == 0 or p[0] != '/') return null; // reject a layout mismatch
+            return alloc.dupe(u8, p) catch null;
+        },
+        // shortcut: no BSD cwd reader; restored panes start in the server cwd
+        else => return null,
+    }
 }
 pub fn myPid() i32 { return getpid(); }
 pub fn sleepMs(ms: i32) void {

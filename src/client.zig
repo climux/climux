@@ -19,15 +19,9 @@ extern "c" fn signal(signum: c_int, handler: usize) usize;
 extern "c" fn pipe(fds: *[2]c_int) c_int;
 extern "c" fn isatty(fd: c_int) c_int;
 
-// kernel asm-generic termios (musl), numeric flag bits
-const Termios = extern struct {
-    iflag: u32, oflag: u32, cflag: u32, lflag: u32,
-    line: u8, cc: [32]u8, ispeed: u32, ospeed: u32,
-};
-extern "c" fn tcgetattr(fd: c_int, t: *Termios) c_int;
-extern "c" fn tcsetattr(fd: c_int, act: c_int, t: *const Termios) c_int;
+extern "c" fn cfmakeraw(t: *std.posix.termios) void;
 
-var saved_termios: Termios = undefined;
+var saved_termios: std.posix.termios = undefined;
 var saved_valid = false;
 var winch_w: c_int = -1;
 
@@ -39,33 +33,29 @@ fn onWinch(sig: c_int) callconv(.c) void {
     }
 }
 fn onFatal(sig: c_int) callconv(.c) void {
-    if (saved_valid) _ = tcsetattr(0, 0, &saved_termios);
+    if (saved_valid) std.posix.tcsetattr(0, .NOW, saved_termios) catch {};
     c._exit(128 + @as(c_int, @intCast(sig & 0x3f)));
 }
 fn installSignals(pipe_w: c_int) void {
     winch_w = pipe_w;
-    _ = signal(28, @intFromPtr(&onWinch)); // SIGWINCH
-    _ = signal(2, @intFromPtr(&onFatal)); // SIGINT
-    _ = signal(15, @intFromPtr(&onFatal)); // SIGTERM
-    _ = signal(1, @intFromPtr(&onFatal)); // SIGHUP
+    _ = signal(@intFromEnum(std.posix.SIG.WINCH), @intFromPtr(&onWinch));
+    _ = signal(@intFromEnum(std.posix.SIG.INT), @intFromPtr(&onFatal));
+    _ = signal(@intFromEnum(std.posix.SIG.TERM), @intFromPtr(&onFatal));
+    _ = signal(@intFromEnum(std.posix.SIG.HUP), @intFromPtr(&onFatal));
 }
 
 fn makeRaw() bool {
     if (isatty(0) == 0) return false;
-    if (tcgetattr(0, &saved_termios) != 0) return false;
+    saved_termios = std.posix.tcgetattr(0) catch return false;
     var t = saved_termios;
-    t.iflag &= ~@as(u32, 0x0002 | 0x0100 | 0x0010 | 0x0020 | 0x0400); // BRKINT ICRNL INPCK ISTRIP IXON
-    t.oflag &= ~@as(u32, 0x0001); // OPOST
-    t.lflag &= ~@as(u32, 0x0008 | 0x0002 | 0x8000 | 0x0001); // ECHO ICANON IEXTEN ISIG
-    t.cflag = (t.cflag & ~@as(u32, 0x0030 | 0x0100)) | 0x0030; // CS8
-    t.cc[6] = 1; // VMIN
-    t.cc[5] = 0; // VTIME
-    saved_valid = tcsetattr(0, 0, &t) == 0;
-    return saved_valid;
+    cfmakeraw(&t); // sets VMIN=1, VTIME=0 and all raw flags per libc
+    std.posix.tcsetattr(0, .NOW, t) catch return false;
+    saved_valid = true;
+    return true;
 }
 fn restoreTermios() void {
     if (saved_valid) {
-        _ = tcsetattr(0, 0, &saved_termios);
+        std.posix.tcsetattr(0, .NOW, saved_termios) catch {};
         saved_valid = false;
     }
     _ = c.write(1, "\x1b[?25h\x1b[0m\r\n", "\x1b[?25h\x1b[0m\r\n".len);
@@ -87,7 +77,7 @@ pub fn spawnDetachedServer() void {
         _ = dup2(devnull, 2);
     }
     pty.ignoreSigpipe();
-    _ = signal(28, 1); // SIGWINCH ignore in daemon
+    _ = signal(@intFromEnum(std.posix.SIG.WINCH), 1); // SIGWINCH ignore in daemon
     const argv = [_]?[*:0]const u8{ @ptrCast(&exe_z), "server", "start", null };
     _ = execve(@ptrCast(&exe_z), @ptrCast(&argv), @ptrCast(environ));
     c._exit(127);
@@ -153,6 +143,7 @@ fn copyExternal(io: std.Io, text: []const u8) void {
         &.{ "xclip", "-selection", "clipboard", "-in" },
         &.{ "xsel", "-b", "-i" },
         &.{ "wl-copy" },
+        &.{ "pbcopy" }, // macOS; the others are usually absent there
     };
     for (tries) |argv| {
         var child = std.process.spawn(io, .{

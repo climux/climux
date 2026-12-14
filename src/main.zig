@@ -52,6 +52,7 @@ fn dashName(n: []const u8) bool {
 }
 
 fn run(init: std.process.Init) !u8 {
+    pty.ignoreSigpipe(); // Darwin has no MSG_NOSIGNAL; a closed peer must not kill us
     const alloc = init.gpa;
     var it = std.process.Args.Iterator.init(init.minimal.args);
     const argv0 = it.next() orelse "climux";

@@ -11,6 +11,16 @@ const state_mod = @import("state.zig");
 const c = std.c;
 const Tag = protocol.Tag;
 
+// Self-pipe: signal handlers write one byte; the poll loop drains it.
+var sig_pipe_w: std.posix.fd_t = -1;
+fn onSignal(sig: std.posix.SIG) callconv(.c) void {
+    _ = sig;
+    if (sig_pipe_w >= 0) {
+        const b = [_]u8{1};
+        _ = c.write(sig_pipe_w, &b, 1);
+    }
+}
+
 const Pane = struct {
     id: u32,
     pid: i32,
@@ -1046,13 +1056,24 @@ pub const Server = struct {    alloc: std.mem.Allocator,
     }
 
     pub fn runSocket(s: *Server, sock_path: []const u8) !void {
-        // block SIGCHLD/SIGWINCH for signalfd; ignore SIGPIPE (sends use MSG_NOSIGNAL too)
+        // ignore SIGPIPE (Linux sends use MSG_NOSIGNAL too); SIGCHLD/SIGWINCH
+        // wake the poll loop through a self-pipe (portable, no signalfd).
         pty.ignoreSigpipe();
-        var mask = std.posix.sigemptyset();
-        std.posix.sigaddset(&mask, .CHLD);
-        std.posix.sigaddset(&mask, .WINCH);
-        std.posix.sigprocmask(std.posix.SIG.BLOCK, &mask, null);
-        const sigfd = try std.posix.signalfd(-1, &mask, 0);
+        var sig_pipe: [2]std.posix.fd_t = undefined;
+        if (c.pipe(&sig_pipe) != 0) return error.PipeFailed;
+        defer {
+            sig_pipe_w = -1;
+            _ = c.close(sig_pipe[0]);
+            _ = c.close(sig_pipe[1]);
+        }
+        sig_pipe_w = sig_pipe[1];
+        const sa = std.posix.Sigaction{
+            .handler = .{ .handler = onSignal },
+            .mask = std.posix.sigemptyset(),
+            .flags = 0,
+        };
+        std.posix.sigaction(std.posix.SIG.CHLD, &sa, null);
+        std.posix.sigaction(std.posix.SIG.WINCH, &sa, null);
 
         pty.unlinkPath(sock_path);
         const listener = pty.listenUnix(sock_path) catch |e| return e;
@@ -1060,7 +1081,7 @@ pub const Server = struct {    alloc: std.mem.Allocator,
         s.restoreState();
 
         var pollfds = std.ArrayList(std.posix.pollfd).empty;
-        var kinds = std.ArrayList(u8).empty; // 0 sigfd,1 listener,2 client,3 pane
+        var kinds = std.ArrayList(u8).empty; // 0 signal pipe,1 listener,2 client,3 pane
         var refs = std.ArrayList(i32).empty; // fd or pane index encoded as fd
         var readbuf: [65536]u8 = undefined;
 
@@ -1068,8 +1089,8 @@ pub const Server = struct {    alloc: std.mem.Allocator,
             pollfds.clearRetainingCapacity();
             kinds.clearRetainingCapacity();
             refs.clearRetainingCapacity();
-            try pollfds.append(s.alloc, .{ .fd = sigfd, .events = std.posix.POLL.IN, .revents = 0 });
-            try kinds.append(s.alloc, 0); try refs.append(s.alloc, sigfd);
+            try pollfds.append(s.alloc, .{ .fd = sig_pipe[0], .events = std.posix.POLL.IN, .revents = 0 });
+            try kinds.append(s.alloc, 0); try refs.append(s.alloc, sig_pipe[0]);
             try pollfds.append(s.alloc, .{ .fd = listener, .events = std.posix.POLL.IN, .revents = 0 });
             try kinds.append(s.alloc, 1); try refs.append(s.alloc, listener);
             for (s.clients.items) |cl| {
@@ -1098,9 +1119,9 @@ pub const Server = struct {    alloc: std.mem.Allocator,
                 if (revs[i] == 0) continue;
                 switch (kind) {
                     0 => {
-                        // drain signalfd (128-byte records)
+                        // drain the self-pipe; reap() loops waitpid itself
                         var sb: [4096]u8 = undefined;
-                        _ = pty.readFd(sigfd, &sb) catch {}; // one drain; reap() loops waitpid itself
+                        _ = pty.readFd(sig_pipe[0], &sb) catch {};
                         s.reap();
                     },
                     1 => {
@@ -1188,7 +1209,6 @@ pub const Server = struct {    alloc: std.mem.Allocator,
         for (s.panes.items) |p| { pty.closeFd(p.fd); pty.killPid(p.pid, 9); }
         for (s.clients.items) |cl| pty.closeFd(cl.fd);
         pty.closeFd(listener);
-        pty.closeFd(sigfd);
         pty.unlinkPath(sock_path);
     }
 };
@@ -1324,6 +1344,12 @@ fn waitChildCount(pid: i32, want: usize) bool {
         pty.sleepMs(10);
     }
     return false;
+}
+
+fn expectChildCount(pid: i32, want: usize) !void {
+    // shortcut: /proc children is Linux-only; revisit if a portable child reaper is needed
+    if (@import("builtin").os.tag != .linux) return;
+    try std.testing.expect(waitChildCount(pid, want));
 }
 
 /// Read frames until one with `tag` arrives; others are drained. Caller owns payload.
@@ -1780,18 +1806,18 @@ test "integration: kill cascade closes window+session, server exits, children re
     try sendAction(alloc, fd, .split_vertical);
     snap = (try waitSnapshot(alloc, fd, &buf, 2)) orelse return error.SnapshotTimeout;
     freeSnapshot(alloc, snap);
-    try std.testing.expect(waitChildCount(pid, 2));
+    try expectChildCount(pid, 2);
 
     try sendAction(alloc, fd, .kill_pane);
     snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
     freeSnapshot(alloc, snap);
     // the killed shell was waitpid-reaped: a zombie would still be listed
-    try std.testing.expect(waitChildCount(pid, 1));
+    try expectChildCount(pid, 1);
 
     try sendAction(alloc, fd, .kill_pane);
     const ef = (try waitFrameTag(alloc, fd, &buf, .exit, 40)) orelse return error.ExitTimeout;
     defer alloc.free(ef.payload);
-    try std.testing.expect(waitChildCount(pid, 0));
+    try expectChildCount(pid, 0);
 
     // no sessions and (after close) no clients: server auto-exits and is reaped
     pty.closeFd(fd);
@@ -2374,7 +2400,10 @@ test "integration: restart restores session/layout/cwd/scrollback from state fil
     var state_buf: [160]u8 = undefined;
     const state_path = std.fmt.bufPrint(&state_buf, "/tmp/climux-it-persist-{d}/state.bin", .{pty.myPid()}) catch unreachable;
 
-    const expected_cwd = pty.readCwd(alloc, pty.myPid()) orelse return error.NoCwd;
+    const expected_cwd = pty.readCwd(alloc, pty.myPid()) orelse switch (@import("builtin").os.tag) {
+        .linux, .macos => return error.NoCwd,
+        else => return error.SkipZigTest,
+    };
     defer alloc.free(expected_cwd);
 
     // Server A: create session, emit marker into scrollback, split, detach, kill.

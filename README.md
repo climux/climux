@@ -1,11 +1,12 @@
 # climux
 
-A terminal multiplexer for Linux, written in Zig. It ships as a
-single binary with three roles: attached client, one-shot command client, and
-the foreground `server start` daemon. The server owns sessions, windows and
-panes (each pane is a PTY); clients attach to a session over a Unix socket.
-Sessions survive client detach — they live in the server process until the
-server exits.
+A terminal multiplexer written in Zig, running on Linux today (the
+macOS/BSD port is in progress, see `docs/plans/non-linux-platforms.md`). It
+ships as a single binary with three roles: attached client, one-shot command
+client, and the foreground `server start` daemon. The server owns sessions,
+windows and panes (each pane is a PTY); clients attach to a session over a
+Unix socket. Sessions survive client detach — they live in the server process
+until the server exits.
 
 Several clients may attach to one session at once: they share the same view and
 pane output, any client's input drives the shared active pane, and the session
@@ -20,10 +21,12 @@ zig build
 zig build test --summary all
 ```
 
-`zig build` installs the binary at `zig-out/bin/climux`. The default target is
-`x86_64-linux-musl` (the host glibc's `.sframe` relocations are rejected by
-Zig 0.16's linker; musl links `forkpty` cleanly); override with
-`-Dtarget=...`.
+`zig build` installs the binary at `zig-out/bin/climux`. The target defaults
+to the host platform. On Linux hosts it defaults to `x86_64-linux-musl` (the
+host glibc's `.sframe` relocations are rejected by Zig 0.16's linker; musl
+links `forkpty` cleanly); override with `-Dtarget=...`. On macOS/BSD it builds
+natively and links `libutil` (where `forkpty` lives). Cross-compiling to macOS
+from Linux needs a macOS SDK.
 
 `zig build test --summary all` must report the tests actually executed, not
 merely exit 0: without the `refAllDecls` block in `src/root.zig`, the test step
@@ -144,9 +147,9 @@ active.
 While scrolled back the view stays anchored as new output arrives; at the
 bottom (offset 0) live output follows again. `y` with no selection just exits.
 Yank sends OSC 52 to the outer terminal and also pipes the text to
-`xclip`, `xsel` or `wl-copy` when one is available (st and others ignore
-OSC 52 unless enabled, e.g. `allowwindowops = 1` in st's `config.h`). Search
-is not supported.
+`xclip`, `xsel`, `wl-copy` or `pbcopy` when one is available (st and others
+ignore OSC 52 unless enabled, e.g. `allowwindowops = 1` in st's `config.h`).
+Search is not supported.
 
 ## Mouse
 
@@ -171,4 +174,4 @@ immediately (recover with `climux config unset shell`).
 - Full-screen `vim`/`htop` fidelity (the VT emulator covers an MVP sequence subset)
 - Layout presets
 - Scripting / control-mode compatibility
-- Non-Linux platforms
+- Windows (macOS/BSD port in progress: `docs/plans/non-linux-platforms.md`)

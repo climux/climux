@@ -11,11 +11,16 @@ pub fn build(b: *std.Build) void {
     // what target to build for. Here we do not override the defaults, which
     // means any target is allowed, and the default is native. Other options
     // for restricting supported target set are available.
-    // Default to musl: this machine's glibc crt1.o carries .sframe relocations
-    // Zig 0.16's linker rejects; musl (bundled/static) links forkpty cleanly.
+    // On Linux default to musl: this machine's glibc crt1.o carries .sframe
+    // relocations Zig 0.16's linker rejects; musl (bundled/static) links
+    // forkpty cleanly. Other hosts build for themselves (macOS/BSD need libutil).
     // `-Dtarget=...` still overrides.
+    const host = @import("builtin");
     const target = b.standardTargetOptions(.{
-        .default_target = .{ .cpu_arch = @import("builtin").cpu.arch, .os_tag = .linux, .abi = .musl },
+        .default_target = if (host.os.tag == .linux)
+            .{ .cpu_arch = host.cpu.arch, .os_tag = .linux, .abi = .musl }
+        else
+            .{},
     });
     // Standard optimization options allow the person running `zig build` to select
     // between Debug, ReleaseSafe, ReleaseFast, and ReleaseSmall. Here we do not
@@ -90,6 +95,8 @@ pub fn build(b: *std.Build) void {
         }),
     });
 
+    linkPlatformLibs(exe, target);
+
     // This declares intent for the executable to be installed into the
     // install prefix when running `zig build` (i.e. when executing the default
     // step). By default the install prefix is `zig-out/` but can be overridden
@@ -128,6 +135,7 @@ pub fn build(b: *std.Build) void {
     const mod_tests = b.addTest(.{
         .root_module = mod,
     });
+    linkPlatformLibs(mod_tests, target);
 
     // A run step that will run the test executable.
     const run_mod_tests = b.addRunArtifact(mod_tests);
@@ -138,6 +146,7 @@ pub fn build(b: *std.Build) void {
     const exe_tests = b.addTest(.{
         .root_module = exe.root_module,
     });
+    linkPlatformLibs(exe_tests, target);
 
     // A run step that will run the second test executable.
     const run_exe_tests = b.addRunArtifact(exe_tests);
@@ -160,4 +169,11 @@ pub fn build(b: *std.Build) void {
     //
     // Lastly, the Zig build system is relatively simple and self-contained,
     // and reading its source code will allow you to master it.
+}
+
+/// forkpty lives in libutil on macOS/BSD (it is in libc on Linux).
+fn linkPlatformLibs(step: *std.Build.Step.Compile, target: std.Build.ResolvedTarget) void {
+    if (target.result.os.tag.isDarwin() or target.result.os.tag.isBSD()) {
+        step.root_module.linkSystemLibrary("util", .{});
+    }
 }
