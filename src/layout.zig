@@ -347,3 +347,124 @@ test "compute ratio 900 on 1000-wide rect does not overflow" {
     try std.testing.expectEqual(Rect{ .x = 0, .y = 0, .w = 899, .h = 24 }, placed.items[0].rect);
     try std.testing.expectEqual(Rect{ .x = 900, .y = 0, .w = 100, .h = 24 }, placed.items[1].rect);
 }
+
+pub fn encode(node: *Node, out: *std.ArrayList(u8), alloc: std.mem.Allocator) !void {
+    switch (node.kind) {
+        .leaf => |id| {
+            try out.append(alloc, 0x00);
+            var b: [4]u8 = undefined;
+            std.mem.writeInt(u32, &b, id, .little);
+            try out.appendSlice(alloc, &b);
+        },
+        .split => |s| {
+            try out.append(alloc, 0x01);
+            try out.append(alloc, if (s.vertical) 1 else 0);
+            var rb: [2]u8 = undefined;
+            std.mem.writeInt(u16, &rb, s.ratio, .little);
+            try out.appendSlice(alloc, &rb);
+            try encode(s.left, out, alloc);
+            try encode(s.right, out, alloc);
+        },
+    }
+}
+
+const DecodeReader = struct {
+    buf: []const u8,
+    pos: usize = 0,
+    fn take(r: *DecodeReader, n: usize) ?[]const u8 {
+        if (r.pos + n > r.buf.len) return null;
+        const s = r.buf[r.pos .. r.pos + n];
+        r.pos += n;
+        return s;
+    }
+    fn u8v(r: *DecodeReader) ?u8 {
+        const s = r.take(1) orelse return null;
+        return s[0];
+    }
+    fn u16v(r: *DecodeReader) ?u16 {
+        const s = r.take(2) orelse return null;
+        return std.mem.readInt(u16, s[0..2], .little);
+    }
+    fn u32v(r: *DecodeReader) ?u32 {
+        const s = r.take(4) orelse return null;
+        return std.mem.readInt(u32, s[0..4], .little);
+    }
+};
+
+fn decodeNode(r: *DecodeReader, alloc: std.mem.Allocator) !*Node {
+    const kind = r.u8v() orelse return error.BadLayout;
+    switch (kind) {
+        0x00 => {
+            const id = r.u32v() orelse return error.BadLayout;
+            return Node.leaf(alloc, id);
+        },
+        0x01 => {
+            const v = r.u8v() orelse return error.BadLayout;
+            if (v > 1) return error.BadLayout;
+            const ratio = r.u16v() orelse return error.BadLayout;
+            const left = try decodeNode(r, alloc);
+            errdefer freeTree(alloc, left);
+            const right = try decodeNode(r, alloc);
+            errdefer freeTree(alloc, right);
+            const n = try alloc.create(Node);
+            n.* = .{ .kind = .{ .split = .{ .vertical = v == 1, .ratio = ratio, .left = left, .right = right } } };
+            return n;
+        },
+        else => return error.BadLayout,
+    }
+}
+
+/// Decode a pre-order encoded tree. Caller owns the returned nodes (allocated from `alloc`).
+pub fn decode(bytes: []const u8, alloc: std.mem.Allocator) !*Node {
+    var r = DecodeReader{ .buf = bytes };
+    const n = try decodeNode(&r, alloc);
+    if (r.pos != r.buf.len) {
+        freeTree(alloc, n);
+        return error.BadLayout;
+    }
+    return n;
+}
+
+pub fn freeTree(alloc: std.mem.Allocator, node: *Node) void {
+    switch (node.kind) {
+        .leaf => alloc.destroy(node),
+        .split => |s| {
+            freeTree(alloc, s.left);
+            freeTree(alloc, s.right);
+            alloc.destroy(node);
+        },
+    }
+}
+
+test "encode/decode round-trips nested split tree with ratio" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const root = try Node.leaf(a, 1);
+    try std.testing.expect(try splitLeaf(root, 1, true, 2, a)); // vertical, default ratio 500
+    try std.testing.expect(try splitLeaf(root, 2, false, 3, a));
+    // tweak ratios to prove they are preserved
+    root.kind.split.ratio = 300;
+    root.kind.split.right.kind.split.ratio = 700;
+
+    var out = std.ArrayList(u8).empty;
+    defer out.deinit(a);
+    try encode(root, &out, a);
+
+    const dec = try decode(out.items, a);
+    defer freeTree(a, dec);
+
+    // structure
+    try std.testing.expect(dec.kind == .split);
+    try std.testing.expect(dec.kind.split.vertical);
+    try std.testing.expectEqual(@as(u16, 300), dec.kind.split.ratio);
+    try std.testing.expect(dec.kind.split.left.kind == .leaf);
+    try std.testing.expectEqual(@as(u32, 1), dec.kind.split.left.kind.leaf);
+    const r = dec.kind.split.right;
+    try std.testing.expect(r.kind == .split);
+    try std.testing.expect(!r.kind.split.vertical);
+    try std.testing.expectEqual(@as(u16, 700), r.kind.split.ratio);
+    try std.testing.expectEqual(@as(u32, 2), r.kind.split.left.kind.leaf);
+    try std.testing.expectEqual(@as(u32, 3), r.kind.split.right.kind.leaf);
+}

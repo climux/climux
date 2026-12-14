@@ -7,6 +7,10 @@ panes (each pane is a PTY); clients attach to a session over a Unix socket.
 Sessions survive client detach — they live in the server process until the
 server exits.
 
+Several clients may attach to one session at once: they share the same view and
+pane output, any client's input drives the shared active pane, and the session
+is sized to the smallest attached terminal.
+
 ## Build & test
 
 Requires Zig 0.16.
@@ -150,7 +154,6 @@ immediately (recover with `climux config unset shell`).
 
 - Search, selection and yank in copy mode
 - Mouse support
-- Multiple simultaneous clients per session (a second attach is rejected)
 - Full-screen `vim`/`htop` fidelity (the VT emulator covers an MVP sequence subset)
 - Layout presets
 - Scripting / control-mode compatibility

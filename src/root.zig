@@ -3,6 +3,7 @@
 const std = @import("std");
 pub const protocol = @import("protocol.zig");
 pub const config = @import("config.zig");
+pub const state = @import("state.zig");
 pub const vt = @import("vt.zig");
 pub const layout = @import("layout.zig");
 pub const pty = @import("pty.zig");

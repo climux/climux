@@ -88,8 +88,10 @@ pub const Grid = struct {
     rows: usize,
     cells: []Cell,
     saved_main: ?[]Cell = null,
-    saved_cx: usize = 0,
+    saved_cx: usize = 0, // DECSC / CSI s (serialized in PaneSnap)
     saved_cy: usize = 0,
+    alt_cx: usize = 0, // alt-screen enter slot, independent of DECSC and CSI s
+    alt_cy: usize = 0,
     cx: usize = 0,
     cy: usize = 0,
     cur_fg: u16 = 0xFFFF,
@@ -103,7 +105,9 @@ pub const Grid = struct {
     state: State = .ground,
     csi_buf: [64]u8 = undefined,
     csi_len: usize = 0,
-    csi_private: bool = false,
+    csi_private: bool = false, // CSI body began with '?'
+    csi_special: bool = false, // CSI body holds a private/intermediate byte: < = > or 0x20-0x2F
+    csi_dollar: bool = false, // '$' intermediate seen (DECRQM)
     esc_intermediate: bool = false,
     utf8_buf: [4]u8 = undefined,
     utf8_len: usize = 0,
@@ -228,7 +232,7 @@ pub const Grid = struct {
         @memcpy(s, g.cells);
         if (g.saved_main) |old| g.alloc.free(old);
         g.saved_main = s;
-        g.saved_cx = g.cx; g.saved_cy = g.cy;
+        g.alt_cx = g.cx; g.alt_cy = g.cy;
         @memset(g.cells, .{});
         g.alt = true;
         g.cx = 0; g.cy = 0; g.pending_wrap = false;
@@ -242,7 +246,7 @@ pub const Grid = struct {
             g.saved_main = null;
         } else @memset(g.cells, .{});
         g.alt = false;
-        g.cx = @min(g.cols - 1, g.saved_cx); g.cy = @min(g.rows - 1, g.saved_cy); g.pending_wrap = false;
+        g.cx = @min(g.cols - 1, g.alt_cx); g.cy = @min(g.rows - 1, g.alt_cy); g.pending_wrap = false;
         g.scroll_top = 0; g.scroll_bottom = g.rows - 1;
     }
     fn resetAll(g: *Grid) void {
@@ -355,8 +359,14 @@ pub const Grid = struct {
                     else => g.eraseRange(g.cy * g.cols, (g.cy + 1) * g.cols),
                 }
             },
-            'L' => { const cnt: usize = @intCast(@max(0, p0)); g.scrollDown(g.cy, g.scroll_bottom, cnt); },
-            'M' => { const cnt: usize = @intCast(@max(0, p0)); g.scrollUp(g.cy, g.scroll_bottom, cnt); },
+            'L' => if (g.cy >= g.scroll_top and g.cy <= g.scroll_bottom) {
+                const cnt: usize = @intCast(@max(0, p0));
+                g.scrollDown(g.cy, g.scroll_bottom, cnt);
+            },
+            'M' => if (g.cy >= g.scroll_top and g.cy <= g.scroll_bottom) {
+                const cnt: usize = @intCast(@max(0, p0));
+                g.scrollUp(g.cy, g.scroll_bottom, cnt);
+            },
             'P' => {
                 const cnt: usize = @min(g.cols - g.cx, @as(usize, @intCast(@max(0, p0))));
                 const base = g.cy * g.cols;
@@ -379,9 +389,9 @@ pub const Grid = struct {
                 const cnt: usize = @min(g.cols - g.cx, @as(usize, @intCast(@max(0, p0))));
                 for (g.cx..g.cx + cnt) |x| g.cells[g.cy * g.cols + x] = g.blank();
             },
-            'm' => if (!g.csi_private) g.sgr(params),
+            'm' => if (!g.csi_special) g.sgr(params),
             'r' => {
-                if (!g.csi_private) {
+                if (!g.csi_special) {
                     var top: usize = 0;
                     var bot: usize = g.rows - 1;
                     if (n > 0 and params[0] > 0) top = @min(g.rows - 1, @as(usize, @intCast(params[0])) - 1);
@@ -390,8 +400,8 @@ pub const Grid = struct {
                     g.cx = 0; g.cy = 0; g.pending_wrap = false;
                 }
             },
-            's' => { g.saved_cx = g.cx; g.saved_cy = g.cy; },
-            'u' => { g.cx = @min(g.cols - 1, g.saved_cx); g.cy = @min(g.rows - 1, g.saved_cy); },
+            's' => if (!g.csi_special) { g.saved_cx = g.cx; g.saved_cy = g.cy; },
+            'u' => if (!g.csi_special) { g.cx = @min(g.cols - 1, g.saved_cx); g.cy = @min(g.rows - 1, g.saved_cy); },
             'h', 'l' => {
                 if (g.csi_private) {
                     const on = final == 'h';
@@ -411,6 +421,15 @@ pub const Grid = struct {
                 } else if (n > 0 and params[0] == 5) {
                     try resp.appendSlice(alloc, "\x1b[0n");
                 }
+            },
+            // DA1 only: a reported xterm version (DA2) would enable modifyOtherKeys.
+            'c' => if (!g.csi_special and (n == 0 or params[0] == 0)) try resp.appendSlice(alloc, "\x1b[?1;2c"),
+            // DECRQM: conservative "not recognized" — the grid tracks no mode state.
+            'p' => if (g.csi_private and g.csi_dollar) {
+                var tmp: [32]u8 = undefined;
+                const mode: i32 = if (n > 0) params[0] else 0;
+                const s = std.fmt.bufPrint(&tmp, "\x1b[?{d};0$y", .{mode}) catch "";
+                try resp.appendSlice(alloc, s);
             },
             else => {},
         }
@@ -450,7 +469,7 @@ pub const Grid = struct {
                 },
                 .esc => {
                     switch (b) {
-                        '[' => { g.state = .csi; g.csi_len = 0; g.csi_private = false; },
+                        '[' => { g.state = .csi; g.csi_len = 0; g.csi_private = false; g.csi_special = false; g.csi_dollar = false; },
                         ']' => g.state = .osc,
                         'P', 'X', '^', '_' => g.state = .dcs,
                         '(', ')', '*', '+', '-', '.', '/', '#' => g.state = .esc_skip,
@@ -480,8 +499,12 @@ pub const Grid = struct {
                         g.state = .ground;
                     } else if (b == '?') {
                         g.csi_private = true;
+                        g.csi_special = true;
                         if (g.csi_len < g.csi_buf.len) { g.csi_buf[g.csi_len] = b; g.csi_len += 1; }
                     } else if (g.csi_len < g.csi_buf.len) {
+                        // private (< = >) and intermediate (0x20-0x2F, incl. '$') bytes
+                        if (b == '$') g.csi_dollar = true;
+                        if (b < 0x30 or b >= 0x3C) g.csi_special = true;
                         g.csi_buf[g.csi_len] = b; g.csi_len += 1;
                     }
                 },
@@ -699,4 +722,98 @@ test "viewCell composes history then grid" {
     try std.testing.expectEqual(@as(u21, 'a'), g.viewCell(0, 0, 99).cp); // clamped to len
     try g.feed("\x1b[?1049h", &resp);
     try std.testing.expectEqual(g.cellAt(0, 0), g.viewCell(0, 0, 5)); // alt shows live
+}
+
+test "private/intermediate CSI takes no plain-CSI semantics" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 10, 5);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    // kitty-keyboard query and pop forms must not restore the cursor
+    try g.feed("\x1b[5;5H\x1b[?u\x1b[>3u\x1b[<u", &resp);
+    try std.testing.expectEqual(@as(usize, 4), g.cy);
+    try std.testing.expectEqual(@as(usize, 4), g.cx);
+    // ?-private DSR still replies through the guard
+    try g.feed("\x1b[?6n", &resp);
+    try std.testing.expectEqualStrings("\x1b[5;5R", resp.items);
+    resp.clearRetainingCapacity();
+    // modifyOtherKeys set/reset forms must not touch SGR
+    try g.feed("\x1b[1;31;42m\x1b[>4;2m\x1b[>m", &resp);
+    try std.testing.expectEqual(attr_bold, g.cur_attrs);
+    try std.testing.expectEqual(@as(u16, 1), g.cur_fg);
+    try std.testing.expectEqual(@as(u16, 2), g.cur_bg);
+}
+
+test "DA1 and DECRQM reply conservatively, DA2 stays silent" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 10, 5);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("\x1b[c", &resp);
+    try std.testing.expectEqualStrings("\x1b[?1;2c", resp.items);
+    resp.clearRetainingCapacity();
+    try g.feed("\x1b[0c", &resp);
+    try std.testing.expectEqualStrings("\x1b[?1;2c", resp.items);
+    resp.clearRetainingCapacity();
+    try g.feed("\x1b[?25$p", &resp);
+    try std.testing.expectEqualStrings("\x1b[?25;0$y", resp.items);
+    resp.clearRetainingCapacity();
+    try g.feed("\x1b[?1049$p", &resp); // tracked mode still reports "not recognized"
+    try std.testing.expectEqualStrings("\x1b[?1049;0$y", resp.items);
+    resp.clearRetainingCapacity();
+    try g.feed("\x1b[>c", &resp); // DA2: no xterm version, ever
+    try std.testing.expectEqualStrings("", resp.items);
+}
+
+test "alt-screen cursor slot is independent of DECSC and CSI s/u" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 10, 5);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("\x1b[3;3H\x1b7", &resp); // DECSC at row 2, col 2
+    try g.feed("\x1b[2;2H\x1b[?1049h", &resp); // alt enter saves row 1, col 1
+    try g.feed("\x1b[5;5H\x1b[?1049l", &resp); // alt exit restores row 1, col 1
+    try std.testing.expectEqual(@as(usize, 1), g.cy);
+    try std.testing.expectEqual(@as(usize, 1), g.cx);
+    try g.feed("\x1b8", &resp); // DECRC still holds row 2, col 2
+    try std.testing.expectEqual(@as(usize, 2), g.cy);
+    try std.testing.expectEqual(@as(usize, 2), g.cx);
+    try g.feed("\x1b[s\x1b[1;1H\x1b[u", &resp); // CSI s/u pair unaffected
+    try std.testing.expectEqual(@as(usize, 2), g.cy);
+    try std.testing.expectEqual(@as(usize, 2), g.cx);
+}
+
+test "IL/DL respect the scroll region and no-op outside it" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 4, 5);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("a\r\nb\r\nc\r\nd\r\ne", &resp);
+    try g.feed("\x1b[2;4r", &resp); // region = rows 2..4 (1-based)
+    var buf: [128]u8 = undefined;
+    // cursor above the region: both are no-ops
+    try g.feed("\x1b[1;1H\x1b[L\x1b[M", &resp);
+    try std.testing.expectEqualStrings("a", trimmed(g, 0, &buf));
+    try std.testing.expectEqualStrings("b", trimmed(g, 1, &buf));
+    try std.testing.expectEqualStrings("c", trimmed(g, 2, &buf));
+    try std.testing.expectEqualStrings("d", trimmed(g, 3, &buf));
+    try std.testing.expectEqualStrings("e", trimmed(g, 4, &buf));
+    // inside the region: IL pushes b,c down and drops d out of the region bottom
+    try g.feed("\x1b[2;1H\x1b[L", &resp);
+    try std.testing.expectEqualStrings("a", trimmed(g, 0, &buf));
+    try std.testing.expectEqualStrings("", trimmed(g, 1, &buf));
+    try std.testing.expectEqualStrings("b", trimmed(g, 2, &buf));
+    try std.testing.expectEqualStrings("c", trimmed(g, 3, &buf));
+    try std.testing.expectEqualStrings("e", trimmed(g, 4, &buf));
+    // DL pulls b,c back up and blanks the region bottom
+    try g.feed("\x1b[2;1H\x1b[M", &resp);
+    try std.testing.expectEqualStrings("a", trimmed(g, 0, &buf));
+    try std.testing.expectEqualStrings("b", trimmed(g, 1, &buf));
+    try std.testing.expectEqualStrings("c", trimmed(g, 2, &buf));
+    try std.testing.expectEqualStrings("", trimmed(g, 3, &buf));
+    try std.testing.expectEqualStrings("e", trimmed(g, 4, &buf));
 }

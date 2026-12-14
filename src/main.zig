@@ -3,6 +3,7 @@
 const std = @import("std");
 const protocol = @import("protocol.zig");
 const config = @import("config.zig");
+const state_mod = @import("state.zig");
 const pty = @import("pty.zig");
 const server_mod = @import("server.zig");
 const client = @import("client.zig");
@@ -77,7 +78,8 @@ fn run(init: std.process.Init) !u8 {
         if (items.len > 2) return unknownArg(items[2]);
         const arena_alloc = init.arena.allocator();
         const sock = try pty.socketPath(arena_alloc);
-        var srv = server_mod.Server{ .alloc = arena_alloc, .shell = cfg.shell };
+        const state_path = (try state_mod.path(arena_alloc, init.environ_map)) orelse "";
+        var srv = server_mod.Server{ .alloc = arena_alloc, .shell = cfg.shell, .state_path = state_path, .io = init.io };
         try srv.runSocket(sock);
         return 0;
     }

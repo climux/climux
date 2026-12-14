@@ -6,6 +6,7 @@ const protocol = @import("protocol.zig");
 const layout = @import("layout.zig");
 const vt = @import("vt.zig");
 const pty = @import("pty.zig");
+const state_mod = @import("state.zig");
 
 const c = std.c;
 const Tag = protocol.Tag;
@@ -28,7 +29,6 @@ const Session = struct {
     name: []u8,
     windows: std.ArrayList(*Window) = .empty,
     active_win: usize = 0,
-    attached_fd: i32 = -1,
     cols: u16 = 80,
     rows: u16 = 24,
     copy: ?Copy = null,
@@ -38,6 +38,8 @@ const Client = struct {
     buf: std.ArrayList(u8) = .empty,
     session_name: ?[]u8 = null,
     attached: bool = false,
+    cols: u16 = 0, // last hello/resize size, counted only while attached
+    rows: u16 = 0,
     greeted: bool = false,
     close_after: bool = false,
 };
@@ -52,6 +54,8 @@ pub const Server = struct {
     shell: []const u8,
     exit: bool = false,
     view_scratch: std.ArrayList(vt.Cell) = .empty, // reuse per snapshot viewport
+    state_path: []const u8 = "", // empty = disabled (tests/default)
+    io: std.Io = undefined,
 
     fn sendFrame(s: *Server, fd: i32, tag: Tag, payload: []const u8) void {
         var buf = std.ArrayList(u8).empty;
@@ -78,13 +82,48 @@ pub const Server = struct {
         for (s.clients.items) |cl| if (cl.fd == fd) return cl;
         return null;
     }
+    fn attachedTo(cl: *Client, sess: *Session) bool {
+        if (!cl.attached) return false;
+        const name = cl.session_name orelse return false;
+        return std.mem.eql(u8, name, sess.name);
+    }
+    fn anyAttached(s: *Server, sess: *Session) bool {
+        for (s.clients.items) |cl| if (attachedTo(cl, sess)) return true;
+        return false;
+    }
+    /// Session size is the smallest attached client; keep the current size
+    /// when nobody is attached (a detached session must not shrink to zero).
+    fn recomputeSize(s: *Server, sess: *Session) void {
+        var cols: u16 = 0;
+        var rows: u16 = 0;
+        var any = false;
+        for (s.clients.items) |cl| {
+            if (!attachedTo(cl, sess)) continue;
+            if (!any) {
+                cols = cl.cols;
+                rows = cl.rows;
+                any = true;
+            } else {
+                cols = @min(cols, cl.cols);
+                rows = @min(rows, cl.rows);
+            }
+        }
+        if (any) {
+            sess.cols = cols;
+            sess.rows = rows;
+        }
+    }
     fn clampSize(v: u16, dflt: u16) u16 {
         if (v == 0) return dflt;
         return @min(v, 1000);
     }
 
     fn newPane(s: *Server, sess: *Session, win: *Window, cols: u16, rows: u16) !*Pane {
-        const sp = try pty.spawnPane(s.alloc, s.shell, @max(cols, 1), @max(rows, 1));
+        return s.newPaneWithCwd(sess, win, cols, rows, null);
+    }
+
+    fn newPaneWithCwd(s: *Server, sess: *Session, win: *Window, cols: u16, rows: u16, cwd: ?[]const u8) !*Pane {
+        const sp = try pty.spawnPane(s.alloc, s.shell, @max(cols, 1), @max(rows, 1), cwd);
         const id = s.next_pane;
         s.next_pane += 1;
         const grid = try vt.Grid.init(s.alloc, @max(cols, 1), @max(rows, 1));
@@ -140,7 +179,7 @@ pub const Server = struct {
     }
 
     fn sendSnapshot(s: *Server, sess: *Session) !void {
-        if (sess.attached_fd < 0) return;
+        if (!s.anyAttached(sess)) return;
         const placed = try s.placedFor(sess);
         var snaps = std.ArrayList(protocol.PaneSnap).empty;
         if (sess.windows.items.len > 0) {
@@ -178,7 +217,9 @@ pub const Server = struct {
             .active_win = @intCast(sess.active_win), .win_count = @intCast(sess.windows.items.len),
             .name = sess.name, .panes = snaps.items,
         });
-        s.sendFrame(sess.attached_fd, .snapshot, payload);
+        for (s.clients.items) |cl| {
+            if (attachedTo(cl, sess)) s.sendFrame(cl.fd, .snapshot, payload);
+        }
     }
 
     /// Destroy a pane (optionally killing child), cascade window/session close.
@@ -233,11 +274,11 @@ pub const Server = struct {
     }
 
     fn removeSession(s: *Server, sess: *Session) void {
-        // detach client first (notify)
-        if (sess.attached_fd >= 0) {
-            s.sendText(sess.attached_fd, .exit, "session closed");
-            if (s.findClientByFd(sess.attached_fd)) |cl| cl.attached = false;
-            sess.attached_fd = -1;
+        // notify and detach every client attached to the dying session
+        for (s.clients.items) |cl| {
+            if (!attachedTo(cl, sess)) continue;
+            s.sendText(cl.fd, .exit, "session closed");
+            cl.attached = false;
         }
         for (s.sessions.items, 0..) |ss, i| {
             if (ss == sess) { _ = s.sessions.swapRemove(i); break; }
@@ -258,10 +299,10 @@ pub const Server = struct {
         for (s.sessions.items, 0..) |ss, idx| {
             if (ss == sess) { _ = s.sessions.swapRemove(idx); break; }
         }
-        if (sess.attached_fd >= 0) {
-            s.sendText(sess.attached_fd, .exit, "session killed");
-            if (s.findClientByFd(sess.attached_fd)) |cl| cl.attached = false;
-            sess.attached_fd = -1;
+        for (s.clients.items) |cl| {
+            if (!attachedTo(cl, sess)) continue;
+            s.sendText(cl.fd, .exit, "session killed");
+            cl.attached = false;
         }
     }
 
@@ -395,16 +436,13 @@ pub const Server = struct {
         const rows = clampSize(h.rows, 24);
         switch (h.mode) {
             .attach => {
-                var sess = s.findSession(h.name) orelse try s.newSession(h.name, cols, rows);
-                if (sess.attached_fd >= 0 and sess.attached_fd != cl.fd) {
-                    s.sendText(cl.fd, .err, "session already attached");
-                    return;
-                }
-                sess.attached_fd = cl.fd;
-                sess.cols = cols; sess.rows = rows;
-                sess.copy = null; // a new attachment always starts live
+                const sess = s.findSession(h.name) orelse try s.newSession(h.name, cols, rows);
                 cl.session_name = sess.name;
                 cl.attached = true;
+                cl.cols = cols;
+                cl.rows = rows;
+                sess.copy = null; // a new attachment always starts live
+                s.recomputeSize(sess);
                 try s.relayout(sess);
             },
             .command => {
@@ -471,21 +509,26 @@ pub const Server = struct {
                 if (payload.len < 4) return;
                 const cols = clampSize(std.mem.readInt(u16, payload[0..2], .little), 80);
                 const rows = clampSize(std.mem.readInt(u16, payload[2..4], .little), 24);
+                if (!cl.attached) return;
+                cl.cols = cols;
+                cl.rows = rows;
                 if (cl.session_name) |name| {
                     if (s.findSession(name)) |sess| {
-                        sess.cols = cols; sess.rows = rows;
+                        s.recomputeSize(sess);
                         try s.relayout(sess);
                     }
                 }
             },
             .detach => {
-                if (cl.session_name) |name| {
-                    if (s.findSession(name)) |sess| if (sess.attached_fd == cl.fd) {
-                        sess.attached_fd = -1;
-                        sess.copy = null;
-                    };
-                }
                 cl.attached = false;
+                if (cl.session_name) |name| {
+                    if (s.findSession(name)) |sess| {
+                        sess.copy = null;
+                        s.recomputeSize(sess);
+                        s.relayout(sess) catch {};
+                    }
+                }
+                s.saveState();
                 cl.close_after = true;
             },
             .action => {
@@ -501,9 +544,16 @@ pub const Server = struct {
     }
 
     fn dropClient(s: *Server, cl: *Client) void {
-        if (cl.session_name) |name| {
-            if (s.findSession(name)) |sess| if (sess.attached_fd == cl.fd) { sess.attached_fd = -1; };
+        if (cl.attached) {
+            cl.attached = false;
+            if (cl.session_name) |name| {
+                if (s.findSession(name)) |sess| {
+                    s.recomputeSize(sess);
+                    s.relayout(sess) catch {};
+                }
+            }
         }
+        s.saveState();
         pty.closeFd(cl.fd);
         for (s.clients.items, 0..) |c2, i| {
             if (c2 == cl) {
@@ -511,6 +561,156 @@ pub const Server = struct {
                 break;
             }
         }
+    }
+
+    fn paneCwd(s: *Server, pane: *Pane) []const u8 {
+        return pty.readCwd(s.alloc, pane.pid) orelse "";
+    }
+
+    fn saveState(s: *Server) void {
+        if (s.state_path.len == 0) return;
+        if (s.sessions.items.len == 0) {
+            state_mod.unlink(s.io, s.state_path);
+            return;
+        }
+        var sess_out = std.ArrayList(state_mod.Session).empty;
+        for (s.sessions.items) |sess| {
+            var win_out = std.ArrayList(state_mod.Window).empty;
+            for (sess.windows.items) |win| {
+                var pane_out = std.ArrayList(state_mod.Pane).empty;
+                // collect panes in tree order for stable/complete save
+                var ids = std.ArrayList(u32).empty;
+                layout.collectIds(win.tree, &ids, s.alloc) catch continue;
+                for (ids.items) |id| {
+                    const pane = s.findPane(id) orelse continue;
+                    var hist_cols: u16 = 0;
+                    var hlen: usize = 0;
+                    var cells = std.ArrayList(state_mod.Cell).empty;
+                    if (pane.grid.history) |*hh| {
+                        hist_cols = @intCast(hh.cols);
+                        hlen = hh.len;
+                        var li: usize = 0;
+                        while (li < hh.len) : (li += 1) {
+                            const line = hh.line(li);
+                            for (line) |cell| {
+                                cells.append(s.alloc, .{ .cp = cell.cp, .fg = cell.fg, .bg = cell.bg, .attrs = cell.attrs }) catch {};
+                            }
+                        }
+                    }
+                    // if history exists but alloc failed mid-way, fall back to empty
+                    if (hlen > 0 and cells.items.len != hlen * @as(usize, hist_cols)) {
+                        cells.clearRetainingCapacity();
+                    }
+                    const cwd = s.paneCwd(pane);
+                    pane_out.append(s.alloc, .{
+                        .id = pane.id,
+                        .grid_cols = @intCast(pane.grid.cols),
+                        .grid_rows = @intCast(pane.grid.rows),
+                        .cwd = cwd,
+                        .hist_cols = if (cells.items.len == 0) 0 else hist_cols,
+                        .hist_cells = if (cells.items.len == 0) &.{} else cells.items,
+                    }) catch {};
+                }
+                var tree_buf = std.ArrayList(u8).empty;
+                layout.encode(win.tree, &tree_buf, s.alloc) catch continue;
+                win_out.append(s.alloc, .{
+                    .zoomed = win.zoomed,
+                    .active_pane = win.active_pane,
+                    .tree = tree_buf.items,
+                    .panes = pane_out.items,
+                }) catch {};
+            }
+            if (win_out.items.len == 0) continue;
+            sess_out.append(s.alloc, .{
+                .name = sess.name,
+                .cols = sess.cols,
+                .rows = sess.rows,
+                .active_win = std.math.cast(u16, sess.active_win) orelse 0,
+                .windows = win_out.items,
+            }) catch {};
+        }
+        if (sess_out.items.len == 0) {
+            state_mod.unlink(s.io, s.state_path);
+            return;
+        }
+        const bytes = state_mod.encode(s.alloc, .{ .sessions = sess_out.items }) catch return;
+        state_mod.save(s.io, s.state_path, bytes) catch {};
+    }
+
+    fn restoreState(s: *Server) void {
+        if (s.state_path.len == 0) return;
+        const snap = state_mod.load(s.alloc, s.io, s.state_path) orelse return;
+        // snap memory is owned by s.alloc (arena) - no need to free explicitly
+        var max_id: u32 = 0;
+        for (snap.sessions) |ss| {
+            const sess = s.alloc.create(Session) catch continue;
+            sess.* = .{
+                .name = s.alloc.dupe(u8, ss.name) catch continue,
+                .cols = if (ss.cols == 0) 80 else ss.cols,
+                .rows = if (ss.rows == 0) 24 else ss.rows,
+                .active_win = ss.active_win,
+            };
+            var any_window = false;
+            for (ss.windows) |sw| {
+                const win = s.alloc.create(Window) catch continue;
+                win.* = .{ .tree = undefined, .active_pane = sw.active_pane, .zoomed = sw.zoomed };
+                var any_pane = false;
+                var first_pane_id: u32 = 0;
+                for (sw.panes) |sp| {
+                    const cwd: ?[]const u8 = if (sp.cwd.len > 0) sp.cwd else null;
+                    const grid_cols = if (sp.grid_cols == 0) sess.cols else sp.grid_cols;
+                    const grid_rows = if (sp.grid_rows == 0) sess.rows else sp.grid_rows;
+                    const pane = s.newPaneWithCwd(sess, win, grid_cols, grid_rows, cwd) catch {
+                        std.debug.print("climux: restore: could not respawn pane {d}\n", .{sp.id});
+                        continue;
+                    };
+                    pane.id = sp.id;
+                    pane.window = win;
+                    if (sp.id > max_id) max_id = sp.id;
+                    // refill history
+                    if (pane.grid.history) |*hh| {
+                        if (sp.hist_cols > 0 and sp.hist_cells.len > 0) {
+                            hh.resize(sp.hist_cols) catch {};
+                            const hlen = sp.hist_cells.len / @as(usize, sp.hist_cols);
+                            var li: usize = 0;
+                            while (li < hlen) : (li += 1) {
+                                const start = li * @as(usize, sp.hist_cols);
+                                const line = sp.hist_cells[start .. start + @as(usize, sp.hist_cols)];
+                                // copy into a vt.Cell slice for push
+                                const tmp = s.alloc.alloc(vt.Cell, line.len) catch continue;
+                                for (line, 0..) |cell, ci| {
+                                    tmp[ci] = .{ .cp = @intCast(cell.cp), .fg = cell.fg, .bg = cell.bg, .attrs = cell.attrs };
+                                }
+                                hh.push(tmp);
+                            }
+                        }
+                    }
+                    if (!any_pane) first_pane_id = pane.id;
+                    any_pane = true;
+                }
+                if (!any_pane) continue;
+                const tree = layout.decode(sw.tree, s.alloc) catch blk: {
+                    std.debug.print("climux: restore: bad window tree, using first pane\n", .{});
+                    break :blk layout.Node.leaf(s.alloc, first_pane_id) catch continue;
+                };
+                win.tree = tree;
+                // ensure active pane exists
+                var ids = std.ArrayList(u32).empty;
+                layout.collectIds(win.tree, &ids, s.alloc) catch {};
+                var active_ok = false;
+                for (ids.items) |id| {
+                    if (id == win.active_pane) { active_ok = true; break; }
+                }
+                if (!active_ok) win.active_pane = first_pane_id;
+                // drop zoomed if it makes no sense? keep as-is.
+                sess.windows.append(s.alloc, win) catch continue;
+                any_window = true;
+            }
+            if (!any_window) continue;
+            if (sess.active_win >= sess.windows.items.len) sess.active_win = 0;
+            s.sessions.append(s.alloc, sess) catch continue;
+        }
+        if (max_id >= s.next_pane) s.next_pane = max_id + 1;
     }
 
     fn reap(s: *Server) void {
@@ -537,6 +737,7 @@ pub const Server = struct {
         pty.unlinkPath(sock_path);
         const listener = pty.listenUnix(sock_path) catch |e| return e;
         pty.chmodSocket(sock_path);
+        s.restoreState();
 
         var pollfds = std.ArrayList(std.posix.pollfd).empty;
         var kinds = std.ArrayList(u8).empty; // 0 sigfd,1 listener,2 client,3 pane
@@ -642,19 +843,17 @@ pub const Server = struct {
                             }
                         }
                         if (resp.items.len > 0) pty.writeAllRaw(fd, resp.items) catch {};
-                        // forward to attached client of this pane's session
+                        // forward to every client attached to this pane's session
                         const sess = p.session;
-                        if (sess.attached_fd >= 0) {
+                        if (s.anyAttached(sess)) {
                             var payload = std.ArrayList(u8).empty;
                             var idb: [4]u8 = undefined;
                             std.mem.writeInt(u32, &idb, p.id, .little);
                             payload.appendSlice(s.alloc, &idb) catch {};
                             payload.appendSlice(s.alloc, data) catch {};
-                            s.sendFrame(sess.attached_fd, .pane_output, payload.items);
-                        }
-                        if (sess.attached_fd >= 0) {
-                            // keep client composited promptly: snapshot only on layout
-                            // changes; pane_output frames drive incremental redraw.
+                            for (s.clients.items) |cl| {
+                                if (attachedTo(cl, sess)) s.sendFrame(cl.fd, .pane_output, payload.items);
+                            }
                         }
                     },
                     else => {},
@@ -665,6 +864,7 @@ pub const Server = struct {
             if (s.exit) break;
         }
         // cleanup: close everything, unlink socket
+        s.saveState();
         for (s.panes.items) |p| { pty.closeFd(p.fd); pty.killPid(p.pid, 9); }
         for (s.clients.items) |cl| pty.closeFd(cl.fd);
         pty.closeFd(listener);
@@ -702,6 +902,7 @@ fn freeSnapshot(alloc: std.mem.Allocator, snap: protocol.Snapshot) void {
         if (p.saved_main) |sm| alloc.free(sm);
     }
     alloc.free(snap.panes);
+    if (snap.name.len > 0) alloc.free(snap.name);
 }
 
 fn sendTag(alloc: std.mem.Allocator, fd: i32, tag: Tag, payload: []const u8) !void {
@@ -734,12 +935,25 @@ fn spawnTestServer(path: []const u8) !i32 {
     return pid;
 }
 
+fn spawnTestServerWithState(path: []const u8, state_path: []const u8) !i32 {
+    const pid = pty.forkProcess();
+    if (pid == 0) {
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        const aa = arena.allocator();
+        var srv = Server{ .alloc = aa, .shell = "/bin/sh", .state_path = state_path, .io = std.testing.io };
+        srv.runSocket(path) catch {};
+        c._exit(0);
+    }
+    if (pid < 0) return error.ForkFailed;
+    return pid;
+}
+
 fn connectRetry(path: []const u8) !i32 {
     for (0..40) |_| {
         if (pty.connectUnix(path)) |f| {
             return f;
         } else |_| {}
-        pty.sleepMs(50);
+        pty.sleepMs(10);
     }
     return error.ConnectTimeout;
 }
@@ -754,7 +968,7 @@ fn waitChildExit(pid: i32, tries: usize) bool {
     var st: c_int = 0;
     for (0..tries) |_| {
         if (c.waitpid(pid, &st, c.W.NOHANG) == pid) return true;
-        pty.sleepMs(50);
+        pty.sleepMs(10);
     }
     return false;
 }
@@ -777,7 +991,7 @@ fn childCount(pid: i32) ?usize {
 fn waitChildCount(pid: i32, want: usize) bool {
     for (0..100) |_| {
         if (childCount(pid)) |n| if (n == want) return true;
-        pty.sleepMs(20);
+        pty.sleepMs(10);
     }
     return false;
 }
@@ -796,11 +1010,26 @@ fn waitFrameTag(alloc: std.mem.Allocator, fd: i32, buf: *std.ArrayList(u8), tag:
 fn waitSnapshot(alloc: std.mem.Allocator, fd: i32, buf: *std.ArrayList(u8), panes: ?usize) !?protocol.Snapshot {
     for (0..40) |_| {
         const f = (try readFrameTimeout(fd, buf, alloc, 3000)) orelse return null;
-        defer alloc.free(f.payload);
-        if (f.tag != .snapshot) continue;
-        const snap = protocol.parseSnapshot(alloc, f.payload) catch continue;
-        if (panes == null or snap.panes.len == panes.?) return snap;
-        freeSnapshot(alloc, snap);
+        if (f.tag != .snapshot) {
+            alloc.free(f.payload);
+            continue;
+        }
+        const snap = protocol.parseSnapshot(alloc, f.payload) catch {
+            alloc.free(f.payload);
+            continue;
+        };
+        if (panes == null or snap.panes.len == panes.?) {
+            const name = try alloc.dupe(u8, snap.name);
+            alloc.free(f.payload);
+            return .{ .cols = snap.cols, .rows = snap.rows, .active_win = snap.active_win, .win_count = snap.win_count, .name = name, .panes = snap.panes };
+        }
+        // snap.name points into f.payload (not allocated) — free only panes/cells.
+        for (snap.panes) |p| {
+            alloc.free(p.cells);
+            if (p.saved_main) |sm| alloc.free(sm);
+        }
+        alloc.free(snap.panes);
+        alloc.free(f.payload);
     }
     return null;
 }
@@ -809,15 +1038,30 @@ fn waitSnapshot(alloc: std.mem.Allocator, fd: i32, buf: *std.ArrayList(u8), pane
 fn waitSnapshotAcc(alloc: std.mem.Allocator, fd: i32, buf: *std.ArrayList(u8), panes: ?usize, accs: *[8]std.ArrayList(u8)) !?protocol.Snapshot {
     for (0..40) |_| {
         const f = (try readFrameTimeout(fd, buf, alloc, 3000)) orelse return null;
-        defer alloc.free(f.payload);
         if (f.tag == .pane_output and f.payload.len >= 4) {
             const id = std.mem.readInt(u32, f.payload[0..4], .little);
             if (id < accs.len) accs[id].appendSlice(alloc, f.payload[4..]) catch {};
         }
-        if (f.tag != .snapshot) continue;
-        const snap = protocol.parseSnapshot(alloc, f.payload) catch continue;
-        if (panes == null or snap.panes.len == panes.?) return snap;
-        freeSnapshot(alloc, snap);
+        if (f.tag != .snapshot) {
+            alloc.free(f.payload);
+            continue;
+        }
+        const snap = protocol.parseSnapshot(alloc, f.payload) catch {
+            alloc.free(f.payload);
+            continue;
+        };
+        if (panes == null or snap.panes.len == panes.?) {
+            const name = try alloc.dupe(u8, snap.name);
+            alloc.free(f.payload);
+            return .{ .cols = snap.cols, .rows = snap.rows, .active_win = snap.active_win, .win_count = snap.win_count, .name = name, .panes = snap.panes };
+        }
+        // snap.name points into f.payload (not allocated) — free only panes/cells.
+        for (snap.panes) |p| {
+            alloc.free(p.cells);
+            if (p.saved_main) |sm| alloc.free(sm);
+        }
+        alloc.free(snap.panes);
+        alloc.free(f.payload);
     }
     return null;
 }
@@ -826,9 +1070,9 @@ fn waitSnapshotAcc(alloc: std.mem.Allocator, fd: i32, buf: *std.ArrayList(u8), p
 fn waitPeerClose(fd: i32, timeout_ms: i32) void {
     var waited: i32 = 0;
     var tmp: [512]u8 = undefined;
-    while (waited < timeout_ms) : (waited += 50) {
+    while (waited < timeout_ms) : (waited += 10) {
         var pf = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
-        if ((std.posix.poll(&pf, 50) catch 0) > 0) {
+        if ((std.posix.poll(&pf, 10) catch 0) > 0) {
             const n = pty.readFd(fd, &tmp) catch return;
             if (n == 0) return;
         }
@@ -852,7 +1096,7 @@ fn expectPaneOutput(alloc: std.mem.Allocator, fd: i32, buf: *std.ArrayList(u8), 
 /// Read and discard frames until the stream goes quiet (short timeout).
 fn drainFrames(alloc: std.mem.Allocator, fd: i32, buf: *std.ArrayList(u8)) void {
     while (true) {
-        const f = (readFrameTimeout(fd, buf, alloc, 300) catch null) orelse return;
+        const f = (readFrameTimeout(fd, buf, alloc, 100) catch null) orelse return;
         alloc.free(f.payload);
     }
 }
@@ -925,85 +1169,83 @@ test "integration: attach, echo arithmetic in shell, detach/reattach, server kil
     }
     try std.testing.expect(saw42);
 
-    // single-attach rejection: a second attach hello while fd is attached gets
-    // .err "session already attached" and NO .snapshot; first client undisturbed
-    const fd_rej = try pty.connectUnix(path);
-    var buf_rej = std.ArrayList(u8).empty;
-    defer buf_rej.deinit(alloc);
-    try send(alloc, fd_rej, .hello, hp);
-    var rej_seen = false;
-    var rej_snap = false;
-    guard = 0;
-    while (!rej_seen and guard < 20) : (guard += 1) {
-        const f = (try readFrameTimeout(fd_rej, &buf_rej, alloc, 3000)) orelse break;
-        defer alloc.free(f.payload);
-        if (f.tag == .snapshot) rej_snap = true;
-        if (f.tag == .err and std.mem.indexOf(u8, f.payload, "session already attached") != null) rej_seen = true;
-    }
-    try std.testing.expect(rej_seen);
-    try std.testing.expect(!rej_snap);
-    pty.closeFd(fd_rej);
-
-    // first client undisturbed by the rejected second attach
-    try send(alloc, fd, .input, "echo $((40+3))\n");
-    var saw43 = false;
-    guard = 0;
-    while (!saw43 and guard < 40) : (guard += 1) {
-        const f = (try readFrameTimeout(fd, &frame_buf, alloc, 3000)) orelse break;
-        defer alloc.free(f.payload);
-        if (f.tag == .pane_output and f.payload.len > 4 and std.mem.indexOf(u8, f.payload[4..], "43") != null) saw43 = true;
-    }
-    try std.testing.expect(saw43);
-
-    // resize 100x30: next snapshot pane dims 100x30, `stty size` reports "30 100"
-    var rp: [4]u8 = undefined;
-    std.mem.writeInt(u16, rp[0..2], 100, .little);
-    std.mem.writeInt(u16, rp[2..4], 30, .little);
-    try send(alloc, fd, .resize, &rp);
-    var saw_resize_snap = false;
-    guard = 0;
-    while (!saw_resize_snap and guard < 20) : (guard += 1) {
-        const f = (try readFrameTimeout(fd, &frame_buf, alloc, 3000)) orelse break;
-        defer alloc.free(f.payload);
-        if (f.tag == .snapshot) {
-            const snap = protocol.parseSnapshot(alloc, f.payload) catch continue;
-            defer {
-                for (snap.panes) |p| {
-                    alloc.free(p.cells);
-                    if (p.saved_main) |sm| alloc.free(sm);
-                }
-                alloc.free(snap.panes);
-            }
-            for (snap.panes) |p| if (p.grid_cols == 100 and p.grid_rows == 30) {
-                saw_resize_snap = true;
-            };
-        }
-    }
-    try std.testing.expect(saw_resize_snap);
-
-    try send(alloc, fd, .input, "stty size\n");
-    var saw_stty = false;
-    guard = 0;
-    while (!saw_stty and guard < 40) : (guard += 1) {
-        const f = (try readFrameTimeout(fd, &frame_buf, alloc, 3000)) orelse break;
-        defer alloc.free(f.payload);
-        if (f.tag == .pane_output and f.payload.len > 4 and std.mem.indexOf(u8, f.payload[4..], "30 100") != null) saw_stty = true;
-    }
-    try std.testing.expect(saw_stty);
-
-    try send(alloc, fd, .detach, "");
-    pty.sleepMs(150);
-
-    // re-attach after proper detach succeeds (rejection probed above while attached)
+    // multi-client: a second attach (100x30) is accepted, gets a snapshot and
+    // shares the pane with the first client
     const fd2 = try pty.connectUnix(path);
     defer pty.closeFd(fd2);
     var buf2 = std.ArrayList(u8).empty;
     defer buf2.deinit(alloc);
-    try send(alloc, fd2, .hello, hp);
-    var snap2_has_42 = false;
+    const hp2 = try protocol.helloPayload(alloc, .{ .mode = .attach, .cmd = .none, .cols = 100, .rows = 30, .name = "t1" });
+    defer alloc.free(hp2);
+    try send(alloc, fd2, .hello, hp2);
+    var attach2_snap = false;
+    var attach2_err = false;
     guard = 0;
-    while (!snap2_has_42 and guard < 20) : (guard += 1) {
+    while (!attach2_snap and guard < 20) : (guard += 1) {
         const f = (try readFrameTimeout(fd2, &buf2, alloc, 3000)) orelse break;
+        defer alloc.free(f.payload);
+        if (f.tag == .snapshot) attach2_snap = true;
+        if (f.tag == .err) attach2_err = true;
+    }
+    try std.testing.expect(attach2_snap); // no "session already attached"
+    try std.testing.expect(!attach2_err);
+    // the attach broadcasts a snapshot to the first client too
+    const attach1 = (try waitSnapshot(alloc, fd, &frame_buf, null)) orelse return error.SnapshotTimeout;
+    freeSnapshot(alloc, attach1);
+
+    // input from either client reaches the shared pane; pane_output is
+    // broadcast to both
+    try send(alloc, fd2, .input, "echo $((40+3))\n");
+    try expectPaneOutput(alloc, fd, &frame_buf, "43");
+    try expectPaneOutput(alloc, fd2, &buf2, "43");
+    try send(alloc, fd, .input, "echo $((40+4))\n");
+    try expectPaneOutput(alloc, fd, &frame_buf, "44");
+    try expectPaneOutput(alloc, fd2, &buf2, "44");
+
+    // a resize from one client broadcasts a snapshot to both; the session is
+    // sized to the smallest client. fd grows to 90x25 while fd2 is 100x30, so
+    // the min must move 80x24 -> 90x25 (a fresh size, not the pre-resize one).
+    var rp: [4]u8 = undefined;
+    std.mem.writeInt(u16, rp[0..2], 90, .little);
+    std.mem.writeInt(u16, rp[2..4], 25, .little);
+    try send(alloc, fd, .resize, &rp);
+    const snap_a = (try waitSnapshot(alloc, fd, &frame_buf, null)) orelse return error.SnapshotTimeout;
+    try std.testing.expectEqual(@as(u16, 90), snap_a.panes[0].grid_cols);
+    try std.testing.expectEqual(@as(u16, 25), snap_a.panes[0].grid_rows);
+    freeSnapshot(alloc, snap_a);
+    const snap_b = (try waitSnapshot(alloc, fd2, &buf2, null)) orelse return error.SnapshotTimeout;
+    try std.testing.expectEqual(@as(u16, 90), snap_b.panes[0].grid_cols);
+    try std.testing.expectEqual(@as(u16, 25), snap_b.panes[0].grid_rows);
+    freeSnapshot(alloc, snap_b);
+
+    try send(alloc, fd, .input, "stty size\n");
+    try expectPaneOutput(alloc, fd, &frame_buf, "25 90");
+    try expectPaneOutput(alloc, fd2, &buf2, "25 90");
+
+    // detaching the 90x25 client leaves the 100x30 one attached and receiving
+    // output; the PTY grows to the survivor's size
+    try send(alloc, fd, .detach, "");
+    const grown = (try waitSnapshot(alloc, fd2, &buf2, null)) orelse return error.SnapshotTimeout;
+    try std.testing.expectEqual(@as(u16, 100), grown.panes[0].grid_cols);
+    try std.testing.expectEqual(@as(u16, 30), grown.panes[0].grid_rows);
+    freeSnapshot(alloc, grown);
+    try send(alloc, fd2, .input, "stty size\n");
+    try expectPaneOutput(alloc, fd2, &buf2, "30 100");
+
+    // the last detach keeps the session alive
+    try send(alloc, fd2, .detach, "");
+    waitPeerClose(fd2, 2000);
+
+    // re-attach after the last detach: the session survived
+    const fd3 = try pty.connectUnix(path);
+    defer pty.closeFd(fd3);
+    var buf3 = std.ArrayList(u8).empty;
+    defer buf3.deinit(alloc);
+    try send(alloc, fd3, .hello, hp);
+    var snap3_has_42 = false;
+    guard = 0;
+    while (!snap3_has_42 and guard < 20) : (guard += 1) {
+        const f = (try readFrameTimeout(fd3, &buf3, alloc, 3000)) orelse break;
         defer alloc.free(f.payload);
         if (f.tag == .snapshot) {
             const snap = protocol.parseSnapshot(alloc, f.payload) catch continue;
@@ -1013,18 +1255,12 @@ test "integration: attach, echo arithmetic in shell, detach/reattach, server kil
                     if (p.saved_main) |sm| alloc.free(sm);
                 }
                 alloc.free(snap.panes);
-            }
-            for (snap.panes) |p| {
-                for (p.cells) |cell| if (cell.cp == '4') {
-                    // look for "42" pair
-                    snap2_has_42 = true;
-                };
             }
             // precise check: find '4' followed by '2'
             outer: for (snap.panes) |p| {
                 for (p.cells[0 .. p.cells.len -| 1], 0..) |cell, idx| {
                     if (cell.cp == '4' and p.cells[idx + 1].cp == '2') {
-                        snap2_has_42 = true;
+                        snap3_has_42 = true;
                         break :outer;
                     }
                 }
@@ -1032,11 +1268,11 @@ test "integration: attach, echo arithmetic in shell, detach/reattach, server kil
         }
         if (f.tag == .err) break;
     }
-    try std.testing.expect(snap2_has_42);
+    try std.testing.expect(snap3_has_42);
 
     const kp = try protocol.helloPayload(alloc, .{ .mode = .command, .cmd = .kill_server, .cols = 0, .rows = 0, .name = "" });
     defer alloc.free(kp);
-    try send(alloc, fd2, .hello, kp);
+    try send(alloc, fd3, .hello, kp);
     // server child should exit
     var st: c_int = 0;
     var waited: usize = 0;
@@ -1254,35 +1490,12 @@ test "integration: abrupt client death keeps server and session, reattach works"
     var st: c_int = 0;
     try std.testing.expectEqual(@as(i32, 0), c.waitpid(pid, &st, c.W.NOHANG)); // server survived
 
-    // reattach: the server may still see the dead fd attached for one poll cycle
-    var fd2: i32 = -1;
-    var snap2: ?protocol.Snapshot = null;
-    for (0..40) |_| {
-        const cfd = pty.connectUnix(path) catch {
-            pty.sleepMs(50);
-            continue;
-        };
-        try sendHello(alloc, cfd, "abrupt", 80, 24);
-        buf.clearRetainingCapacity();
-        for (0..10) |_| {
-            const f = (try readFrameTimeout(cfd, &buf, alloc, 2000)) orelse break;
-            defer alloc.free(f.payload);
-            if (f.tag == .snapshot) {
-                snap2 = try protocol.parseSnapshot(alloc, f.payload);
-                break;
-            }
-            if (f.tag == .err) break;
-        }
-        if (snap2 != null) {
-            fd2 = cfd;
-            break;
-        }
-        pty.closeFd(cfd);
-        pty.sleepMs(50);
-    }
-    try std.testing.expect(fd2 >= 0);
+    // reattach: single deterministic connect (multi-client attach is live)
+    const fd2 = try connectRetry(path);
+    try sendHello(alloc, fd2, "abrupt", 80, 24);
+    const snap2 = (try waitSnapshot(alloc, fd2, &buf, null)) orelse return error.SnapshotTimeout;
     defer pty.closeFd(fd2);
-    freeSnapshot(alloc, snap2.?);
+    freeSnapshot(alloc, snap2);
 
     // the surviving session still runs its shell
     try sendTag(alloc, fd2, .input, "echo $((6*7))\n");
@@ -1634,3 +1847,126 @@ test "integration: copy-mode scroll composes history viewport and anchors on out
     try std.testing.expectEqual(@as(u16, 0), snap.panes[0].copy_offset);
     freeSnapshot(alloc, snap);
 }
+
+fn snapContains(snap: protocol.Snapshot, needle: []const u8) bool {
+    if (needle.len == 0) return true;
+    for (snap.panes) |p| {
+        if (p.cells.len < needle.len) continue;
+        var i: usize = 0;
+        while (i + needle.len <= p.cells.len) : (i += 1) {
+            var ok = true;
+            for (needle, 0..) |ch, j| {
+                if (p.cells[i + j].cp != ch) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) return true;
+        }
+    }
+    return false;
+}
+
+test "integration: restart restores session/layout/cwd/scrollback from state file" {
+    const alloc = std.testing.allocator;
+    var sock_buf: [128]u8 = undefined;
+    const sock_a = std.fmt.bufPrint(&sock_buf, "/tmp/climux-it-persist-a-{d}.sock", .{pty.myPid()}) catch unreachable;
+    var sock_buf_b: [128]u8 = undefined;
+    const sock_b = std.fmt.bufPrint(&sock_buf_b, "/tmp/climux-it-persist-b-{d}.sock", .{pty.myPid()}) catch unreachable;
+    var state_buf: [160]u8 = undefined;
+    const state_path = std.fmt.bufPrint(&state_buf, "/tmp/climux-it-persist-{d}/state.bin", .{pty.myPid()}) catch unreachable;
+
+    const expected_cwd = pty.readCwd(alloc, pty.myPid()) orelse return error.NoCwd;
+    defer alloc.free(expected_cwd);
+
+    // Server A: create session, emit marker into scrollback, split, detach, kill.
+    const pid_a = try spawnTestServerWithState(sock_a, state_path);
+    {
+        const fd = try connectRetry(sock_a);
+        defer pty.closeFd(fd);
+        var buf = std.ArrayList(u8).empty;
+        defer buf.deinit(alloc);
+
+        try sendHello(alloc, fd, "persist", 80, 24);
+        var snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+        freeSnapshot(alloc, snap);
+
+        // Marker must land in history (scroll off the live grid), then keep a tail marker.
+        try sendTag(alloc, fd, .input, "echo RESTORE_MK_77; seq 1 80; echo DONE_77\n");
+        try expectPaneOutput(alloc, fd, &buf, "DONE_77");
+        drainFrames(alloc, fd, &buf);
+
+        try sendAction(alloc, fd, .split_vertical);
+        snap = (try waitSnapshot(alloc, fd, &buf, 2)) orelse return error.SnapshotTimeout;
+        freeSnapshot(alloc, snap);
+
+        // Make the marker-bearing pane active so restore + copy mode target it.
+        try sendAction(alloc, fd, .focus_left);
+        snap = (try waitSnapshot(alloc, fd, &buf, 2)) orelse return error.SnapshotTimeout;
+        freeSnapshot(alloc, snap);
+
+        try sendTag(alloc, fd, .detach, "");
+        waitPeerClose(fd, 2000);
+    }
+    killServerChild(pid_a);
+
+    // Server B: same state path restores structure/context, not live processes.
+    const pid_b = try spawnTestServerWithState(sock_b, state_path);
+    defer killServerChild(pid_b);
+    {
+        const fd = try connectRetry(sock_b);
+        defer pty.closeFd(fd);
+        var buf = std.ArrayList(u8).empty;
+        defer buf.deinit(alloc);
+
+        try sendHello(alloc, fd, "persist", 80, 24);
+        var snap = (try waitSnapshot(alloc, fd, &buf, 2)) orelse return error.SnapshotTimeout;
+        try std.testing.expectEqualStrings("persist", snap.name);
+        try std.testing.expectEqual(@as(u16, 1), snap.win_count);
+        try std.testing.expectEqual(@as(usize, 2), snap.panes.len);
+        freeSnapshot(alloc, snap);
+
+        // Restored cwd: pane shell was respawned in the saved cwd.
+        try sendTag(alloc, fd, .input, "pwd\n");
+        var out = std.ArrayList(u8).empty;
+        defer out.deinit(alloc);
+        var saw_cwd = false;
+        var guard: usize = 0;
+        while (guard < 120 and !saw_cwd) : (guard += 1) {
+            const f = (try readFrameTimeout(fd, &buf, alloc, 3000)) orelse break;
+            defer alloc.free(f.payload);
+            if (f.tag != .pane_output or f.payload.len < 4) continue;
+            try out.appendSlice(alloc, f.payload[4..]);
+            if (std.mem.indexOf(u8, out.items, expected_cwd) != null) saw_cwd = true;
+        }
+        try std.testing.expect(saw_cwd);
+
+        // Scrollback restored: copy mode can scroll into pre-restart output.
+        try sendAction(alloc, fd, .copy_mode);
+        snap = (try waitSnapshot(alloc, fd, &buf, 2)) orelse return error.SnapshotTimeout;
+        freeSnapshot(alloc, snap);
+        var found = false;
+        var saw_offset = false;
+        var i: usize = 0;
+        while (i < 120 and !found) : (i += 1) {
+            try sendAction(alloc, fd, .copy_page_up);
+            snap = (try waitSnapshot(alloc, fd, &buf, 2)) orelse return error.SnapshotTimeout;
+            if (snap.panes[0].copy_offset > 0) saw_offset = true;
+            found = snapContains(snap, "RESTORE_MK_77");
+            freeSnapshot(alloc, snap);
+        }
+        try std.testing.expect(saw_offset);
+        try std.testing.expect(found);
+    }
+
+    // cleanup temp state dir/file
+    std.Io.Dir.cwd().deleteFile(std.testing.io, state_path) catch {};
+    // remove the temp dir (best-effort)
+    var dir_buf: [160]u8 = undefined;
+    const dir_path = std.fmt.bufPrint(&dir_buf, "/tmp/climux-it-persist-{d}", .{pty.myPid()}) catch return;
+    var z: [161]u8 = undefined;
+    @memcpy(z[0..dir_path.len], dir_path);
+    z[dir_path.len] = 0;
+    _ = std.c.rmdir(@ptrCast(&z));
+}
+

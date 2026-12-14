@@ -12,6 +12,7 @@ extern "c" fn sigprocmask(how: c_int, set: ?*const std.posix.sigset_t, old: ?*st
 extern "c" fn signal(signum: c_int, handler: usize) usize;
 extern "c" fn kill(pid: c_int, sig: c_int) c_int;
 extern "c" fn getpid() c_int;
+extern "c" fn chdir(path: [*:0]const u8) c_int;
 
 // socket(2) via libc (fallback route chosen in Phase 0 spike: raw fds poll cleanly)
 const AF_UNIX: c_int = 1;
@@ -47,10 +48,11 @@ pub fn getWinsize(fd: i32) ?std.posix.winsize {
 
 pub const Spawned = struct { pid: i32, fd: i32 };
 
-/// forkpty + exec shell. argv/envp built BEFORE fork; child touches only
+/// forkpty + exec shell. argv/envp/cwd built BEFORE fork; child touches only
 /// async-signal-safe calls between fork and exec (plan §Pane spawn).
-pub fn spawnPane(alloc: std.mem.Allocator, shell: []const u8, cols: u16, rows: u16) !Spawned {
+pub fn spawnPane(alloc: std.mem.Allocator, shell: []const u8, cols: u16, rows: u16, cwd: ?[]const u8) !Spawned {
     const shell_z = try alloc.dupeZ(u8, shell);
+    const cwd_z: ?[:0]u8 = if (cwd) |d| (if (d.len > 0) try alloc.dupeZ(u8, d) else null) else null;
     // argv: [shell, "-i"? no: interactive shells detect tty; plain argv0 fine]
     const argv = try alloc.alloc(?[*:0]const u8, 2);
     argv[0] = shell_z.ptr;
@@ -77,10 +79,11 @@ pub fn spawnPane(alloc: std.mem.Allocator, shell: []const u8, cols: u16, rows: u
     var master: c_int = -1;
     const pid = forkpty(&master, null, null, &ws);
     if (pid == 0) {
-        // async-signal-safe only: unblock all signals, reset SIGPIPE, exec.
+        // async-signal-safe only: unblock all signals, reset SIGPIPE, chdir, exec.
         var empty = std.posix.sigemptyset();
         _ = sigprocmask(1, &empty, null); // SIG_UNBLOCK
         _ = signal(13, 0); // SIGPIPE -> SIG_DFL
+        if (cwd_z) |cz| _ = chdir(cz.ptr); // ignore failure; bogus cwd => start in server cwd
         _ = execve(shell_z.ptr, @ptrCast(argv.ptr), @ptrCast(envp.ptr));
         c._exit(127);
     }
@@ -204,6 +207,19 @@ pub fn selfExePath(buf: []u8) ?[]u8 {
     if (n <= 0) return null;
     return buf[0..@intCast(n)];
 }
+
+pub fn readCwd(alloc: std.mem.Allocator, pid: i32) ?[]u8 {
+    var link_buf: [64]u8 = undefined;
+    const link = std.fmt.bufPrint(&link_buf, "/proc/{d}/cwd", .{pid}) catch return null;
+    var z: [64]u8 = undefined;
+    if (link.len >= z.len) return null;
+    @memcpy(z[0..link.len], link);
+    z[link.len] = 0;
+    var out: [4096]u8 = undefined;
+    const n = c.readlink(@ptrCast(&z), &out, out.len);
+    if (n <= 0) return null;
+    return alloc.dupe(u8, out[0..@intCast(n)]) catch null;
+}
 pub fn myPid() i32 { return getpid(); }
 pub fn sleepMs(ms: i32) void {
     _ = std.posix.poll(&[_]std.posix.pollfd{}, ms) catch {};
@@ -222,7 +238,7 @@ test "phase0 probe: poll listener+pty master, marker, winsize round-trip" {
     defer closeFd(listener);
     defer unlinkPath(path);
 
-    const sp = try spawnPane(a, "/bin/sh", 97, 31);
+    const sp = try spawnPane(a, "/bin/sh", 97, 31, null);
     defer closeFd(sp.fd);
     defer {
         killPid(sp.pid, 9);
