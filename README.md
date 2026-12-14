@@ -106,7 +106,7 @@ Prefix key: `Ctrl-A` (default; configurable, see Configuration).
 | Key | Action |
 | --- | --- |
 | `Ctrl-A d` | detach |
-| `Ctrl-A \|` | split left/right |
+| `Ctrl-A \` | split left/right |
 | `Ctrl-A -` | split top/bottom |
 | `Ctrl-A h/j/k/l` | focus left/down/up/right |
 | `Ctrl-A H/J/K/L` | resize pane left/down/up/right |
@@ -114,9 +114,29 @@ Prefix key: `Ctrl-A` (default; configurable, see Configuration).
 | `Ctrl-A n` / `Ctrl-A p` | next / previous window |
 | `Ctrl-A x` | kill pane |
 | `Ctrl-A z` | zoom active pane (toggle full window) |
+| `Ctrl-A [` | enter copy mode (scrollback; `q`/Esc exits) |
 | `Ctrl-A Ctrl-A` | send a literal `Ctrl-A` to the pane |
 
-Any other key after the prefix is forwarded to the pane as-is.
+Any key after the prefix not listed above is forwarded to the pane as-is.
+
+### Copy mode
+
+`Ctrl-A [` enters view-only copy mode at the live bottom. The server keeps
+2000 lines of scrollback per pane (a constant; no config key). Full-screen
+alt-screen apps capture no history, and scroll keys are no-ops while one is
+active.
+
+| Key | Action |
+| --- | --- |
+| `Up` / `k`, `Down` / `j` | scroll one line |
+| `PgUp` / `b`, `PgDn` / `f` / Space | scroll one page |
+| `Home` / `g` | oldest retained line |
+| `End` / `G` | live bottom |
+| `q`, `Esc` | exit copy mode |
+
+While scrolled back the view stays anchored as new output arrives; at the
+bottom (offset 0) live output follows again. Copy mode is view-only: no
+selection, yank, search or mouse.
 
 ## Pane shell
 
@@ -128,7 +148,7 @@ immediately (recover with `climux config unset shell`).
 
 ## Deferred / not in MVP
 
-- Copy-mode, scrollback history and search
+- Search, selection and yank in copy mode
 - Mouse support
 - Multiple simultaneous clients per session (a second attach is rejected)
 - Full-screen `vim`/`htop` fidelity (the VT emulator covers an MVP sequence subset)

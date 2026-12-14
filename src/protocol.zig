@@ -245,10 +245,15 @@ test "snapshot round-trip" {
     const a = std.testing.allocator;
     var cells = [_]vt.Cell{ .{ .cp = 'x', .fg = 9, .bg = 0xFFFF, .attrs = 1 }, .{} };
     var saved = [_]vt.Cell{ .{ .cp = 'm' }, .{} };
-    var panes = [_]PaneSnap{.{
-        .id = 7, .x = 1, .y = 2, .w = 3, .h = 4, .active = true, .curx = 1, .cury = 1, .grid_cols = 2, .grid_rows = 1, .cells = &cells,
-        .cur_fg = 1, .cur_bg = 2, .cur_attrs = 3, .scroll_top = 0, .scroll_bottom = 0, .saved_cx = 1, .saved_cy = 0, .alt = true, .pending_wrap = true, .saved_main = &saved,
-    }};
+    var panes = [_]PaneSnap{
+        .{
+            .id = 7, .x = 1, .y = 2, .w = 3, .h = 4, .active = true, .curx = 1, .cury = 1, .grid_cols = 2, .grid_rows = 1, .cells = &cells,
+            .cur_fg = 1, .cur_bg = 2, .cur_attrs = 3, .scroll_top = 0, .scroll_bottom = 0, .saved_cx = 1, .saved_cy = 0, .alt = true, .pending_wrap = true, .saved_main = &saved,
+        },
+        .{
+            .id = 8, .x = 0, .y = 0, .w = 2, .h = 1, .active = false, .curx = 0, .cury = 0, .grid_cols = 2, .grid_rows = 1, .cells = &cells, .copy_offset = 5,
+        },
+    };
     const snap = Snapshot{ .cols = 80, .rows = 24, .active_win = 0, .win_count = 1, .name = "s", .panes = &panes };
     const payload = try snapshotPayload(a, snap);
     defer a.free(payload);
@@ -268,4 +273,6 @@ test "snapshot round-trip" {
     try std.testing.expectEqual(@as(u21, 'x'), back.panes[0].cells[0].cp);
     try std.testing.expectEqual(@as(u16, 9), back.panes[0].cells[0].fg);
     try std.testing.expectEqual(@as(u8, 1), back.panes[0].cells[0].attrs);
+    try std.testing.expectEqual(@as(u16, 0), back.panes[0].copy_offset); // default preserved
+    try std.testing.expectEqual(@as(u16, 5), back.panes[1].copy_offset); // nonzero preserved
 }

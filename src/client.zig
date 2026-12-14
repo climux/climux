@@ -164,6 +164,7 @@ pub fn runCommand(alloc: std.mem.Allocator, sock_path: []const u8, cmd: protocol
 const PaneState = struct {
     id: u32, x: u16, y: u16, w: u16, h: u16, active: bool,
     grid: *vt.Grid,
+    copy_offset: u16 = 0, // > 0: cells are the copy-mode viewport, suppress output
 };
 
 fn freeSnapshot(alloc: std.mem.Allocator, s: protocol.Snapshot) void {
@@ -258,6 +259,118 @@ test "drawPaneRows: CUP origin, SGR dedupe, padding" {
     try std.testing.expect(std.mem.indexOf(u8, out.items, "ZZ\x1b[0m  \x1b[3;3H") != null);
 }
 
+/// Copy-mode key decoder: vi keys plus the common CSI/SS3 forms. Pure, so it is
+/// unit-tested without a terminal. A trailing lone ESC is resolved by `flush`
+/// at the end of each stdin read (a sequence split across reads is misread as
+/// exit; terminals normally deliver it whole).
+const CopyInput = struct {
+    state: enum { normal, esc, csi, ss3 } = .normal,
+    param: u32 = 0,
+
+    fn feed(self: *CopyInput, b: u8) ?protocol.Action {
+        switch (self.state) {
+            .normal => switch (b) {
+                'q' => return .copy_exit,
+                'k' => return .copy_up,
+                'j' => return .copy_down,
+                'b' => return .copy_page_up,
+                'f', ' ' => return .copy_page_down,
+                'g' => return .copy_home,
+                'G' => return .copy_end,
+                0x1b => {
+                    self.state = .esc;
+                    return null;
+                },
+                else => return null,
+            },
+            .esc => {
+                self.state = .normal;
+                self.param = 0;
+                switch (b) {
+                    '[' => self.state = .csi,
+                    'O' => self.state = .ss3,
+                    else => return .copy_exit,
+                }
+                return null;
+            },
+            .csi => {
+                if (b >= 0x40 and b <= 0x7e) {
+                    self.state = .normal;
+                    const prm = self.param;
+                    self.param = 0;
+                    return switch (b) {
+                        'A' => .copy_up,
+                        'B' => .copy_down,
+                        'H' => .copy_home,
+                        'F' => .copy_end,
+                        '~' => switch (prm) {
+                            1 => .copy_home,
+                            4 => .copy_end,
+                            5 => .copy_page_up,
+                            6 => .copy_page_down,
+                            else => null,
+                        },
+                        else => null,
+                    };
+                }
+                if (b >= '0' and b <= '9') self.param = self.param * 10 + @as(u32, b - '0');
+                return null;
+            },
+            .ss3 => {
+                self.state = .normal;
+                return switch (b) {
+                    'A' => .copy_up,
+                    'B' => .copy_down,
+                    'H' => .copy_home,
+                    'F' => .copy_end,
+                    else => null,
+                };
+            },
+        }
+    }
+    fn flush(self: *CopyInput) ?protocol.Action {
+        if (self.state != .esc) return null;
+        self.state = .normal;
+        return .copy_exit;
+    }
+};
+
+fn copyAction(seq: []const u8) ?protocol.Action {
+    var ci = CopyInput{};
+    var got: ?protocol.Action = null;
+    for (seq) |b| {
+        if (ci.feed(b)) |a| got = a;
+    }
+    if (ci.flush()) |a| got = a;
+    return got;
+}
+
+test "CopyInput maps copy-mode keys and escape forms" {
+    try std.testing.expectEqual(protocol.Action.copy_exit, copyAction("q").?);
+    try std.testing.expectEqual(protocol.Action.copy_up, copyAction("k").?);
+    try std.testing.expectEqual(protocol.Action.copy_down, copyAction("j").?);
+    try std.testing.expectEqual(protocol.Action.copy_page_up, copyAction("b").?);
+    try std.testing.expectEqual(protocol.Action.copy_page_down, copyAction("f").?);
+    try std.testing.expectEqual(protocol.Action.copy_page_down, copyAction(" ").?);
+    try std.testing.expectEqual(protocol.Action.copy_home, copyAction("g").?);
+    try std.testing.expectEqual(protocol.Action.copy_end, copyAction("G").?);
+    try std.testing.expectEqual(protocol.Action.copy_up, copyAction("\x1b[A").?);
+    try std.testing.expectEqual(protocol.Action.copy_up, copyAction("\x1bOA").?);
+    try std.testing.expectEqual(protocol.Action.copy_down, copyAction("\x1b[B").?);
+    try std.testing.expectEqual(protocol.Action.copy_home, copyAction("\x1b[H").?);
+    try std.testing.expectEqual(protocol.Action.copy_end, copyAction("\x1b[F").?);
+    try std.testing.expectEqual(protocol.Action.copy_page_up, copyAction("\x1b[5~").?);
+    try std.testing.expectEqual(protocol.Action.copy_page_down, copyAction("\x1b[6~").?);
+    try std.testing.expectEqual(protocol.Action.copy_home, copyAction("\x1b[1~").?);
+    try std.testing.expectEqual(protocol.Action.copy_end, copyAction("\x1b[4~").?);
+    try std.testing.expect(copyAction("\x1b[9~") == null); // unknown CSI
+    try std.testing.expect(copyAction("z") == null); // unbound key
+    // Lone ESC resolves to exit at the end of a read.
+    var ci = CopyInput{};
+    try std.testing.expect(ci.feed(0x1b) == null);
+    try std.testing.expectEqual(protocol.Action.copy_exit, ci.flush().?);
+}
+
 const Client = struct {
     alloc: std.mem.Allocator,
     panes: std.ArrayList(PaneState) = .empty,
@@ -268,12 +381,19 @@ const Client = struct {
     win_count: u16 = 0,
     prefix: bool = false,
     prefix_byte: u8 = 0x01,
+    copy_mode: bool = false,
+    copy_input: CopyInput = .{},
     got_snapshot: bool = false,
     early_err: ?[]u8 = null,
 
     fn activePane(self: *Client) ?PaneState {
         for (self.panes.items) |p| if (p.active) return p;
         return if (self.panes.items.len > 0) self.panes.items[0] else null;
+    }
+    /// True while the active pane shows a copy-mode viewport (cursor hidden).
+    fn copyView(self: *Client) bool {
+        const p = self.activePane() orelse return false;
+        return p.copy_offset > 0;
     }
     fn placeCursor(self: *Client, out: *std.ArrayList(u8), alloc: std.mem.Allocator) !void {
         const p = self.activePane() orelse return;
@@ -335,8 +455,10 @@ const Client = struct {
         try out.appendSlice(self.alloc, text);
         for (text.len..self.cols) |_| try out.append(self.alloc, ' ');
         try out.appendSlice(self.alloc, "\x1b[0m");
-        try self.placeCursor(&out, self.alloc);
-        try out.appendSlice(self.alloc, "\x1b[?25h");
+        if (!self.copyView()) {
+            try self.placeCursor(&out, self.alloc);
+            try out.appendSlice(self.alloc, "\x1b[?25h");
+        }
         try pty.writeAllRaw(1, out.items);
     }
     fn drawPane(self: *Client, id: u32) !void {
@@ -346,8 +468,10 @@ const Client = struct {
             defer out.deinit(self.alloc);
             try out.appendSlice(self.alloc, "\x1b[?25l");
             try drawPaneRows(&out, self.alloc, p);
-            try self.placeCursor(&out, self.alloc);
-            try out.appendSlice(self.alloc, "\x1b[?25h");
+            if (!self.copyView()) {
+                try self.placeCursor(&out, self.alloc);
+                try out.appendSlice(self.alloc, "\x1b[?25h");
+            }
             try pty.writeAllRaw(1, out.items);
             return;
         }
@@ -378,7 +502,7 @@ const Client = struct {
                 @memcpy(copy, sm);
                 g.saved_main = copy;
             }
-            try self.panes.append(self.alloc, .{ .id = sp.id, .x = sp.x, .y = sp.y, .w = sp.w, .h = sp.h, .active = sp.active, .grid = g });
+            try self.panes.append(self.alloc, .{ .id = sp.id, .x = sp.x, .y = sp.y, .w = sp.w, .h = sp.h, .active = sp.active, .grid = g, .copy_offset = sp.copy_offset });
         }
         self.got_snapshot = true;
         try self.drawAll();
@@ -452,6 +576,14 @@ pub fn runAttach(alloc: std.mem.Allocator, sock_path: []const u8, name: []const 
             var actions = std.ArrayList(u8).empty;
             defer actions.deinit(alloc);
             for (stdinbuf[0..n]) |byte| {
+                if (cl.copy_mode) {
+                    // Copy-mode keys never reach the pane; they become actions.
+                    if (cl.copy_input.feed(byte)) |act| {
+                        try actions.append(alloc, @intFromEnum(act));
+                        if (act == .copy_exit) cl.copy_mode = false;
+                    }
+                    continue;
+                }
                 if (cl.prefix) {
                     cl.prefix = false;
                     if (byte == cl.prefix_byte) {
@@ -463,7 +595,7 @@ pub fn runAttach(alloc: std.mem.Allocator, sock_path: []const u8, name: []const 
                             exit_msg = "";
                             break :outer;
                         },
-                        '|' => try actions.append(alloc, @intFromEnum(protocol.Action.split_vertical)),
+                        '\\' => try actions.append(alloc, @intFromEnum(protocol.Action.split_vertical)),
                         '-' => try actions.append(alloc, @intFromEnum(protocol.Action.split_horizontal)),
                         'h' => try actions.append(alloc, @intFromEnum(protocol.Action.focus_left)),
                         'j' => try actions.append(alloc, @intFromEnum(protocol.Action.focus_down)),
@@ -478,12 +610,24 @@ pub fn runAttach(alloc: std.mem.Allocator, sock_path: []const u8, name: []const 
                         'p' => try actions.append(alloc, @intFromEnum(protocol.Action.prev_window)),
                         'x' => try actions.append(alloc, @intFromEnum(protocol.Action.kill_pane)),
                         'z' => try actions.append(alloc, @intFromEnum(protocol.Action.zoom_toggle)),
+                        '[' => {
+                            try actions.append(alloc, @intFromEnum(protocol.Action.copy_mode));
+                            cl.copy_mode = true;
+                            cl.copy_input = .{};
+                        },
                         else => try fwd.append(alloc, byte),
                     }
                 } else if (byte == cl.prefix_byte) {
                     cl.prefix = true;
                 } else {
                     try fwd.append(alloc, byte);
+                }
+            }
+            if (cl.copy_mode) {
+                // Resolve a trailing lone ESC at the end of this read.
+                if (cl.copy_input.flush()) |act| {
+                    try actions.append(alloc, @intFromEnum(act));
+                    if (act == .copy_exit) cl.copy_mode = false;
                 }
             }
             if (fwd.items.len > 0) sendFrame(alloc, fd, .input, fwd.items) catch {};
@@ -517,6 +661,9 @@ pub fn runAttach(alloc: std.mem.Allocator, sock_path: []const u8, name: []const 
                             const pid = std.mem.readInt(u32, payload[0..4], .little);
                             for (cl.panes.items) |*p| {
                                 if (p.id == pid) {
+                                    // A copy-mode viewport owns this pane until a live
+                                    // snapshot arrives; feeding output would corrupt it.
+                                    if (p.copy_offset > 0) break;
                                     var resp = std.ArrayList(u8).empty;
                                     defer resp.deinit(alloc);
                                     // resp (DSR replies) already written to the PTY by the server; ignore here.

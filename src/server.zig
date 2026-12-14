@@ -23,6 +23,7 @@ const Window = struct {
     active_pane: u32,
     zoomed: bool = false,
 };
+const Copy = struct { pane: u32, offset: usize }; // offset = lines back from live (0 = live)
 const Session = struct {
     name: []u8,
     windows: std.ArrayList(*Window) = .empty,
@@ -30,6 +31,7 @@ const Session = struct {
     attached_fd: i32 = -1,
     cols: u16 = 80,
     rows: u16 = 24,
+    copy: ?Copy = null,
 };
 const Client = struct {
     fd: i32,
@@ -49,6 +51,7 @@ pub const Server = struct {
     served: bool = false,
     shell: []const u8,
     exit: bool = false,
+    view_scratch: std.ArrayList(vt.Cell) = .empty, // reuse per snapshot viewport
 
     fn sendFrame(s: *Server, fd: i32, tag: Tag, payload: []const u8) void {
         var buf = std.ArrayList(u8).empty;
@@ -84,8 +87,10 @@ pub const Server = struct {
         const sp = try pty.spawnPane(s.alloc, s.shell, @max(cols, 1), @max(rows, 1));
         const id = s.next_pane;
         s.next_pane += 1;
+        const grid = try vt.Grid.init(s.alloc, @max(cols, 1), @max(rows, 1));
+        try grid.enableHistory(); // scrollback lives only in server-side grids
         const p = try s.alloc.create(Pane);
-        p.* = .{ .id = id, .pid = sp.pid, .fd = sp.fd, .grid = try vt.Grid.init(s.alloc, @max(cols, 1), @max(rows, 1)), .session = sess, .window = win };
+        p.* = .{ .id = id, .pid = sp.pid, .fd = sp.fd, .grid = grid, .session = sess, .window = win };
         try s.panes.append(s.alloc, p);
         return p;
     }
@@ -143,12 +148,24 @@ pub const Server = struct {
             for (placed.items) |pl| {
                 const pane = s.findPane(pl.id) orelse continue;
                 const g = pane.grid;
+                const hlen: usize = if (g.history) |h| h.len else 0;
+                const off: usize = if (sess.copy) |cp| if (cp.pane == pl.id) @min(cp.offset, hlen) else 0 else 0;
+                var cells: []vt.Cell = g.cells;
+                if (off > 0) {
+                    // Compose the viewport into the reused scratch list so scrolling
+                    // does not grow the arena per keypress.
+                    s.view_scratch.clearRetainingCapacity();
+                    for (0..g.rows) |y| {
+                        for (0..g.cols) |x| try s.view_scratch.append(s.alloc, g.viewCell(x, y, off));
+                    }
+                    cells = s.view_scratch.items;
+                }
                 try snaps.append(s.alloc, .{
                     .id = pl.id, .x = pl.rect.x, .y = pl.rect.y, .w = pl.rect.w, .h = pl.rect.h,
                     .active = pl.id == win.active_pane,
                     .curx = @intCast(g.cx), .cury = @intCast(g.cy),
                     .grid_cols = @intCast(g.cols), .grid_rows = @intCast(g.rows),
-                    .cells = g.cells,
+                    .cells = cells, .copy_offset = @intCast(off),
                     .cur_fg = g.cur_fg, .cur_bg = g.cur_bg, .cur_attrs = g.cur_attrs,
                     .scroll_top = @intCast(g.scroll_top), .scroll_bottom = @intCast(g.scroll_bottom),
                     .saved_cx = @intCast(g.saved_cx), .saved_cy = @intCast(g.saved_cy),
@@ -168,6 +185,9 @@ pub const Server = struct {
     fn destroyPane(s: *Server, pane: *Pane, kill_child: bool) void {
         const sess = pane.session;
         const win = pane.window;
+        if (sess.copy) |cp| if (cp.pane == pane.id) {
+            sess.copy = null; // never leave copy state pointing at a dead pane
+        };
         pty.closeFd(pane.fd);
         if (kill_child) pty.killPid(pane.pid, 9); // SIGKILL
         // remove from pane list
@@ -287,6 +307,37 @@ pub const Server = struct {
                 win.zoomed = !win.zoomed;
                 s.relayout(sess) catch {};
             },
+            .copy_mode => {
+                if (s.activePane(sess)) |p| {
+                    sess.copy = .{ .pane = p.id, .offset = 0 };
+                    s.sendSnapshot(sess) catch {};
+                }
+            },
+            .copy_exit => {
+                sess.copy = null;
+                s.sendSnapshot(sess) catch {};
+            },
+            .copy_up, .copy_down, .copy_page_up, .copy_page_down, .copy_home, .copy_end => {
+                const cp = if (sess.copy) |*cp| cp else return;
+                const pane = s.findPane(cp.pane) orelse {
+                    sess.copy = null;
+                    return;
+                };
+                const g = pane.grid;
+                const hlen: usize = if (g.history) |h| h.len else 0;
+                if (g.alt) {
+                    cp.offset = 0; // no scrollback on the alt screen
+                } else switch (act) {
+                    .copy_up => cp.offset = @min(cp.offset + 1, hlen),
+                    .copy_down => cp.offset -|= 1,
+                    .copy_page_up => cp.offset = @min(cp.offset + g.rows, hlen),
+                    .copy_page_down => cp.offset -|= g.rows,
+                    .copy_home => cp.offset = hlen,
+                    .copy_end => cp.offset = 0,
+                    else => {},
+                }
+                s.sendSnapshot(sess) catch {};
+            },
             .new_window => {
                 _ = s.newWindow(sess, sess.cols, sess.rows) catch return;
                 sess.active_win = sess.windows.items.len - 1;
@@ -351,6 +402,7 @@ pub const Server = struct {
                 }
                 sess.attached_fd = cl.fd;
                 sess.cols = cols; sess.rows = rows;
+                sess.copy = null; // a new attachment always starts live
                 cl.session_name = sess.name;
                 cl.attached = true;
                 try s.relayout(sess);
@@ -428,7 +480,10 @@ pub const Server = struct {
             },
             .detach => {
                 if (cl.session_name) |name| {
-                    if (s.findSession(name)) |sess| if (sess.attached_fd == cl.fd) { sess.attached_fd = -1; };
+                    if (s.findSession(name)) |sess| if (sess.attached_fd == cl.fd) {
+                        sess.attached_fd = -1;
+                        sess.copy = null;
+                    };
                 }
                 cl.attached = false;
                 cl.close_after = true;
@@ -575,7 +630,17 @@ pub const Server = struct {
                         if (nr == 0) { s.destroyPane(p, false); continue; }
                         const data = readbuf[0..nr];
                         var resp = std.ArrayList(u8).empty;
+                        const total_before: u64 = if (p.grid.history) |h| h.total else 0;
                         p.grid.feed(data, &resp) catch {};
+                        // While scrolled back, keep the viewport anchored: new lines
+                        // push the offset up with them. At offset 0 live following.
+                        if (p.session.copy) |*cp| {
+                            if (cp.pane == p.id and cp.offset > 0) {
+                                if (p.grid.history) |h| {
+                                    cp.offset = @min(cp.offset + @as(usize, @intCast(h.total - total_before)), h.len);
+                                }
+                            }
+                        }
                         if (resp.items.len > 0) pty.writeAllRaw(fd, resp.items) catch {};
                         // forward to attached client of this pane's session
                         const sess = p.session;
@@ -767,6 +832,28 @@ fn waitPeerClose(fd: i32, timeout_ms: i32) void {
             const n = pty.readFd(fd, &tmp) catch return;
             if (n == 0) return;
         }
+    }
+}
+
+/// Drain pane_output frames until `needle` shows up in this pane's output stream.
+fn expectPaneOutput(alloc: std.mem.Allocator, fd: i32, buf: *std.ArrayList(u8), needle: []const u8) !void {
+    var acc = std.ArrayList(u8).empty;
+    defer acc.deinit(alloc);
+    for (0..400) |_| {
+        const f = (try readFrameTimeout(fd, buf, alloc, 3000)) orelse break;
+        defer alloc.free(f.payload);
+        if (f.tag != .pane_output or f.payload.len < 4) continue;
+        try acc.appendSlice(alloc, f.payload[4..]);
+        if (std.mem.indexOf(u8, acc.items, needle) != null) return;
+    }
+    return error.OutputTimeout;
+}
+
+/// Read and discard frames until the stream goes quiet (short timeout).
+fn drainFrames(alloc: std.mem.Allocator, fd: i32, buf: *std.ArrayList(u8)) void {
+    while (true) {
+        const f = (readFrameTimeout(fd, buf, alloc, 300) catch null) orelse return;
+        alloc.free(f.payload);
     }
 }
 
@@ -1476,4 +1563,74 @@ test "integration: zoom toggles active pane to full window and restores layout" 
     for (snap.panes) |p| sum_w += p.w;
     freeSnapshot(alloc, snap);
     try std.testing.expectEqual(@as(u16, 80), sum_w + 1);
+}
+
+test "integration: copy-mode scroll composes history viewport and anchors on output" {
+    const alloc = std.testing.allocator;
+    var path_buf: [128]u8 = undefined;
+    const path = std.fmt.bufPrint(&path_buf, "/tmp/climux-it-copy-{d}.sock", .{pty.myPid()}) catch unreachable;
+    const pid = try spawnTestServer(path);
+    defer killServerChild(pid);
+
+    const fd = try connectRetry(path);
+    defer pty.closeFd(fd);
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(alloc);
+
+    try sendHello(alloc, fd, "copy", 80, 24);
+    var snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    freeSnapshot(alloc, snap);
+
+    // Fill the scrollback, then wait for a trailing marker so the grid is quiet.
+    try sendTag(alloc, fd, .input, "seq 1 100; echo MK$((40+2))\n");
+    try expectPaneOutput(alloc, fd, &buf, "MK42");
+    drainFrames(alloc, fd, &buf);
+
+    try sendAction(alloc, fd, .copy_mode);
+    const live = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    defer freeSnapshot(alloc, live);
+    try std.testing.expectEqual(@as(u16, 0), live.panes[0].copy_offset);
+
+    // One line back: the bottom viewport row shows the live grid's second-to-last row.
+    try sendAction(alloc, fd, .copy_up);
+    snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    try std.testing.expectEqual(@as(u16, 1), snap.panes[0].copy_offset);
+    const gw: usize = snap.panes[0].grid_cols;
+    for (0..gw) |x| {
+        try std.testing.expect(std.meta.eql(live.panes[0].cells[22 * gw + x], snap.panes[0].cells[23 * gw + x]));
+    }
+    freeSnapshot(alloc, snap);
+
+    // Page up adds the pane row count; home goes to the oldest, end returns live.
+    try sendAction(alloc, fd, .copy_page_up);
+    snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    try std.testing.expectEqual(@as(u16, 25), snap.panes[0].copy_offset);
+    freeSnapshot(alloc, snap);
+    try sendAction(alloc, fd, .copy_home);
+    snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    try std.testing.expect(snap.panes[0].copy_offset > 25);
+    freeSnapshot(alloc, snap);
+    try sendAction(alloc, fd, .copy_end);
+    snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    try std.testing.expectEqual(@as(u16, 0), snap.panes[0].copy_offset);
+    freeSnapshot(alloc, snap);
+
+    // Scrolled back while output arrives: the offset anchors with the new lines
+    // instead of the view jumping to other content.
+    try sendAction(alloc, fd, .copy_up);
+    snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    try std.testing.expectEqual(@as(u16, 1), snap.panes[0].copy_offset);
+    freeSnapshot(alloc, snap);
+    try sendTag(alloc, fd, .input, "seq 200 260; echo MK$((6*7))\n");
+    try expectPaneOutput(alloc, fd, &buf, "MK42");
+    try sendAction(alloc, fd, .copy_down);
+    snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    try std.testing.expect(snap.panes[0].copy_offset >= 61); // grew by the 61 new lines, then -1
+    freeSnapshot(alloc, snap);
+
+    // Exit drops copy state and restores live cells.
+    try sendAction(alloc, fd, .copy_exit);
+    snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    try std.testing.expectEqual(@as(u16, 0), snap.panes[0].copy_offset);
+    freeSnapshot(alloc, snap);
 }
