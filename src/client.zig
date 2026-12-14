@@ -18,6 +18,7 @@ extern "c" var environ: [*:null]?[*:0]u8;
 extern "c" fn signal(signum: c_int, handler: usize) usize;
 extern "c" fn pipe(fds: *[2]c_int) c_int;
 extern "c" fn isatty(fd: c_int) c_int;
+extern "c" fn getenv(name: [*:0]const u8) ?[*:0]u8;
 
 extern "c" fn cfmakeraw(t: *std.posix.termios) void;
 
@@ -117,6 +118,19 @@ fn sendHello(alloc: std.mem.Allocator, fd: i32, h: protocol.Hello) !void {
 }
 
 /// Build the OSC 52 sequence that hands `text` to the outer terminal.
+fn shortenHome(alloc: std.mem.Allocator, cwd: []const u8) ![]u8 {
+    const home_c = getenv("HOME") orelse return try alloc.dupe(u8, cwd);
+    const home = std.mem.span(home_c);
+    if (home.len > 0 and std.mem.startsWith(u8, cwd, home) and (cwd.len == home.len or cwd[home.len] == '/')) {
+        const rest = cwd[home.len..];
+        const out = try alloc.alloc(u8, 1 + rest.len);
+        out[0] = '~';
+        @memcpy(out[1..], rest);
+        return out;
+    }
+    return try alloc.dupe(u8, cwd);
+}
+
 fn clipboardSeq(alloc: std.mem.Allocator, text: []const u8) ![]u8 {
     const enc = std.base64.standard.Encoder;
     var out = std.ArrayList(u8).empty;
@@ -545,6 +559,14 @@ fn mouseEvent(raw: u32, x: u32, y: u32, sgr_release: bool) MouseEvent {
     };
 }
 
+fn sendSearch(alloc: std.mem.Allocator, fd: i32, dir: u8, query: []const u8) !void {
+    var p = std.ArrayList(u8).empty;
+    defer p.deinit(alloc);
+    try p.append(alloc, dir);
+    try p.appendSlice(alloc, query);
+    try sendFrame(alloc, fd, .search, p.items);
+}
+
 fn sendMouse(alloc: std.mem.Allocator, fd: i32, ev: MouseEvent) !void {
     var p: [7]u8 = undefined;
     p[0] = ev.kind;
@@ -829,6 +851,7 @@ const Client = struct {
     alloc: std.mem.Allocator,
     panes: std.ArrayList(PaneState) = .empty,
     name: []u8 = undefined,
+    cwd: []u8 = &.{},
     cols: u16 = 0,
     rows: u16 = 0, // effective (excl. status row)
     win: u16 = 0,
@@ -846,6 +869,8 @@ const Client = struct {
     menu_window: u16 = 0,
     menu_owned_items: std.ArrayList(MenuItem) = .empty,
     menu_owned_labels: std.ArrayList([]u8) = .empty,
+    search_mode: bool = false,
+    search_query: std.ArrayList(u8) = .empty,
 
     fn menuRect(self: *const Client) ?Rect {
         const m = self.menu orelse return null;
@@ -1022,13 +1047,31 @@ const Client = struct {
         const plus = " + ";
         try out.appendSlice(self.alloc, plus);
         col_used += plus.len;
-        if (col_used < self.cols) {
+        if (self.cwd.len > 0 and col_used + 1 < self.cols) {
+            const avail: usize = @as(usize, self.cols) - col_used;
+            const show_len: usize = @min(self.cwd.len, if (avail > 1) avail - 1 else 0);
+            const pad = avail - show_len;
+            for (0..pad) |_| try out.append(self.alloc, ' ');
+            try out.appendSlice(self.alloc, self.cwd[self.cwd.len - show_len ..]);
+        } else if (col_used < self.cols) {
             for (col_used..self.cols) |_| try out.append(self.alloc, ' ');
         }
         try out.appendSlice(self.alloc, "\x1b[0m");
+        if (self.search_mode) {
+            const sr = std.fmt.bufPrint(&tmp, "\x1b[{d};1H\x1b[0;7m/", .{srow}) catch "";
+            try out.appendSlice(self.alloc, sr);
+            try out.appendSlice(self.alloc, self.search_query.items);
+            const used: usize = 1 + self.search_query.items.len;
+            if (used < self.cols) for (used..self.cols) |_| try out.append(self.alloc, ' ');
+            try out.appendSlice(self.alloc, "\x1b[0m");
+        }
         if (self.menu) |*m| {
             const rect = menuLayout(m.*, self.cols, self.rows);
             try drawMenu(&out, self.alloc, m, rect);
+        } else if (self.search_mode) {
+            const cur_col: u16 = @intCast(@min(2 + self.search_query.items.len, @as(usize, self.cols)));
+            const cs = std.fmt.bufPrint(&tmp, "\x1b[{d};{d}H\x1b[?25h", .{ srow, cur_col }) catch "";
+            try out.appendSlice(self.alloc, cs);
         } else if (self.activePane()) |ap| {
             try cursorSeq(&out, self.alloc, ap);
         }
@@ -1056,6 +1099,9 @@ const Client = struct {
         const new_name = try self.alloc.dupe(u8, snap.name);
         if (self.name.len > 0) self.alloc.free(self.name);
         self.name = new_name;
+        const new_cwd = try shortenHome(self.alloc, snap.cwd);
+        if (self.cwd.len > 0) self.alloc.free(self.cwd);
+        self.cwd = new_cwd;
         for (self.panes.items) |p| p.grid.deinit();
         self.panes.clearRetainingCapacity();
         for (snap.panes) |sp| {
@@ -1122,10 +1168,12 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
         for (cl.panes.items) |p| p.grid.deinit();
         cl.panes.deinit(alloc);
         if (cl.name.len > 0) alloc.free(cl.name);
+        if (cl.cwd.len > 0) alloc.free(cl.cwd);
         if (cl.early_err) |e| alloc.free(e);
         cl.clearMenu();
         cl.menu_owned_items.deinit(alloc);
         cl.menu_owned_labels.deinit(alloc);
+        cl.search_query.deinit(alloc);
     }
     var inbuf = std.ArrayList(u8).empty;
     defer inbuf.deinit(alloc);
@@ -1287,6 +1335,36 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
             var actions = std.ArrayList(u8).empty;
             defer actions.deinit(alloc);
             for (stdinbuf[0..kept]) |byte| {
+                if (cl.search_mode) {
+                    switch (byte) {
+                        0x1b => {
+                            cl.search_mode = false;
+                            cl.drawAll() catch {};
+                        },
+                        '\r', '\n' => {
+                            if (cl.search_query.items.len > 0) {
+                                sendSearch(alloc, fd, 0, cl.search_query.items) catch {};
+                                cl.copy_mode = true;
+                                cl.copy_input = .{};
+                            }
+                            cl.search_mode = false;
+                            cl.drawAll() catch {};
+                        },
+                        0x7f, 0x08 => {
+                            if (cl.search_query.items.len > 0) {
+                                _ = cl.search_query.pop();
+                                cl.drawAll() catch {};
+                            }
+                        },
+                        else => {
+                            if (byte >= 0x20 and byte < 0x7f) {
+                                cl.search_query.append(alloc, byte) catch {};
+                                cl.drawAll() catch {};
+                            }
+                        },
+                    }
+                    continue;
+                }
                 if (cl.menu != null) {
                     if (cl.menu_input.feed(byte)) |cmd| {
                         switch (cmd) {
@@ -1371,6 +1449,10 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                     continue;
                 }
                 if (cl.copy_mode) {
+                    if ((byte == 'n' or byte == 'N') and cl.search_query.items.len > 0) {
+                        sendSearch(alloc, fd, if (byte == 'n') 0 else 1, cl.search_query.items) catch {};
+                        continue;
+                    }
                     // Copy-mode keys never reach the pane; they become actions.
                     if (cl.copy_input.feed(byte)) |act| {
                         try actions.append(alloc, @intFromEnum(act));
@@ -1408,6 +1490,10 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                             try actions.append(alloc, @intFromEnum(protocol.Action.copy_mode));
                             cl.copy_mode = true;
                             cl.copy_input = .{};
+                        },
+                        '/' => {
+                            cl.search_mode = true;
+                            cl.drawAll() catch {};
                         },
                         else => try fwd.append(alloc, byte),
                     }

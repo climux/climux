@@ -69,6 +69,67 @@ const Client = struct {
 const SelRect = struct { x0: usize, x1: usize, y0: usize, y1: usize };
 const VPos = struct { row: usize, col: usize };
 
+fn absCell(g: *vt.Grid, abs_line: usize, col: usize) vt.Cell {
+    const hlen: usize = if (g.history) |h| h.len else 0;
+    if (abs_line < hlen) {
+        const h = &g.history.?;
+        if (col >= h.cols) return .{};
+        return h.line(abs_line)[col];
+    }
+    return g.cellAt(col, abs_line - hlen);
+}
+
+fn lowerCp(cp: u21) u21 {
+    return if (cp >= 'A' and cp <= 'Z') cp + 32 else cp;
+}
+
+fn matchAt(g: *vt.Grid, abs_line: usize, col: usize, q: []const u21) bool {
+    if (q.len == 0 or col + q.len > g.cols) return false;
+    for (q, 0..) |qc, j| {
+        const cell = absCell(g, abs_line, col + j);
+        const cp = lowerCp(if (cell.cp == 0) ' ' else cell.cp);
+        if (cp != qc) return false;
+    }
+    return true;
+}
+
+fn searchPane(g: *vt.Grid, query: []const u8, start: Pos, forward: bool) ?Pos {
+    var qbuf: [256]u21 = undefined;
+    var qlen: usize = 0;
+    var it: std.unicode.Utf8Iterator = .{ .bytes = query, .i = 0 };
+    while (it.nextCodepoint()) |cp| {
+        if (qlen >= qbuf.len) break;
+        qbuf[qlen] = lowerCp(cp);
+        qlen += 1;
+    }
+    if (qlen == 0) return null;
+    const q = qbuf[0..qlen];
+    const total = totalLines(g);
+    if (total == 0 or g.cols < qlen) return null;
+
+    var pos = start;
+    var steps: usize = 0;
+    const max_steps = total * (g.cols - qlen + 1);
+    while (steps < max_steps) : (steps += 1) {
+        if (forward) {
+            pos.col += 1;
+            if (pos.col + qlen > g.cols) {
+                pos.col = 0;
+                pos.line = (pos.line + 1) % total;
+            }
+        } else {
+            if (pos.col == 0) {
+                pos.col = g.cols - qlen;
+                pos.line = (pos.line + total - 1) % total;
+            } else {
+                pos.col -= 1;
+            }
+        }
+        if (matchAt(g, pos.line, pos.col, q)) return pos;
+    }
+    return null;
+}
+
 /// Total virtual line count: retained history lines plus live grid rows.
 fn totalLines(g: *vt.Grid) usize {
     const hlen: usize = if (g.history) |h| h.len else 0;
@@ -395,10 +456,15 @@ pub const Server = struct {    alloc: std.mem.Allocator,
                 });
             }
         }
+        var active_cwd: []const u8 = "";
+        if (sess.windows.items.len > 0) {
+            const win = sess.windows.items[@min(sess.active_win, sess.windows.items.len - 1)];
+            if (s.findPane(win.active_pane)) |ap| active_cwd = s.paneCwd(ap);
+        }
         const payload = try protocol.snapshotPayload(s.alloc, .{
             .cols = sess.cols, .rows = sess.rows,
             .active_win = @intCast(sess.active_win), .win_count = @intCast(sess.windows.items.len),
-            .name = sess.name, .panes = snaps.items,
+            .name = sess.name, .panes = snaps.items, .cwd = active_cwd,
         });
         for (s.clients.items) |cl| {
             if (attachedTo(cl, sess)) s.sendFrame(cl.fd, .snapshot, payload);
@@ -879,6 +945,41 @@ pub const Server = struct {    alloc: std.mem.Allocator,
                 };
                 if (cl.session_name) |name| {
                     if (s.findSession(name)) |sess| try s.handleMouse(sess, ev);
+                }
+            },
+            .search => {
+                if (payload.len < 2) return;
+                const dir = payload[0];
+                const query = payload[1..];
+                if (query.len == 0) return;
+                if (cl.session_name) |name| {
+                    if (s.findSession(name)) |sess| {
+                        const pane = if (sess.copy) |cp| s.findPane(cp.pane) else s.activePane(sess);
+                        const p = pane orelse return;
+                        const g = p.grid;
+                        const hlen: usize = if (g.history) |h| h.len else 0;
+                        if (sess.copy == null or sess.copy.?.pane != p.id) {
+                            sess.copy = .{ .pane = p.id, .offset = 0, .cursor = initialCopyCursor(g), .anchor = null };
+                        }
+                        if (sess.copy) |*cp| {
+                            const start = cp.cursor;
+                            if (searchPane(g, query, start, dir == 0)) |found| {
+                                cp.cursor = found;
+                                cp.anchor = null;
+                                // place line in view
+                                if (found.line < hlen) {
+                                    const top = hlen - @min(cp.offset, hlen);
+                                    const bot = top + g.rows;
+                                    if (found.line < top or found.line >= bot) {
+                                        cp.offset = @min(hlen - found.line, hlen);
+                                    }
+                                } else {
+                                    cp.offset = 0;
+                                }
+                                s.sendSnapshot(sess) catch {};
+                            }
+                        }
+                    }
                 }
             },
             .hello => try s.handleHello(cl, payload),

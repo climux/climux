@@ -19,6 +19,7 @@ pub const Tag = enum(u8) {
     clipboard = 25,
     mouse = 28, // client->server: [u8 kind][u8 button][u8 mods][u16 x][u16 y]
     pane_input = 29, // server->pane: [u32 pane_id][bytes] addressed input
+    search = 30, // client->server: [u8 dir][query bytes] dir:0=next 1=prev
     _,
 };
 
@@ -154,7 +155,7 @@ pub const CopyView = struct {
 };
 
 pub const Snapshot = struct {
-    cols: u16, rows: u16, active_win: u16, win_count: u16, name: []const u8, panes: []PaneSnap,
+    cols: u16, rows: u16, active_win: u16, win_count: u16, name: []const u8, panes: []PaneSnap, cwd: []const u8 = "",
 };
 
 fn w16(b: *std.ArrayList(u8), a: std.mem.Allocator, v: u16) !void {
@@ -198,6 +199,7 @@ pub fn snapshotPayload(alloc: std.mem.Allocator, s: Snapshot) ![]u8 {
             try w16(&b, alloc, cv.sel_col_start); try w16(&b, alloc, cv.sel_col_end);
         }
     }
+    try w16(&b, alloc, @intCast(s.cwd.len)); try b.appendSlice(alloc, s.cwd);
     return b.toOwnedSlice(alloc);
 }
 
@@ -256,7 +258,12 @@ pub fn parseSnapshot(alloc: std.mem.Allocator, p: []const u8) !Snapshot {
             };
         }
     }
-    return .{ .cols = cols, .rows = rows, .active_win = aw, .win_count = wc, .name = name, .panes = panes };
+    var cwd: []const u8 = "";
+    if (r.i + 2 <= r.p.len) {
+        const clen = try r.rd16();
+        cwd = try r.take(clen);
+    }
+    return .{ .cols = cols, .rows = rows, .active_win = aw, .win_count = wc, .name = name, .panes = panes, .cwd = cwd };
 }
 
 test "frame round-trip" {
@@ -310,7 +317,7 @@ test "snapshot round-trip" {
             .id = 8, .x = 0, .y = 0, .w = 2, .h = 1, .active = false, .curx = 0, .cury = 0, .grid_cols = 2, .grid_rows = 1, .cells = &cells, .copy_offset = 5,
         },
     };
-    const snap = Snapshot{ .cols = 80, .rows = 24, .active_win = 0, .win_count = 1, .name = "s", .panes = &panes };
+    const snap = Snapshot{ .cols = 80, .rows = 24, .active_win = 0, .win_count = 1, .name = "s", .panes = &panes, .cwd = "/tmp/x" };
     const payload = try snapshotPayload(a, snap);
     defer a.free(payload);
     const back = try parseSnapshot(a, payload);
@@ -342,6 +349,7 @@ test "snapshot round-trip" {
     try std.testing.expectEqual(@as(u16, 0), cv.sel_col_start);
     try std.testing.expectEqual(@as(u16, 2), cv.sel_col_end);
     try std.testing.expect(back.panes[1].copy_view == null); // default preserved
+    try std.testing.expectEqualStrings("/tmp/x", back.cwd);
 }
 
 test "frame round-trip clipboard tag and new copy actions" {

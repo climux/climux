@@ -122,6 +122,7 @@ Prefix key: `Ctrl-A` (default; configurable, see Configuration).
 | `Ctrl-A x` | kill pane |
 | `Ctrl-A z` | zoom active pane (toggle full window) |
 | `Ctrl-A [` | enter copy mode (scrollback; `q`/Esc exits) |
+| `Ctrl-A /` | search (prompt; Enter finds, `n`/`N` next/prev in copy mode) |
 | `Ctrl-A Ctrl-A` | send a literal `Ctrl-A` to the pane |
 
 Any key after the prefix not listed above is forwarded to the pane as-is.
@@ -149,18 +150,21 @@ bottom (offset 0) live output follows again. `y` with no selection just exits.
 Yank sends OSC 52 to the outer terminal and also pipes the text to
 `xclip`, `xsel`, `wl-copy` or `pbcopy` when one is available (st and others
 ignore OSC 52 unless enabled, e.g. `allowwindowops = 1` in st's `config.h`).
-Search is not supported.
+Search: `Ctrl-A /` opens a prompt; Enter jumps to a match; in copy mode `n`/`N` repeat next/prev. Literal, case-insensitive.
 
 ## Mouse
 
 Mouse reporting is enabled while attached (SGR encoding, restored on exit).
 Click focuses a pane; the wheel scrolls copy mode, entering it when the pane
 app does not use the mouse; drag selects in copy mode, double-click selects a
-word, and `y` yanks. A left-press on the session name in the status row opens a
-session picker (select to switch sessions). When the pane app enables mouse
-tracking (vim, htop, ...) events are forwarded to it in the encoding it asked
-for; hold `Shift` to select locally instead. Middle-click paste is not
-implemented.
+word, and `y` yanks. When the pane app enables mouse tracking (vim, htop, ...)
+events are forwarded to it in the encoding it asked for; hold `Shift` to select
+locally instead. Middle-click paste is not implemented.
+
+Status row (tabs): left-press the session name to switch sessions; left-press a
+window tab to activate it; middle-press a window tab to close it; right-press a
+window tab for a Rename/Close menu (Rename not implemented yet); left-press `+`
+to create a window. The active pane's cwd is shown on the right side.
 
 ## Pane shell
 
@@ -172,7 +176,6 @@ immediately (recover with `climux config unset shell`).
 
 ## Deferred / not in MVP
 
-- Search
 - Full-screen `vim`/`htop` fidelity (the VT emulator covers an MVP sequence subset)
 - Layout presets
 - Scripting / control-mode compatibility
