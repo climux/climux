@@ -1253,6 +1253,7 @@ const Client = struct {
         self.win_names.clearRetainingCapacity();
         for (snap.window_names) |wn| {
             const dup = try self.alloc.dupe(u8, wn);
+            errdefer self.alloc.free(dup);
             try self.win_names.append(self.alloc, dup);
         }
         const new_name = try self.alloc.dupe(u8, snap.name);
@@ -1326,6 +1327,8 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
     defer {
         for (cl.panes.items) |p| p.grid.deinit();
         cl.panes.deinit(alloc);
+        for (cl.win_names.items) |n| alloc.free(n);
+        cl.win_names.deinit(alloc);
         if (cl.name.len > 0) alloc.free(cl.name);
         if (cl.cwd.len > 0) alloc.free(cl.cwd);
         if (cl.early_err) |e| alloc.free(e);
