@@ -1,0 +1,254 @@
+//! Framed binary IPC: [u32 LE len][u8 tag][payload]. len covers tag+payload.
+const std = @import("std");
+pub const vt = @import("vt.zig");
+
+pub const max_frame = 1 << 20;
+pub const version: u8 = 1;
+
+pub const Tag = enum(u8) {
+    hello = 1, // client->server: ver, mode, cmd, cols u16, rows u16, name
+    input = 2,
+    resize = 3, // cols u16, rows u16
+    detach = 4,
+    action = 5, // u8 Action
+    pane_output = 20, // u32 pane_id, bytes
+    snapshot = 21,
+    exit = 22, // text
+    result = 23, // text (one-shot command reply)
+    err = 24, // text
+    _,
+};
+
+pub const Action = enum(u8) {
+    split_vertical = 1, // side-by-side (prefix |)
+    split_horizontal = 2, // stacked (prefix -)
+    focus_left = 3,
+    focus_down = 4,
+    focus_up = 5,
+    focus_right = 6,
+    new_window = 7,
+    kill_pane = 8,
+    kill_window = 9,
+    next_window = 10,
+    prev_window = 11,
+};
+
+pub const HelloMode = enum(u8) { attach = 0, command = 1 };
+pub const CmdKind = enum(u8) { none = 0, list_sessions = 1, kill_session = 2, kill_server = 3, new_session = 4 };
+
+pub const Hello = struct { mode: HelloMode, cmd: CmdKind, cols: u16, rows: u16, name: []const u8 };
+
+pub fn appendFrame(alloc: std.mem.Allocator, buf: *std.ArrayList(u8), tag: Tag, payload: []const u8) !void {
+    if (payload.len + 1 > max_frame) return error.FrameTooLarge;
+    var lenb: [4]u8 = undefined;
+    std.mem.writeInt(u32, &lenb, @intCast(payload.len + 1), .little);
+    try buf.appendSlice(alloc, &lenb);
+    try buf.append(alloc, @intFromEnum(tag));
+    try buf.appendSlice(alloc, payload);
+}
+
+pub const Parsed = struct { tag: Tag, payload: []const u8, consumed: usize };
+
+/// Parse one complete frame from buf; null if incomplete. Error on oversize.
+pub fn parseFrame(buf: []const u8) !?Parsed {
+    if (buf.len < 4) return null;
+    const len: usize = std.mem.readInt(u32, buf[0..4], .little);
+    if (len < 1 or len > max_frame) return error.BadFrame;
+    if (buf.len < 4 + len) return null;
+    return .{ .tag = @enumFromInt(buf[4]), .payload = buf[5 .. 4 + len], .consumed = 4 + len };
+}
+
+pub fn helloPayload(alloc: std.mem.Allocator, h: Hello) ![]u8 {
+    var b = std.ArrayList(u8).empty;
+    try b.append(alloc, version);
+    try b.append(alloc, @intFromEnum(h.mode));
+    try b.append(alloc, @intFromEnum(h.cmd));
+    const cols: u16 = if (h.cols == 0) 80 else h.cols;
+    const rows: u16 = if (h.rows == 0) 24 else h.rows;
+    var tmp: [2]u8 = undefined;
+    std.mem.writeInt(u16, &tmp, cols, .little); try b.appendSlice(alloc, &tmp);
+    std.mem.writeInt(u16, &tmp, rows, .little); try b.appendSlice(alloc, &tmp);
+    std.mem.writeInt(u16, &tmp, @intCast(h.name.len), .little); try b.appendSlice(alloc, &tmp);
+    try b.appendSlice(alloc, h.name);
+    return b.toOwnedSlice(alloc);
+}
+
+pub fn parseHello(p: []const u8) !Hello {
+    if (p.len < 9 or p[0] != version) return error.BadHello;
+    const mode: HelloMode = @enumFromInt(p[1]);
+    const cmd: CmdKind = @enumFromInt(p[2]);
+    const cols = std.mem.readInt(u16, p[3..5], .little);
+    const rows = std.mem.readInt(u16, p[5..7], .little);
+    const nlen: usize = std.mem.readInt(u16, p[7..9], .little);
+    if (p.len < 9 + nlen) return error.BadHello;
+    return .{ .mode = mode, .cmd = cmd, .cols = cols, .rows = rows, .name = p[9 .. 9 + nlen] };
+}
+
+// Snapshot: cols u16, rows u16, active_win u16, win_count u16, pane_count u16,
+// name_len u16 + name, then per pane: id u32, x u16, y u16, w u16, h u16,
+// active u8, curx u16, cury u16, gcols u16, grows u16,
+// cur_fg u16, cur_bg u16, cur_attrs u8, scroll_top u16, scroll_bottom u16,
+// saved_cx u16, saved_cy u16, alt u8, pending_wrap u8, has_saved u8,
+// [saved_main cells if has_saved], cells[grows*gcols]
+// each cell: cp u32, fg u16, bg u16, attrs u8 (9 bytes, little-endian).
+pub const PaneSnap = struct {
+    id: u32, x: u16, y: u16, w: u16, h: u16, active: bool, curx: u16, cury: u16,
+    grid_cols: u16, grid_rows: u16, cells: []vt.Cell,
+    cur_fg: u16 = 0xFFFF, cur_bg: u16 = 0xFFFF, cur_attrs: u8 = 0,
+    scroll_top: u16 = 0, scroll_bottom: u16 = 0, saved_cx: u16 = 0, saved_cy: u16 = 0,
+    alt: bool = false, pending_wrap: bool = false, saved_main: ?[]vt.Cell = null,
+};
+
+pub const Snapshot = struct {
+    cols: u16, rows: u16, active_win: u16, win_count: u16, name: []const u8, panes: []PaneSnap,
+};
+
+fn w16(b: *std.ArrayList(u8), a: std.mem.Allocator, v: u16) !void {
+    var t: [2]u8 = undefined; std.mem.writeInt(u16, &t, v, .little); try b.appendSlice(a, &t);
+}
+fn w32(b: *std.ArrayList(u8), a: std.mem.Allocator, v: u32) !void {
+    var t: [4]u8 = undefined; std.mem.writeInt(u32, &t, v, .little); try b.appendSlice(a, &t);
+}
+
+pub fn snapshotPayload(alloc: std.mem.Allocator, s: Snapshot) ![]u8 {
+    var b = std.ArrayList(u8).empty;
+    try w16(&b, alloc, s.cols); try w16(&b, alloc, s.rows);
+    try w16(&b, alloc, s.active_win); try w16(&b, alloc, s.win_count);
+    try w16(&b, alloc, @intCast(s.panes.len));
+    try w16(&b, alloc, @intCast(s.name.len)); try b.appendSlice(alloc, s.name);
+    for (s.panes) |p| {
+        try w32(&b, alloc, p.id);
+        try w16(&b, alloc, p.x); try w16(&b, alloc, p.y); try w16(&b, alloc, p.w); try w16(&b, alloc, p.h);
+        try b.append(alloc, @intFromBool(p.active));
+        try w16(&b, alloc, p.curx); try w16(&b, alloc, p.cury);
+        try w16(&b, alloc, p.grid_cols); try w16(&b, alloc, p.grid_rows);
+        try w16(&b, alloc, p.cur_fg); try w16(&b, alloc, p.cur_bg); try b.append(alloc, p.cur_attrs);
+        try w16(&b, alloc, p.scroll_top); try w16(&b, alloc, p.scroll_bottom);
+        try w16(&b, alloc, p.saved_cx); try w16(&b, alloc, p.saved_cy);
+        try b.append(alloc, @intFromBool(p.alt)); try b.append(alloc, @intFromBool(p.pending_wrap));
+        try b.append(alloc, @intFromBool(p.saved_main != null));
+        if (p.saved_main) |sm| for (sm) |c| {
+            try w32(&b, alloc, @intCast(c.cp));
+            try w16(&b, alloc, c.fg); try w16(&b, alloc, c.bg); try b.append(alloc, c.attrs);
+        };
+        for (p.cells) |c| {
+            try w32(&b, alloc, @intCast(c.cp));
+            try w16(&b, alloc, c.fg); try w16(&b, alloc, c.bg); try b.append(alloc, c.attrs);
+        }
+    }
+    return b.toOwnedSlice(alloc);
+}
+
+const Reader = struct {
+    p: []const u8, i: usize = 0,
+    fn rd16(r: *Reader) !u16 { if (r.i + 2 > r.p.len) return error.BadFrame; defer r.i += 2; return std.mem.readInt(u16, r.p[r.i..][0..2], .little); }
+    fn rd32(r: *Reader) !u32 { if (r.i + 4 > r.p.len) return error.BadFrame; defer r.i += 4; return std.mem.readInt(u32, r.p[r.i..][0..4], .little); }
+    fn rd8(r: *Reader) !u8 { if (r.i + 1 > r.p.len) return error.BadFrame; defer r.i += 1; return r.p[r.i]; }
+    fn take(r: *Reader, n: usize) ![]const u8 { if (r.i + n > r.p.len) return error.BadFrame; defer r.i += n; return r.p[r.i .. r.i + n]; }
+};
+
+pub fn parseSnapshot(alloc: std.mem.Allocator, p: []const u8) !Snapshot {
+    var r = Reader{ .p = p };
+    const cols = try r.rd16(); const rows = try r.rd16();
+    const aw = try r.rd16(); const wc = try r.rd16(); const pc = try r.rd16();
+    const nl = try r.rd16(); const name = try r.take(nl);
+    var panes = try alloc.alloc(PaneSnap, pc);
+    for (panes) |*pp| pp.* = .{ .id = 0, .x = 0, .y = 0, .w = 0, .h = 0, .active = false, .curx = 0, .cury = 0, .grid_cols = 0, .grid_rows = 0, .cells = &.{} };
+    errdefer {
+        for (panes) |pp| {
+            if (pp.cells.len > 0) alloc.free(pp.cells);
+            if (pp.saved_main) |sm| alloc.free(sm);
+        }
+        alloc.free(panes);
+    }
+    const readCells = struct {
+        fn f(a: std.mem.Allocator, rr: *Reader, n: usize) ![]vt.Cell {
+            const cells = try a.alloc(vt.Cell, n);
+            errdefer a.free(cells);
+            for (0..n) |j| cells[j] = .{ .cp = @intCast(try rr.rd32()), .fg = try rr.rd16(), .bg = try rr.rd16(), .attrs = try rr.rd8() };
+            return cells;
+        }
+    }.f;
+    for (0..pc) |i| {
+        const id = try r.rd32();
+        const x = try r.rd16(); const y = try r.rd16(); const w = try r.rd16(); const h = try r.rd16();
+        const active = (try r.rd8()) != 0;
+        const curx = try r.rd16(); const cury = try r.rd16();
+        const gc = try r.rd16(); const gr = try r.rd16();
+        const cur_fg = try r.rd16(); const cur_bg = try r.rd16(); const cur_attrs = try r.rd8();
+        const scroll_top = try r.rd16(); const scroll_bottom = try r.rd16();
+        const saved_cx = try r.rd16(); const saved_cy = try r.rd16();
+        const alt = (try r.rd8()) != 0; const pending_wrap = (try r.rd8()) != 0;
+        const has_saved = (try r.rd8()) != 0;
+        const n: usize = @as(usize, gc) * gr;
+        panes[i] = .{ .id = id, .x = x, .y = y, .w = w, .h = h, .active = active, .curx = curx, .cury = cury, .grid_cols = gc, .grid_rows = gr, .cells = &.{}, .cur_fg = cur_fg, .cur_bg = cur_bg, .cur_attrs = cur_attrs, .scroll_top = scroll_top, .scroll_bottom = scroll_bottom, .saved_cx = saved_cx, .saved_cy = saved_cy, .alt = alt, .pending_wrap = pending_wrap };
+        if (has_saved) panes[i].saved_main = try readCells(alloc, &r, n);
+        panes[i].cells = try readCells(alloc, &r, n);
+    }
+    return .{ .cols = cols, .rows = rows, .active_win = aw, .win_count = wc, .name = name, .panes = panes };
+}
+
+test "frame round-trip" {
+    const a = std.testing.allocator;
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(a);
+    try appendFrame(a, &buf, .input, "hello");
+    try appendFrame(a, &buf, .detach, "");
+    const f1 = (try parseFrame(buf.items)).?;
+    try std.testing.expectEqual(Tag.input, f1.tag);
+    try std.testing.expectEqualStrings("hello", f1.payload);
+    const rest = buf.items[f1.consumed..];
+    const f2 = (try parseFrame(rest)).?;
+    try std.testing.expectEqual(Tag.detach, f2.tag);
+    try std.testing.expectEqual(@as(usize, 0), f2.payload.len);
+}
+
+test "truncated frame waits, oversize rejected" {
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(std.testing.allocator);
+    try appendFrame(std.testing.allocator, &buf, .input, "abc");
+    try std.testing.expect((try parseFrame(buf.items[0 .. buf.items.len - 1])) == null);
+    std.mem.writeInt(u32, buf.items[0..4], max_frame + 1, .little);
+    try std.testing.expectError(error.BadFrame, parseFrame(buf.items));
+}
+
+test "hello round-trip" {
+    const a = std.testing.allocator;
+    const p = try helloPayload(a, .{ .mode = .command, .cmd = .kill_session, .cols = 120, .rows = 40, .name = "t1" });
+    defer a.free(p);
+    const h = try parseHello(p);
+    try std.testing.expectEqual(HelloMode.command, h.mode);
+    try std.testing.expectEqual(CmdKind.kill_session, h.cmd);
+    try std.testing.expectEqual(@as(u16, 120), h.cols);
+    try std.testing.expectEqualStrings("t1", h.name);
+    try std.testing.expectError(error.BadHello, parseHello(p[0..3]));
+}
+
+test "snapshot round-trip" {
+    const a = std.testing.allocator;
+    var cells = [_]vt.Cell{ .{ .cp = 'x', .fg = 9, .bg = 0xFFFF, .attrs = 1 }, .{} };
+    var saved = [_]vt.Cell{ .{ .cp = 'm' }, .{} };
+    var panes = [_]PaneSnap{.{
+        .id = 7, .x = 1, .y = 2, .w = 3, .h = 4, .active = true, .curx = 1, .cury = 1, .grid_cols = 2, .grid_rows = 1, .cells = &cells,
+        .cur_fg = 1, .cur_bg = 2, .cur_attrs = 3, .scroll_top = 0, .scroll_bottom = 0, .saved_cx = 1, .saved_cy = 0, .alt = true, .pending_wrap = true, .saved_main = &saved,
+    }};
+    const snap = Snapshot{ .cols = 80, .rows = 24, .active_win = 0, .win_count = 1, .name = "s", .panes = &panes };
+    const payload = try snapshotPayload(a, snap);
+    defer a.free(payload);
+    const back = try parseSnapshot(a, payload);
+    defer {
+        for (back.panes) |p| {
+            a.free(p.cells);
+            if (p.saved_main) |sm| a.free(sm);
+        }
+        a.free(back.panes);
+    }
+    try std.testing.expectEqual(@as(u16, 1), back.panes[0].cur_fg);
+    try std.testing.expectEqual(@as(u8, 3), back.panes[0].cur_attrs);
+    try std.testing.expect(back.panes[0].alt and back.panes[0].pending_wrap);
+    try std.testing.expectEqual(@as(u21, 'm'), back.panes[0].saved_main.?[0].cp);
+    try std.testing.expectEqual(@as(u32, 7), back.panes[0].id);
+    try std.testing.expectEqual(@as(u21, 'x'), back.panes[0].cells[0].cp);
+    try std.testing.expectEqual(@as(u16, 9), back.panes[0].cells[0].fg);
+    try std.testing.expectEqual(@as(u8, 1), back.panes[0].cells[0].attrs);
+}

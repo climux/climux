@@ -1,0 +1,548 @@
+//! Attached client: raw mode, Ctrl-A prefix keymap, poll loop, compositor.
+//! Also one-shot commands and detached-server spawning (libc externs here
+//! only for daemon spawn; PTY/socket primitives live in pty.zig).
+const std = @import("std");
+const protocol = @import("protocol.zig");
+const vt = @import("vt.zig");
+const pty = @import("pty.zig");
+
+const c = std.c;
+
+extern "c" fn fork() c_int;
+extern "c" fn setsid() c_int;
+extern "c" fn open(path: [*:0]const u8, flags: c_int, mode: u32) c_int;
+extern "c" fn dup2(old: c_int, new: c_int) c_int;
+extern "c" fn execve(path: [*:0]const u8, argv: [*:null]const ?[*:0]const u8, envp: [*:null]const ?[*:0]const u8) c_int;
+extern "c" var environ: [*:null]?[*:0]u8;
+extern "c" fn signal(signum: c_int, handler: usize) usize;
+extern "c" fn pipe(fds: *[2]c_int) c_int;
+extern "c" fn isatty(fd: c_int) c_int;
+
+// kernel asm-generic termios (musl), numeric flag bits
+const Termios = extern struct {
+    iflag: u32, oflag: u32, cflag: u32, lflag: u32,
+    line: u8, cc: [32]u8, ispeed: u32, ospeed: u32,
+};
+extern "c" fn tcgetattr(fd: c_int, t: *Termios) c_int;
+extern "c" fn tcsetattr(fd: c_int, act: c_int, t: *const Termios) c_int;
+
+var saved_termios: Termios = undefined;
+var saved_valid = false;
+var winch_w: c_int = -1;
+
+fn onWinch(sig: c_int) callconv(.c) void {
+    _ = sig;
+    if (winch_w >= 0) {
+        var b: [1]u8 = .{1};
+        _ = c.write(winch_w, &b, 1);
+    }
+}
+fn onFatal(sig: c_int) callconv(.c) void {
+    if (saved_valid) _ = tcsetattr(0, 0, &saved_termios);
+    c._exit(128 + @as(c_int, @intCast(sig & 0x3f)));
+}
+fn installSignals(pipe_w: c_int) void {
+    winch_w = pipe_w;
+    _ = signal(28, @intFromPtr(&onWinch)); // SIGWINCH
+    _ = signal(2, @intFromPtr(&onFatal)); // SIGINT
+    _ = signal(15, @intFromPtr(&onFatal)); // SIGTERM
+    _ = signal(1, @intFromPtr(&onFatal)); // SIGHUP
+}
+
+fn makeRaw() bool {
+    if (isatty(0) == 0) return false;
+    if (tcgetattr(0, &saved_termios) != 0) return false;
+    var t = saved_termios;
+    t.iflag &= ~@as(u32, 0x0002 | 0x0100 | 0x0010 | 0x0020 | 0x0400); // BRKINT ICRNL INPCK ISTRIP IXON
+    t.oflag &= ~@as(u32, 0x0001); // OPOST
+    t.lflag &= ~@as(u32, 0x0008 | 0x0002 | 0x8000 | 0x0001); // ECHO ICANON IEXTEN ISIG
+    t.cflag = (t.cflag & ~@as(u32, 0x0030 | 0x0100)) | 0x0030; // CS8
+    t.cc[6] = 1; // VMIN
+    t.cc[5] = 0; // VTIME
+    saved_valid = tcsetattr(0, 0, &t) == 0;
+    return saved_valid;
+}
+fn restoreTermios() void {
+    if (saved_valid) {
+        _ = tcsetattr(0, 0, &saved_termios);
+        saved_valid = false;
+    }
+    _ = c.write(1, "\x1b[?25h\x1b[0m\r\n", "\x1b[?25h\x1b[0m\r\n".len);
+}
+
+pub fn spawnDetachedServer() void {
+    var exe_buf: [256]u8 = undefined;
+    const exe = pty.selfExePath(&exe_buf) orelse return;
+    var exe_z: [256]u8 = undefined;
+    @memcpy(exe_z[0..exe.len], exe);
+    exe_z[exe.len] = 0;
+    const pid = fork();
+    if (pid != 0) return; // parent (or fork failed): caller retries connect
+    _ = setsid();
+    const devnull = open("/dev/null", 2, 0); // O_RDWR
+    if (devnull >= 0) {
+        _ = dup2(devnull, 0);
+        _ = dup2(devnull, 1);
+        _ = dup2(devnull, 2);
+    }
+    pty.ignoreSigpipe();
+    _ = signal(28, 1); // SIGWINCH ignore in daemon
+    const argv = [_]?[*:0]const u8{ @ptrCast(&exe_z), "server", "start", null };
+    _ = execve(@ptrCast(&exe_z), @ptrCast(&argv), @ptrCast(environ));
+    c._exit(127);
+}
+
+/// Connect, spawning the daemon if needed (stale socket: unlink + respawn once).
+pub fn ensureServer(alloc: std.mem.Allocator, path: []const u8) !void {
+    _ = alloc;
+    var spawned = false;
+    var attempt: usize = 0;
+    while (attempt < 40) : (attempt += 1) {
+        if (pty.connectUnix(path)) |fd| {
+            pty.closeFd(fd);
+            return;
+        } else |_| {}
+        if (!spawned) {
+            pty.unlinkPath(path);
+            spawnDetachedServer();
+            spawned = true;
+        }
+        pty.sleepMs(50);
+    }
+    return error.NoServer;
+}
+
+fn sendFrame(alloc: std.mem.Allocator, fd: i32, tag: protocol.Tag, payload: []const u8) !void {
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(alloc);
+    try protocol.appendFrame(alloc, &buf, tag, payload);
+    try pty.writeAll(fd, buf.items);
+}
+
+fn sendHello(alloc: std.mem.Allocator, fd: i32, h: protocol.Hello) !void {
+    const p = try protocol.helloPayload(alloc, h);
+    defer alloc.free(p);
+    try sendFrame(alloc, fd, .hello, p);
+}
+
+/// One-shot command (session new/list/kill, server kill). Returns process exit code.
+pub fn runCommand(alloc: std.mem.Allocator, sock_path: []const u8, cmd: protocol.CmdKind, name: []const u8) !u8 {
+    try ensureServer(alloc, sock_path);
+    const fd = try pty.connectUnix(sock_path);
+    defer pty.closeFd(fd);
+    try sendHello(alloc, fd, .{ .mode = .command, .cmd = cmd, .cols = 0, .rows = 0, .name = name });
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(alloc);
+    var tmp: [8192]u8 = undefined;
+    while (true) {
+        if (try protocol.parseFrame(buf.items)) |f| {
+            switch (f.tag) {
+                .result => {
+                    if (f.payload.len > 0) {
+                        try pty.writeAllRaw(1, f.payload);
+                        if (f.payload[f.payload.len - 1] != '\n') try pty.writeAllRaw(1, "\n");
+                    }
+                    return 0;
+                },
+                .err => {
+                    std.debug.print("climux: {s}\n", .{f.payload});
+                    return 1;
+                },
+                else => {},
+            }
+            try buf.replaceRange(alloc, 0, f.consumed, &.{});
+            continue;
+        }
+        const n = pty.readFd(fd, &tmp) catch return 1;
+        if (n == 0) return 1;
+        try buf.appendSlice(alloc, tmp[0..n]);
+    }
+}
+
+// ---- rendering ----
+const PaneState = struct {
+    id: u32, x: u16, y: u16, w: u16, h: u16, active: bool,
+    grid: *vt.Grid,
+};
+
+fn freeSnapshot(alloc: std.mem.Allocator, s: protocol.Snapshot) void {
+    for (s.panes) |p| {
+        alloc.free(p.cells);
+        if (p.saved_main) |sm| alloc.free(sm);
+    }
+    alloc.free(s.panes);
+}
+
+fn sgrFor(out: *std.ArrayList(u8), alloc: std.mem.Allocator, cell: vt.Cell, last: *?vt.Cell) !void {
+    if (last.*) |l| {
+        if (l.fg == cell.fg and l.bg == cell.bg and l.attrs == cell.attrs) return;
+    }
+    last.* = cell;
+    var codes: [80]u8 = undefined;
+    var cl: usize = 0;
+    const add = struct {
+        fn f(buf: *[80]u8, n: *usize, s: []const u8) void {
+            @memcpy(buf[n.*..][0..s.len], s);
+            n.* += s.len;
+        }
+    }.f;
+    add(&codes, &cl, "\x1b[0");
+    if (cell.attrs & vt.attr_bold != 0) add(&codes, &cl, ";1");
+    if (cell.attrs & vt.attr_underline != 0) add(&codes, &cl, ";4");
+    if (cell.attrs & vt.attr_reverse != 0) add(&codes, &cl, ";7");
+    if (cell.fg != 0xFFFF) {
+        const code: u32 = if (cell.fg < 8) 30 + cell.fg else if (cell.fg < 16) 90 + (cell.fg - 8) else 0;
+        if (code != 0) {
+            if (std.fmt.bufPrint(codes[cl..], ";{d}", .{code})) |s| { cl += s.len; } else |_| {}
+        } else if (std.fmt.bufPrint(codes[cl..], ";38;5;{d}", .{cell.fg})) |s| { cl += s.len; } else |_| {}
+    }
+    if (cell.bg != 0xFFFF) {
+        const code: u32 = if (cell.bg < 8) 40 + cell.bg else if (cell.bg < 16) 100 + (cell.bg - 8) else 0;
+        if (code != 0) {
+            if (std.fmt.bufPrint(codes[cl..], ";{d}", .{code})) |s| { cl += s.len; } else |_| {}
+        } else if (std.fmt.bufPrint(codes[cl..], ";48;5;{d}", .{cell.bg})) |s| { cl += s.len; } else |_| {}
+    }
+    add(&codes, &cl, "m");
+    try out.appendSlice(alloc, codes[0..cl]);
+}
+
+fn drawPaneRows(out: *std.ArrayList(u8), alloc: std.mem.Allocator, p: PaneState) !void {
+    var last: ?vt.Cell = null;
+    var cup: [32]u8 = undefined;
+    for (0..p.h) |dy| {
+        const s = std.fmt.bufPrint(&cup, "\x1b[{d};{d}H", .{ p.y + @as(u16, @intCast(dy)) + 1, p.x + 1 }) catch continue;
+        try out.appendSlice(alloc, s);
+        last = null;
+        const gw: usize = @min(p.grid.cols, p.w);
+        for (0..gw) |dx| {
+            const cell = p.grid.cellAt(dx, dy);
+            try sgrFor(out, alloc, cell, &last);
+            var enc: [4]u8 = undefined;
+            const cp: u21 = if (cell.cp == 0) ' ' else cell.cp;
+            const e = std.unicode.utf8Encode(cp, &enc) catch {
+                try out.append(alloc, '?');
+                continue;
+            };
+            try out.appendSlice(alloc, enc[0..e]);
+        }
+        if (p.w > gw) {
+            try out.appendSlice(alloc, "\x1b[0m");
+            for (gw..p.w) |_| try out.append(alloc, ' ');
+        }
+    }
+}
+
+test "drawPaneRows: CUP origin, SGR dedupe, padding" {
+    const a = std.testing.allocator;
+    const g = try vt.Grid.init(a, 4, 2);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("hi\x1b[38;5;200mZZ", &resp);
+
+    var out = std.ArrayList(u8).empty;
+    defer out.deinit(a);
+    try drawPaneRows(&out, a, .{ .id = 1, .x = 2, .y = 1, .w = 6, .h = 2, .active = true, .grid = g });
+
+    // pane origin is absolute: row y+1, col x+1
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "\x1b[2;3H") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "hi") != null);
+    // identical consecutive cells emit one SGR
+    const sgr = ";38;5;200";
+    const first = std.mem.indexOf(u8, out.items, sgr);
+    try std.testing.expect(first != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.items[first.? + sgr.len ..], sgr) == null);
+    // plain cells get reset only (no color code); rows padded to p.w
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "\x1b[3;3H\x1b[0m    \x1b[0m  ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "ZZ\x1b[0m  \x1b[3;3H") != null);
+}
+
+const Client = struct {
+    alloc: std.mem.Allocator,
+    panes: std.ArrayList(PaneState) = .empty,
+    name: []u8 = undefined,
+    cols: u16 = 0,
+    rows: u16 = 0, // effective (excl. status row)
+    win: u16 = 0,
+    win_count: u16 = 0,
+    prefix: bool = false,
+    got_snapshot: bool = false,
+    early_err: ?[]u8 = null,
+
+    fn activePane(self: *Client) ?PaneState {
+        for (self.panes.items) |p| if (p.active) return p;
+        return if (self.panes.items.len > 0) self.panes.items[0] else null;
+    }
+    fn placeCursor(self: *Client, out: *std.ArrayList(u8), alloc: std.mem.Allocator) !void {
+        const p = self.activePane() orelse return;
+        var tmp: [32]u8 = undefined;
+        const cx: u16 = @intCast(@min(p.grid.cx, @as(usize, @max(p.w, 1)) - 1));
+        const cy: u16 = @intCast(@min(p.grid.cy, @as(usize, @max(p.h, 1)) - 1));
+        const s = std.fmt.bufPrint(&tmp, "\x1b[{d};{d}H", .{ p.y + cy + 1, p.x + cx + 1 }) catch return;
+        try out.appendSlice(alloc, s);
+    }
+    fn covered(self: *Client, x: u16, y: u16) bool {
+        for (self.panes.items) |p| {
+            if (x >= p.x and x < p.x +% p.w and y >= p.y and y < p.y +% p.h) return true;
+        }
+        return false;
+    }
+    fn adjacentToActive(self: *Client, x: u16, y: u16) bool {
+        const a = self.activePane() orelse return false;
+        const near_x = (x + 1 == a.x) or (x == a.x +% a.w);
+        const near_y = (y + 1 == a.y) or (y == a.y +% a.h);
+        const in_y = y >= a.y and y < a.y +% a.h;
+        const in_x = x >= a.x and x < a.x +% a.w;
+        return (near_x and in_y) or (near_y and in_x);
+    }
+    fn drawAll(self: *Client) !void {
+        var out = std.ArrayList(u8).empty;
+        defer out.deinit(self.alloc);
+        try out.appendSlice(self.alloc, "\x1b[?25l\x1b[2J\x1b[H\x1b[0m");
+        for (self.panes.items) |p| try drawPaneRows(&out, self.alloc, p);
+        // borders in uncovered gaps
+        var tmp: [32]u8 = undefined;
+        for (0..self.rows) |yy| {
+            const y: u16 = @intCast(yy);
+            for (0..self.cols) |xx| {
+                const x: u16 = @intCast(xx);
+                if (self.covered(x, y)) continue;
+                const l = x > 0 and self.covered(x - 1, y);
+                const r = x + 1 < self.cols and self.covered(x + 1, y);
+                const u = y > 0 and self.covered(x, y - 1);
+                const d = y + 1 < self.rows and self.covered(x, y + 1);
+                var ch: ?[]const u8 = null;
+                if (l and r and u and d) ch = "┼"
+                else if (l and r) ch = "│"
+                else if (u and d) ch = "─"
+                else continue;
+                const s = std.fmt.bufPrint(&tmp, "\x1b[{d};{d}H", .{ y + 1, x + 1 }) catch continue;
+                try out.appendSlice(self.alloc, s);
+                try out.appendSlice(self.alloc, if (self.adjacentToActive(x, y)) "\x1b[0;7m" else "\x1b[0;90m");
+                try out.appendSlice(self.alloc, ch.?);
+            }
+        }
+        // status row
+        const srow = self.rows + 1;
+        const s = std.fmt.bufPrint(&tmp, "\x1b[{d};1H\x1b[0;7m", .{srow}) catch "";
+        try out.appendSlice(self.alloc, s);
+        var line: [512]u8 = undefined;
+        const active_id: u32 = if (self.activePane()) |p| p.id else 0;
+        const text = std.fmt.bufPrint(&line, "[{s}] win {d}/{d} pane {d} panes={d} ", .{ self.name, self.win + 1, self.win_count, active_id, self.panes.items.len }) catch "";
+        try out.appendSlice(self.alloc, text);
+        for (text.len..self.cols) |_| try out.append(self.alloc, ' ');
+        try out.appendSlice(self.alloc, "\x1b[0m");
+        try self.placeCursor(&out, self.alloc);
+        try out.appendSlice(self.alloc, "\x1b[?25h");
+        try pty.writeAllRaw(1, out.items);
+    }
+    fn drawPane(self: *Client, id: u32) !void {
+        for (self.panes.items) |p| {
+            if (p.id != id) continue;
+            var out = std.ArrayList(u8).empty;
+            defer out.deinit(self.alloc);
+            try out.appendSlice(self.alloc, "\x1b[?25l");
+            try drawPaneRows(&out, self.alloc, p);
+            try self.placeCursor(&out, self.alloc);
+            try out.appendSlice(self.alloc, "\x1b[?25h");
+            try pty.writeAllRaw(1, out.items);
+            return;
+        }
+    }
+    fn applySnapshot(self: *Client, payload: []const u8) !void {
+        const snap = try protocol.parseSnapshot(self.alloc, payload);
+        defer freeSnapshot(self.alloc, snap);
+        self.cols = snap.cols;
+        self.rows = snap.rows;
+        self.win = snap.active_win;
+        self.win_count = snap.win_count;
+        const new_name = try self.alloc.dupe(u8, snap.name);
+        if (self.name.len > 0) self.alloc.free(self.name);
+        self.name = new_name;
+        for (self.panes.items) |p| p.grid.deinit();
+        self.panes.clearRetainingCapacity();
+        for (snap.panes) |sp| {
+            const g = try vt.Grid.init(self.alloc, @max(sp.grid_cols, 1), @max(sp.grid_rows, 1));
+            if (sp.cells.len == g.cells.len) @memcpy(g.cells, sp.cells);
+            g.cx = sp.curx;
+            g.cy = sp.cury;
+            g.cur_fg = sp.cur_fg; g.cur_bg = sp.cur_bg; g.cur_attrs = sp.cur_attrs;
+            if (sp.grid_rows > 0) { g.scroll_top = sp.scroll_top; g.scroll_bottom = sp.scroll_bottom; }
+            g.saved_cx = sp.saved_cx; g.saved_cy = sp.saved_cy;
+            g.alt = sp.alt; g.pending_wrap = sp.pending_wrap;
+            if (sp.saved_main) |sm| {
+                const copy = try self.alloc.alloc(vt.Cell, sm.len);
+                @memcpy(copy, sm);
+                g.saved_main = copy;
+            }
+            try self.panes.append(self.alloc, .{ .id = sp.id, .x = sp.x, .y = sp.y, .w = sp.w, .h = sp.h, .active = sp.active, .grid = g });
+        }
+        self.got_snapshot = true;
+        try self.drawAll();
+    }
+};
+
+fn termSize() struct { cols: u16, rows: u16 } {
+    if (pty.getWinsize(0)) |ws| {
+        if (ws.col > 1 and ws.row > 1) return .{ .cols = ws.col, .rows = ws.row - 1 };
+    }
+    return .{ .cols = 80, .rows = 23 };
+}
+
+pub fn runAttach(alloc: std.mem.Allocator, sock_path: []const u8, name: []const u8) !u8 {
+    try ensureServer(alloc, sock_path);
+    const fd = try pty.connectUnix(sock_path);
+    defer pty.closeFd(fd);
+    const sz = termSize();
+    try sendHello(alloc, fd, .{ .mode = .attach, .cmd = .none, .cols = sz.cols, .rows = sz.rows, .name = name });
+
+    var pipefds: [2]c_int = .{ -1, -1 };
+    if (pipe(&pipefds) != 0) return error.PipeFailed;
+    defer {
+        pty.closeFd(pipefds[0]);
+        pty.closeFd(pipefds[1]);
+    }
+    installSignals(pipefds[1]);
+    const raw = makeRaw();
+    defer if (raw) restoreTermios();
+
+    var cl = Client{ .alloc = alloc, .name = try alloc.dupe(u8, "") };
+    defer {
+        for (cl.panes.items) |p| p.grid.deinit();
+        cl.panes.deinit(alloc);
+        if (cl.name.len > 0) alloc.free(cl.name);
+        if (cl.early_err) |e| alloc.free(e);
+    }
+    var inbuf = std.ArrayList(u8).empty;
+    defer inbuf.deinit(alloc);
+    var readbuf: [65536]u8 = undefined;
+    var stdinbuf: [8192]u8 = undefined;
+    var exit_msg: ?[]const u8 = null;
+
+    outer: while (exit_msg == null) {
+        var pfds = [_]std.posix.pollfd{
+            .{ .fd = 0, .events = std.posix.POLL.IN, .revents = 0 },
+            .{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 },
+            .{ .fd = pipefds[0], .events = std.posix.POLL.IN, .revents = 0 },
+        };
+        _ = std.posix.poll(&pfds, -1) catch continue;
+        // WINCH
+        if (pfds[2].revents & std.posix.POLL.IN != 0) {
+            var b: [64]u8 = undefined;
+            _ = pty.readFd(pipefds[0], &b) catch {};
+            const ns = termSize();
+            var rp: [4]u8 = undefined;
+            std.mem.writeInt(u16, rp[0..2], ns.cols, .little);
+            std.mem.writeInt(u16, rp[2..4], ns.rows, .little);
+            sendFrame(alloc, fd, .resize, &rp) catch {};
+        }
+        // stdin -> keymap
+        if (pfds[0].revents & std.posix.POLL.IN != 0) {
+            const n = pty.readFd(0, &stdinbuf) catch 0;
+            if (n == 0) {
+                // stdin EOF (headless): detach cleanly instead of spinning
+                sendFrame(alloc, fd, .detach, "") catch {};
+                break;
+            }
+            var fwd = std.ArrayList(u8).empty;
+            defer fwd.deinit(alloc);
+            var actions = std.ArrayList(u8).empty;
+            defer actions.deinit(alloc);
+            for (stdinbuf[0..n]) |byte| {
+                if (cl.prefix) {
+                    cl.prefix = false;
+                    switch (byte) {
+                        'd' => {
+                            if (fwd.items.len > 0) try sendFrame(alloc, fd, .input, fwd.items);
+                            try sendFrame(alloc, fd, .detach, "");
+                            exit_msg = "";
+                            break :outer;
+                        },
+                        '|' => try actions.append(alloc, @intFromEnum(protocol.Action.split_vertical)),
+                        '-' => try actions.append(alloc, @intFromEnum(protocol.Action.split_horizontal)),
+                        'h' => try actions.append(alloc, @intFromEnum(protocol.Action.focus_left)),
+                        'j' => try actions.append(alloc, @intFromEnum(protocol.Action.focus_down)),
+                        'k' => try actions.append(alloc, @intFromEnum(protocol.Action.focus_up)),
+                        'l' => try actions.append(alloc, @intFromEnum(protocol.Action.focus_right)),
+                        'c' => try actions.append(alloc, @intFromEnum(protocol.Action.new_window)),
+                        'n' => try actions.append(alloc, @intFromEnum(protocol.Action.next_window)),
+                        'p' => try actions.append(alloc, @intFromEnum(protocol.Action.prev_window)),
+                        'x' => try actions.append(alloc, @intFromEnum(protocol.Action.kill_pane)),
+                        0x01 => try fwd.append(alloc, 0x01),
+                        else => try fwd.append(alloc, byte),
+                    }
+                } else if (byte == 0x01) {
+                    cl.prefix = true;
+                } else {
+                    try fwd.append(alloc, byte);
+                }
+            }
+            if (fwd.items.len > 0) sendFrame(alloc, fd, .input, fwd.items) catch {};
+            for (actions.items) |a| {
+                const one = [_]u8{a};
+                sendFrame(alloc, fd, .action, &one) catch {};
+            }
+        }
+        // socket -> render
+        if (pfds[1].revents & (std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR) != 0) {
+            const nr = pty.readFd(fd, &readbuf) catch {
+                if (!cl.got_snapshot and cl.early_err != null) break;
+                exit_msg = cl.early_err orelse "";
+                break;
+            };
+            if (nr == 0) {
+                exit_msg = cl.early_err orelse "";
+                break;
+            }
+            try inbuf.appendSlice(alloc, readbuf[0..nr]);
+            while (try protocol.parseFrame(inbuf.items)) |f| {
+                const payload = try alloc.dupe(u8, f.payload);
+                defer alloc.free(payload);
+                const tag = f.tag;
+                const consumed = f.consumed;
+                try inbuf.replaceRange(alloc, 0, consumed, &.{});
+                switch (tag) {
+                    .snapshot => cl.applySnapshot(payload) catch {},
+                    .pane_output => {
+                        if (payload.len >= 4) {
+                            const pid = std.mem.readInt(u32, payload[0..4], .little);
+                            for (cl.panes.items) |*p| {
+                                if (p.id == pid) {
+                                    var resp = std.ArrayList(u8).empty;
+                                    defer resp.deinit(alloc);
+                                    // resp (DSR replies) already written to the PTY by the server; ignore here.
+                                    p.grid.feed(payload[4..], &resp) catch {};
+                                    cl.drawPane(pid) catch {};
+                                    break;
+                                }
+                            }
+                        }
+                    },
+                    .err => {
+                        if (!cl.got_snapshot) {
+                            cl.early_err = try alloc.dupe(u8, payload);
+                            exit_msg = "";
+                        } else {
+                            try pty.writeAllRaw(1, "\x1b[0m");
+                        }
+                    },
+                    .exit => {
+                        exit_msg = alloc.dupe(u8, payload) catch "";
+                    },
+                    else => {},
+                }
+                if (exit_msg != null) break;
+            }
+        }
+    }
+    if (cl.early_err) |e| {
+        if (!cl.got_snapshot) {
+            std.debug.print("climux: {s}\n", .{e});
+            return 1;
+        }
+    }
+    if (exit_msg) |m| {
+        if (m.len > 0 and cl.got_snapshot) std.debug.print("\r\nclimux: {s}\r\n", .{m});
+    }
+    return 0;
+}
