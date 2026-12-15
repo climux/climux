@@ -521,6 +521,7 @@ pub const Grid = struct {
                     const on = final == 'h';
                     for (params) |mode| {
                         switch (mode) {
+                            1048 => if (on) { g.saved_cx = g.cx; g.saved_cy = g.cy; } else { g.cx = @min(g.cols - 1, g.saved_cx); g.cy = @min(g.rows - 1, g.saved_cy); g.pending_wrap = false; },
                             47, 1047, 1049 => if (on) try g.enterAlt() else g.exitAlt(),
                             6 => { g.origin_mode = on; g.cx = 0; g.cy = if (on) g.scroll_top else 0; g.pending_wrap = false; },
                             7 => g.autowrap = on,
@@ -1025,6 +1026,18 @@ test "XTPUSHSGR/XTPOPSGR restores attrs" {
     try g.feed("\x1b[1;38;5;42m\x1b[#{\x1b[0m\x1b[3m\x1b[#}", &resp);
     try std.testing.expectEqual(attr_bold, g.cur_attrs);
     try std.testing.expectEqual(@as(u32, 42), g.cur_fg);
+}
+
+test "1048 saves/restores cursor without alt screen" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 10, 3);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("\x1b[2;5H\x1b[?1048h\x1b[1;1H\x1b[?1048l", &resp);
+    try std.testing.expectEqual(@as(usize, 1), g.cy);
+    try std.testing.expectEqual(@as(usize, 4), g.cx);
+    try std.testing.expect(!g.alt);
 }
 
 test "sync_update mode tracked and DECSTR soft resets" {
