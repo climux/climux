@@ -123,6 +123,7 @@ Prefix key: `Ctrl-A`.
 | `Ctrl-A z` | zoom active pane (toggle full window) |
 | `Ctrl-A Space` | tiled layout |
 | `Ctrl-A o` | rotate panes |
+| `Ctrl-A q` | display pane numbers (press id to select) |
 | `Ctrl-A [` | enter copy mode (scrollback; `q`/Esc exits) |
 | `Ctrl-A /` | search (prompt; Enter finds, `n`/`N` next/prev in copy mode) |
 | `Ctrl-A :` | command mode (run a climux command without the `climux` prefix) |

@@ -861,6 +861,7 @@ pub const Server = struct {    alloc: std.mem.Allocator,
             .rename_session => {}, // handled in handleFrame (needs payload)
             .pipe_pane => {}, // handled in handleFrame (needs payload)
             .move_window => {}, // handled in handleFrame (needs payload)
+            .select_pane => {}, // handled in handleFrame (needs payload)
         }
     }
 
@@ -954,8 +955,14 @@ pub const Server = struct {    alloc: std.mem.Allocator,
                 const pos = cellPos(g, off, vp.row, vp.col);
                 // A second press on an unextended one-cell selection = double click.
                 var dbl = false;
+                var triple = false;
                 if (sess.copy) |cp| {
-                    if (cp.pane == pane.id and cp.anchor != null and posEq(cp.anchor.?, pos) and posEq(cp.cursor, pos)) dbl = true;
+                    if (cp.pane == pane.id and cp.anchor != null and posEq(cp.anchor.?, pos) and posEq(cp.cursor, pos)) {
+                        dbl = true;
+                    } else if (cp.pane == pane.id and cp.anchor != null and !posEq(cp.anchor.?, cp.cursor)) {
+                        const wb = wordBounds(g, cp.offset, pos);
+                        if (posEq(cp.anchor.?, wb.start) and posEq(cp.cursor, wb.end)) triple = true;
+                    }
                 }
                 if (sess.copy == null or sess.copy.?.pane != pane.id) {
                     sess.copy = .{ .pane = pane.id, .offset = 0, .cursor = pos, .anchor = pos };
@@ -969,6 +976,12 @@ pub const Server = struct {    alloc: std.mem.Allocator,
                         const wb = wordBounds(g, cp.offset, pos);
                         cp.anchor = wb.start;
                         cp.cursor = wb.end;
+                    }
+                } else if (triple) {
+                    if (sess.copy) |*cp| {
+                        cp.anchor = .{ .line = pos.line, .col = 0 };
+                        cp.cursor = .{ .line = pos.line, .col = g.cols - 1 };
+                        cp.linewise = true;
                     }
                 }
                 try s.sendSnapshot(sess);
@@ -1145,6 +1158,18 @@ pub const Server = struct {    alloc: std.mem.Allocator,
                                     const aw = sess.windows.items[sess.active_win];
                                     aw.activity = false; aw.bell = false; aw.silence = false;
                                     s.relayout(sess) catch {};
+                                }
+                            }
+                        } else if (act == .select_pane) {
+                            if (payload.len >= 5) {
+                                const pane_id = std.mem.readInt(u32, payload[1..5], .little);
+                                const win = activeWindow(sess) orelse return;
+                                if (s.findPane(pane_id)) |p| {
+                                    if (p.window == win) {
+                                        win.active_pane = pane_id;
+                                        win.zoomed = false;
+                                        s.relayout(sess) catch {};
+                                    }
                                 }
                             }
                         } else if (act == .resize_pane) {

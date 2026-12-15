@@ -67,6 +67,7 @@ pub const Action = enum(u8) {
     resize_pane = 41, // payload: [dir u8][percent u8]
     pipe_pane = 42, // payload: file path bytes; empty = stop piping
     move_window = 43, // payload: target session name bytes
+    select_pane = 44, // payload: [u32 pane_id LE]
 };
 
 pub const HelloMode = enum(u8) { attach = 0, command = 1 };pub const CmdKind = enum(u8) { none = 0, list_sessions = 1, kill_session = 2, kill_server = 3, new_session = 4 };

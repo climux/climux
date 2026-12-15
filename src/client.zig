@@ -1088,6 +1088,7 @@ const Client = struct {
     menu_owned_labels: std.ArrayList([]u8) = .empty,
     search_mode: bool = false,
     search_query: std.ArrayList(u8) = .empty,
+    pane_pick_mode: bool = false,
     rename_mode: bool = false,
     rename_win: u16 = 0,
     rename_query: std.ArrayList(u8) = .empty,
@@ -1329,6 +1330,12 @@ const Client = struct {
             try out.appendSlice(self.alloc, sr);
             try out.appendSlice(self.alloc, self.command_query.items);
             const used: usize = 1 + self.command_query.items.len;
+            if (used < self.cols) for (used..self.cols) |_| try out.append(self.alloc, ' ');
+            try out.appendSlice(self.alloc, "\x1b[0m");
+        } else if (self.pane_pick_mode) {
+            const sr = std.fmt.bufPrint(&tmp, "\x1b[{d};1H\x1b[0;7mdisplay-panes (press pane id)", .{srow}) catch "";
+            try out.appendSlice(self.alloc, sr);
+            const used: usize = 30;
             if (used < self.cols) for (used..self.cols) |_| try out.append(self.alloc, ' ');
             try out.appendSlice(self.alloc, "\x1b[0m");
         }
@@ -1718,6 +1725,22 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                     }
                     continue;
                 }
+                if (cl.pane_pick_mode) {
+                    cl.pane_pick_mode = false;
+                    if (byte >= '0' and byte <= '9') {
+                        const want: u32 = byte - '0';
+                        for (cl.panes.items) |p| {
+                            if (p.id == want) {
+                                var pb = [_]u8{ @intFromEnum(protocol.Action.select_pane), 0, 0, 0, 0 };
+                                std.mem.writeInt(u32, pb[1..5], p.id, .little);
+                                sendFrame(alloc, fd, .action, &pb) catch {};
+                                break;
+                            }
+                        }
+                    }
+                    cl.drawAll() catch {};
+                    continue;
+                }
                 if (cl.search_mode) {
                     switch (byte) {
                         0x1b => {
@@ -1878,6 +1901,10 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                         'z' => try actions.append(alloc, @intFromEnum(protocol.Action.zoom_toggle)),
                         ' ' => try actions.append(alloc, @intFromEnum(protocol.Action.layout_tiled)),
                         'o' => try actions.append(alloc, @intFromEnum(protocol.Action.rotate_panes)),
+                        'q' => {
+                            cl.pane_pick_mode = true;
+                            cl.drawAll() catch {};
+                        },
                         '[' => {
                             try actions.append(alloc, @intFromEnum(protocol.Action.copy_mode));
                             cl.copy_mode = true;

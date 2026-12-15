@@ -510,6 +510,8 @@ pub const Grid = struct {
                             2004 => g.bracketed_paste = on,
                             1004 => g.focus_events = on,
                             1 => {}, // DECCKM - cursor key mode; client forwards raw keys, no-op
+                            2026 => {}, // synchronized updates: grid snapshots are already atomic
+                            12 => {}, // cursor blink
                             // Mouse tracking: button/drag/motion and the
                             // encodings are each mutually exclusive.
                             9, 1000, 1002, 1003, 1005, 1006, 1015 => {
