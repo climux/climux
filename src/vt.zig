@@ -116,6 +116,7 @@ fn rgbTo256(r: u8, g: u8, b: u8) u16 {
 }
 
 const State = enum { ground, esc, csi, osc, osc_esc, dcs, dcs_esc, esc_skip, hash_skip };
+const SgrState = struct { fg: u32, bg: u32, ul: u32, attrs: u8 };
 
 pub const Grid = struct {
     alloc: std.mem.Allocator,
@@ -143,7 +144,10 @@ pub const Grid = struct {
     cursor_visible: bool = true, // DECTCEM ?25
     bracketed_paste: bool = false, // ?2004
     focus_events: bool = false, // ?1004
+    sync_update: bool = false, // ?2026 (buffered by caller; we track for DECRQM)
     last_cp: u21 = ' ', // for REP (CSI b)
+    sgr_stack: [16]SgrState = [_]SgrState{.{ .fg = default_color, .bg = default_color, .ul = default_color, .attrs = 0 }} ** 16,
+    sgr_stack_len: u8 = 0,
     history: ?History = null, // enabled only for server-side panes
     state: State = .ground,
     csi_buf: [64]u8 = undefined,
@@ -308,6 +312,19 @@ pub const Grid = struct {
         g.cx = @min(g.cols - 1, g.alt_cx); g.cy = @min(g.rows - 1, g.alt_cy); g.pending_wrap = false;
         g.scroll_top = 0; g.scroll_bottom = g.rows - 1;
     }
+    fn softReset(g: *Grid) void {
+        // DECSTR: reset modes/attrs/scroll; keep screen content + cursor.
+        g.cur_fg = default_color; g.cur_bg = default_color; g.cur_ul = default_color; g.cur_attrs = 0;
+        g.scroll_top = 0; g.scroll_bottom = g.rows - 1;
+        g.pending_wrap = false;
+        g.autowrap = true; g.origin_mode = false; g.cursor_visible = true;
+        g.bracketed_paste = false; g.focus_events = false; g.sync_update = false;
+        g.mouse_mode = 0;
+        g.cursor_style = 0; g.cursor_blink = true;
+        g.saved_cx = 0; g.saved_cy = 0;
+        g.sgr_stack_len = 0;
+    }
+
     fn resetAll(g: *Grid) void {
         @memset(g.cells, .{});
         if (g.saved_main) |s| { g.alloc.free(s); g.saved_main = null; }
@@ -317,9 +334,10 @@ pub const Grid = struct {
         g.scroll_top = 0; g.scroll_bottom = g.rows - 1;
         g.pending_wrap = false;
         g.autowrap = true; g.origin_mode = false; g.cursor_visible = true;
-        g.bracketed_paste = false; g.focus_events = false; g.last_cp = ' ';
+        g.bracketed_paste = false; g.focus_events = false; g.sync_update = false; g.last_cp = ' ';
         g.mouse_mode = 0;
         g.cursor_style = 0; g.cursor_blink = true;
+        g.sgr_stack_len = 0;
         g.osc_len = 0; g.dcs_len = 0;
     }
 
@@ -510,7 +528,7 @@ pub const Grid = struct {
                             2004 => g.bracketed_paste = on,
                             1004 => g.focus_events = on,
                             1 => {}, // DECCKM - cursor key mode; client forwards raw keys, no-op
-                            2026 => {}, // synchronized updates: grid snapshots are already atomic
+                            2026 => g.sync_update = on, // tracked for DECRQM; rendering is snapshot-atomic
                             12 => {}, // cursor blink
                             // Mouse tracking: button/drag/motion and the
                             // encodings are each mutually exclusive.
@@ -551,7 +569,7 @@ pub const Grid = struct {
             },
             // DA1 only: a reported xterm version (DA2) would enable modifyOtherKeys.
             'c' => if (!g.csi_special and (n == 0 or params[0] == 0)) try resp.appendSlice(alloc, "\x1b[?1;2c"),
-            // DECRQM: report actual state for modes we track.
+            // DECRQM: report actual state for modes we track. DECSTR: soft reset.
             'p' => if (g.csi_private and g.csi_dollar) {
                 var tmp: [32]u8 = undefined;
                 const mode: i32 = if (n > 0) params[0] else 0;
@@ -564,6 +582,7 @@ pub const Grid = struct {
                     47, 1047, 1049 => g.alt,
                     1004 => g.focus_events,
                     2004 => g.bracketed_paste,
+                    2026 => g.sync_update,
                     9 => (g.mouse_mode & mouse_x10) != 0,
                     1000 => (g.mouse_mode & mouse_button) != 0,
                     1002 => (g.mouse_mode & mouse_drag) != 0,
@@ -579,9 +598,24 @@ pub const Grid = struct {
                 };
                 const s = std.fmt.bufPrint(&tmp, "\x1b[?{d};{d}$y", .{ mode, @as(u8, if (set) 1 else 2) }) catch "";
                 try resp.appendSlice(alloc, s);
+            } else if (!g.csi_private and !g.csi_dollar and g.csi_len > 0 and g.csi_buf[0] == '!') {
+                g.softReset();
             },
             'q' => if (!g.csi_private and g.csi_space and !g.csi_dollar) {
                 g.cursor_style = @intCast(@max(0, @min(6, paramOr(params, 0, 0))));
+            },
+            '{' => if (!g.csi_private and !g.csi_dollar and g.csi_len > 0 and g.csi_buf[0] == '#') {
+                if (g.sgr_stack_len < g.sgr_stack.len) {
+                    g.sgr_stack[g.sgr_stack_len] = .{ .fg = g.cur_fg, .bg = g.cur_bg, .ul = g.cur_ul, .attrs = g.cur_attrs };
+                    g.sgr_stack_len += 1;
+                }
+            },
+            '}' => if (!g.csi_private and !g.csi_dollar and g.csi_len > 0 and g.csi_buf[0] == '#') {
+                if (g.sgr_stack_len > 0) {
+                    g.sgr_stack_len -= 1;
+                    const s = g.sgr_stack[g.sgr_stack_len];
+                    g.cur_fg = s.fg; g.cur_bg = s.bg; g.cur_ul = s.ul; g.cur_attrs = s.attrs;
+                }
             },
             else => {},
         }
@@ -980,6 +1014,38 @@ test "private/intermediate CSI takes no plain-CSI semantics" {
     try std.testing.expectEqual(attr_bold, g.cur_attrs);
     try std.testing.expectEqual(@as(u16, 1), g.cur_fg);
     try std.testing.expectEqual(@as(u16, 2), g.cur_bg);
+}
+
+test "XTPUSHSGR/XTPOPSGR restores attrs" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 10, 3);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("\x1b[1;38;5;42m\x1b[#{\x1b[0m\x1b[3m\x1b[#}", &resp);
+    try std.testing.expectEqual(attr_bold, g.cur_attrs);
+    try std.testing.expectEqual(@as(u32, 42), g.cur_fg);
+}
+
+test "sync_update mode tracked and DECSTR soft resets" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 10, 3);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("\x1b[?2026h", &resp);
+    try std.testing.expect(g.sync_update);
+    try g.feed("\x1b[?2026$p", &resp);
+    try std.testing.expectEqualStrings("\x1b[?2026;1$y", resp.items);
+    resp.clearRetainingCapacity();
+    try g.feed("\x1b[?2026l", &resp);
+    try std.testing.expect(!g.sync_update);
+    // DECSTR keeps screen, resets modes/attrs
+    try g.feed("\x1b[1;31mX\x1b[?2004h\x1b[!p", &resp);
+    try std.testing.expectEqual(@as(u21, 'X'), g.cellAt(0, 0).cp);
+    try std.testing.expectEqual(default_color, g.cur_fg);
+    try std.testing.expectEqual(@as(u8, 0), g.cur_attrs);
+    try std.testing.expect(!g.bracketed_paste);
 }
 
 test "tracks mouse private modes" {
