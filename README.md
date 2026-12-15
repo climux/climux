@@ -46,8 +46,8 @@ can run zero tests and still succeed.
 
 ```text
 climux                     create-or-attach session "default"
-climux session new [NAME] [-a|--attach] [-d DIR]  create session
-climux attach [NAME]       attach existing session
+climux session new [NAME] [-a|--attach] [-A|--attach-or-create] [-d DIR]  create session
+climux attach [NAME] [-d|--detach-others] [-r|--readonly]  attach session
 climux session list
 climux session kill NAME
 climux server start
@@ -60,9 +60,11 @@ climux help
   Attaching starts the server daemon automatically if none is running.
 - `session new [NAME]` creates a session and exits. Add `-a`/`--attach` to
   attach after creating (warns and attaches if the name already exists). Add
+  `-A`/`--attach-or-create` to attach if it exists, else create and attach. Add
   `-d`/`--directory DIR` to start the session in that directory.
 - `attach [NAME]` attaches to `NAME`, creating it if missing (defaults to
-  `default`).
+  `default`). `-d` detaches other attached clients; `-r` attaches read-only
+  (input/control disabled).
 - `server start` runs the daemon in the foreground; `server kill` stops it.
 - `version` prints the build version (git tag).
 - Session names are 1–64 printable, non-space bytes.

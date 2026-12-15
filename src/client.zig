@@ -1329,13 +1329,13 @@ fn termSize() struct { cols: u16, rows: u16 } {
     return .{ .cols = 80, .rows = 23 };
 }
 
-pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, name: []const u8, prefix: u8, switch_to: *?[]u8) !u8 {
+pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, name: []const u8, prefix: u8, detach_others: bool, readonly: bool, switch_to: *?[]u8) !u8 {
     switch_to.* = null;
     try ensureServer(alloc, sock_path);
     const fd = try pty.connectUnix(sock_path);
     defer pty.closeFd(fd);
     const sz = termSize();
-    try sendHello(alloc, fd, .{ .mode = .attach, .cmd = .none, .cols = sz.cols, .rows = sz.rows, .name = name });
+    try sendHello(alloc, fd, .{ .mode = .attach, .cmd = .none, .cols = sz.cols, .rows = sz.rows, .name = name, .detach_others = detach_others, .readonly = readonly });
 
     var pipefds: [2]c_int = .{ -1, -1 };
     if (pipe(&pipefds) != 0) return error.PipeFailed;

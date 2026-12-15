@@ -77,7 +77,21 @@ pub const MouseMods = struct {
     pub const ctrl: u8 = 4;
 };
 
-pub const Hello = struct { mode: HelloMode, cmd: CmdKind, cols: u16, rows: u16, name: []const u8, dir: []const u8 = "" };
+pub const Hello = struct {
+    mode: HelloMode,
+    cmd: CmdKind,
+    cols: u16,
+    rows: u16,
+    name: []const u8,
+    dir: []const u8 = "",
+    detach_others: bool = false,
+    readonly: bool = false,
+};
+
+pub const HelloFlags = struct {
+    pub const detach_others: u8 = 1;
+    pub const readonly: u8 = 2;
+};
 
 pub fn appendFrame(alloc: std.mem.Allocator, buf: *std.ArrayList(u8), tag: Tag, payload: []const u8) !void {
     if (payload.len + 1 > max_frame) return error.FrameTooLarge;
@@ -113,6 +127,10 @@ pub fn helloPayload(alloc: std.mem.Allocator, h: Hello) ![]u8 {
     try b.appendSlice(alloc, h.name);
     std.mem.writeInt(u16, &tmp, @intCast(h.dir.len), .little); try b.appendSlice(alloc, &tmp);
     try b.appendSlice(alloc, h.dir);
+    var flags: u8 = 0;
+    if (h.detach_others) flags |= HelloFlags.detach_others;
+    if (h.readonly) flags |= HelloFlags.readonly;
+    try b.append(alloc, flags);
     return b.toOwnedSlice(alloc);
 }
 
@@ -126,11 +144,25 @@ pub fn parseHello(p: []const u8) !Hello {
     if (p.len < 9 + nlen) return error.BadHello;
     var dir: []const u8 = "";
     const after = 9 + nlen;
+    var flags: u8 = 0;
     if (p.len >= after + 2) {
         const dlen: usize = std.mem.readInt(u16, p[after..][0..2], .little);
-        if (p.len >= after + 2 + dlen) dir = p[after + 2 .. after + 2 + dlen];
+        if (p.len >= after + 2 + dlen) {
+            dir = p[after + 2 .. after + 2 + dlen];
+            const fpos = after + 2 + dlen;
+            if (p.len > fpos) flags = p[fpos];
+        }
     }
-    return .{ .mode = mode, .cmd = cmd, .cols = cols, .rows = rows, .name = p[9 .. 9 + nlen], .dir = dir };
+    return .{
+        .mode = mode,
+        .cmd = cmd,
+        .cols = cols,
+        .rows = rows,
+        .name = p[9 .. 9 + nlen],
+        .dir = dir,
+        .detach_others = flags & HelloFlags.detach_others != 0,
+        .readonly = flags & HelloFlags.readonly != 0,
+    };
 }
 
 // Snapshot: cols u16, rows u16, active_win u16, win_count u16, pane_count u16,
@@ -330,7 +362,18 @@ test "hello round-trip" {
     try std.testing.expectEqual(CmdKind.kill_session, h.cmd);
     try std.testing.expectEqual(@as(u16, 120), h.cols);
     try std.testing.expectEqualStrings("t1", h.name);
+    try std.testing.expect(!h.detach_others);
+    try std.testing.expect(!h.readonly);
     try std.testing.expectError(error.BadHello, parseHello(p[0..3]));
+}
+
+test "hello round-trip flags" {
+    const a = std.testing.allocator;
+    const p = try helloPayload(a, .{ .mode = .attach, .cmd = .none, .cols = 80, .rows = 24, .name = "s", .detach_others = true, .readonly = true });
+    defer a.free(p);
+    const h = try parseHello(p);
+    try std.testing.expect(h.detach_others);
+    try std.testing.expect(h.readonly);
 }
 
 test "snapshot round-trip" {

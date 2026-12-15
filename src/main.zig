@@ -133,13 +133,13 @@ fn validName(name: []const u8) bool {
     return true;
 }
 
-fn runAttachLoop(a: *App, name: []const u8) !u8 {
+fn runAttachLoop(a: *App, name: []const u8, detach_others: bool, readonly: bool) !u8 {
     var target_owned: ?[]u8 = null;
     defer if (target_owned) |s| a.alloc.free(s);
     var target: []const u8 = name;
     while (true) {
         var switch_to: ?[]u8 = null;
-        const code = try client.runAttach(a.init.io, a.alloc, a.sock_path, target, a.cfg.prefix, &switch_to);
+        const code = try client.runAttach(a.init.io, a.alloc, a.sock_path, target, a.cfg.prefix, detach_others, readonly, &switch_to);
         if (switch_to) |s| {
             if (target_owned) |old| a.alloc.free(old);
             target_owned = s;
@@ -153,7 +153,7 @@ fn runAttachLoop(a: *App, name: []const u8) !u8 {
 fn runDefault(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
     if (ctx.positionals.len > 0) return unknownRoot(&root, ctx.positionals[0]);
-    return try runAttachLoop(a, "default");
+    return try runAttachLoop(a, "default", false, false);
 }
 
 fn runVersion(ctx: *cli.Context) !u8 {
@@ -173,7 +173,7 @@ fn runAttach(ctx: *cli.Context) !u8 {
         std.debug.print("climux: bad session name\n", .{});
         return 1;
     }
-    return try runAttachLoop(a, n);
+    return try runAttachLoop(a, n, ctx.flagBool("detach-others"), ctx.flagBool("readonly"));
 }
 
 fn runSessionNew(ctx: *cli.Context) !u8 {
@@ -194,7 +194,8 @@ fn runSessionNew(ctx: *cli.Context) !u8 {
     });
     const rc = try client.runCommandWithDir(a.alloc, a.sock_path, .new_session, n, dir_arg);
     if (rc != 0) return rc;
-    if (ctx.flagBool("attach")) return try runAttachLoop(a, n);
+    const attach = ctx.flagBool("attach") or ctx.flagBool("attach-or-create");
+    if (attach) return try runAttachLoop(a, n, ctx.flagBool("detach-others"), ctx.flagBool("readonly"));
     return 0;
 }
 
@@ -256,7 +257,10 @@ const session_new = cli.Command{
     .run = runSessionNew,
     .flags = &.{
         .{ .name = "attach", .short = 'a', .kind = .bool, .about = "Attach after creating" },
+        .{ .name = "attach-or-create", .short = 'A', .kind = .bool, .about = "Attach if exists, else create and attach" },
         .{ .name = "directory", .short = 'd', .kind = .string, .about = "Start directory" },
+        .{ .name = "detach-others", .kind = .bool, .about = "Detach other clients when attaching" },
+        .{ .name = "readonly", .kind = .bool, .about = "Attach read-only (no input/control)" },
     },
 };
 
@@ -278,7 +282,15 @@ const session_cmd = cli.Command{
     .commands = &.{ &session_new, &session_list, &session_kill },
 };
 
-const attach_cmd = cli.Command{ .name = "attach", .about = "Attach existing session", .run = runAttach };
+const attach_cmd = cli.Command{
+    .name = "attach",
+    .about = "Attach existing session",
+    .run = runAttach,
+    .flags = &.{
+        .{ .name = "detach-others", .short = 'd', .kind = .bool, .about = "Detach other attached clients" },
+        .{ .name = "readonly", .short = 'r', .kind = .bool, .about = "Attach read-only (no input/control)" },
+    },
+};
 
 const server_kill = cli.Command{ .name = "kill", .about = "Stop server", .run = runServerKill };
 

@@ -63,6 +63,7 @@ const Client = struct {
     buf: std.ArrayList(u8) = .empty,
     session_name: ?[]u8 = null,
     attached: bool = false,
+    readonly: bool = false,
     cols: u16 = 0, // last hello/resize size, counted only while attached
     rows: u16 = 0,
     greeted: bool = false,
@@ -870,8 +871,21 @@ pub const Server = struct {    alloc: std.mem.Allocator,
         switch (h.mode) {
             .attach => {
                 const sess = s.findSession(h.name) orelse try s.newSession(h.name, cols, rows, if (h.dir.len > 0) h.dir else null);
+                if (h.detach_others) {
+                    for (s.clients.items) |c2| {
+                        if (c2 == cl or !c2.attached) continue;
+                        if (c2.session_name) |sn| {
+                            if (std.mem.eql(u8, sn, sess.name)) {
+                                s.sendText(c2.fd, .exit, "detached");
+                                c2.attached = false;
+                                c2.close_after = true;
+                            }
+                        }
+                    }
+                }
                 cl.session_name = sess.name;
                 cl.attached = true;
+                cl.readonly = h.readonly;
                 cl.cols = cols;
                 cl.rows = rows;
                 sess.copy = null; // a new attachment always starts live
@@ -931,6 +945,10 @@ pub const Server = struct {    alloc: std.mem.Allocator,
             try s.handleHello(cl, payload);
             return;
         }
+        if (cl.readonly) switch (tag) {
+            .input, .action, .mouse, .search => return,
+            else => {},
+        };
         switch (tag) {
             .input => {
                 if (cl.session_name) |name| {
