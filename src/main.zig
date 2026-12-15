@@ -12,8 +12,7 @@ const version = @import("build_options").version;
 
 const usage =
     \\usage: climux                     create-or-attach session "default"
-    \\       climux session new [NAME]  create then attach
-    \\       climux session create [NAME] create only (no attach)
+    \\       climux session new [NAME] [-a|--attach]  create session (-a to attach)
     \\       climux attach [NAME]       attach existing session
     \\       climux session list
     \\       climux session kill NAME
@@ -24,6 +23,7 @@ const usage =
     \\       climux config get KEY
     \\       climux config list
     \\       climux version
+    \\       climux help
     \\
 ;
 
@@ -78,6 +78,11 @@ fn run(init: std.process.Init) !u8 {
         return 0;
     }
 
+    if (items.len > 0 and (std.mem.eql(u8, items[0], "help") or std.mem.eql(u8, items[0], "--help") or std.mem.eql(u8, items[0], "-h"))) {
+        try std.Io.File.stdout().writeStreamingAll(init.io, usage);
+        return 0;
+    }
+
     const shell = blk: {
         const v = init.environ_map.get("SHELL") orelse "/bin/bash";
         break :blk if (v.len > 0) v else "/bin/bash";
@@ -128,15 +133,27 @@ fn run(init: std.process.Init) !u8 {
         const verb = rest[0];
         const r2 = rest[1..];
         if (std.mem.eql(u8, verb, "new")) {
-            if (r2.len > 0 and dashName(r2[0])) return unknownArg(r2[0]);
-            if (r2.len > 1) return unknownArg(r2[1]);
-            const n = if (r2.len == 1) r2[0] else "default";
+            var n: []const u8 = "default";
+            var do_attach = false;
+            var name_set = false;
+            for (r2) |a| {
+                if (std.mem.eql(u8, a, "-a") or std.mem.eql(u8, a, "--attach")) {
+                    do_attach = true;
+                } else if (dashName(a)) {
+                    return unknownArg(a);
+                } else {
+                    if (name_set) return unknownArg(a);
+                    n = a;
+                    name_set = true;
+                }
+            }
             if (!validName(n)) {
                 std.debug.print("climux: bad session name\n", .{});
                 return 1;
             }
             const rc = try client.runCommand(alloc, sock_path, .new_session, n);
             if (rc != 0) return rc;
+            if (!do_attach) return 0;
             var target_owned: ?[]u8 = null;
             defer if (target_owned) |s| alloc.free(s);
             var target: []const u8 = n;
@@ -151,16 +168,6 @@ fn run(init: std.process.Init) !u8 {
                 }
                 return code;
             }
-        }
-        if (std.mem.eql(u8, verb, "create")) {
-            if (r2.len > 0 and dashName(r2[0])) return unknownArg(r2[0]);
-            if (r2.len > 1) return unknownArg(r2[1]);
-            const n = if (r2.len == 1) r2[0] else "default";
-            if (!validName(n)) {
-                std.debug.print("climux: bad session name\n", .{});
-                return 1;
-            }
-            return client.runCommand(alloc, sock_path, .new_session, n);
         }
         if (std.mem.eql(u8, verb, "list")) {
             if (r2.len > 0) return unknownArg(r2[0]);
