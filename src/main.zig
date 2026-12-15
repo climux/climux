@@ -12,7 +12,7 @@ const version = @import("build_options").version;
 
 const usage =
     \\usage: climux                     create-or-attach session "default"
-    \\       climux session new [NAME] [-a|--attach]  create session (-a to attach)
+    \\       climux session new [NAME] [-a|--attach] [-d DIR]  create session (-a attach, -d dir)
     \\       climux attach [NAME]       attach existing session
     \\       climux session list
     \\       climux session kill NAME
@@ -136,9 +136,19 @@ fn run(init: std.process.Init) !u8 {
             var n: []const u8 = "default";
             var do_attach = false;
             var name_set = false;
-            for (r2) |a| {
+            var dir: []const u8 = "";
+            var i: usize = 0;
+            while (i < r2.len) : (i += 1) {
+                const a = r2[i];
                 if (std.mem.eql(u8, a, "-a") or std.mem.eql(u8, a, "--attach")) {
                     do_attach = true;
+                } else if (std.mem.eql(u8, a, "-d") or std.mem.eql(u8, a, "--directory")) {
+                    i += 1;
+                    if (i >= r2.len) {
+                        std.debug.print("climux: session new: -d needs a directory\n", .{});
+                        return 1;
+                    }
+                    dir = r2[i];
                 } else if (dashName(a)) {
                     return unknownArg(a);
                 } else {
@@ -151,7 +161,11 @@ fn run(init: std.process.Init) !u8 {
                 std.debug.print("climux: bad session name\n", .{});
                 return 1;
             }
-            const rc = try client.runCommand(alloc, sock_path, .new_session, n);
+            const dir_arg: []const u8 = if (dir.len == 0) "" else (std.Io.Dir.cwd().realPathFileAlloc(init.io, dir, alloc) catch |e| {
+                std.debug.print("climux: bad directory '{s}': {s}\n", .{ dir, @errorName(e) });
+                return 1;
+            });
+            const rc = try client.runCommandWithDir(alloc, sock_path, .new_session, n, dir_arg);
             if (rc != 0) return rc;
             if (!do_attach) return 0;
             var target_owned: ?[]u8 = null;

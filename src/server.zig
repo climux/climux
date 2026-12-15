@@ -369,11 +369,15 @@ pub const Server = struct {    alloc: std.mem.Allocator,
         try sess.windows.append(s.alloc, w);
         return w;
     }
-    fn newSession(s: *Server, name: []const u8, cols: u16, rows: u16) !*Session {
+    fn newSession(s: *Server, name: []const u8, cols: u16, rows: u16, cwd: ?[]const u8) !*Session {
         const sess = try s.alloc.create(Session);
         sess.* = .{ .name = try s.alloc.dupe(u8, name), .cols = cols, .rows = rows };
         try s.sessions.append(s.alloc, sess);
-        _ = try s.newWindow(sess, cols, rows);
+        const w = try s.alloc.create(Window);
+        const p = try s.newPaneWithCwd(sess, w, cols, rows, cwd);
+        w.* = .{ .tree = try layout.Node.leaf(s.alloc, p.id), .active_pane = p.id };
+        p.window = w;
+        try sess.windows.append(s.alloc, w);
         sess.active_win = 0;
         return sess;
     }
@@ -854,7 +858,7 @@ pub const Server = struct {    alloc: std.mem.Allocator,
         const rows = clampSize(h.rows, 24);
         switch (h.mode) {
             .attach => {
-                const sess = s.findSession(h.name) orelse try s.newSession(h.name, cols, rows);
+                const sess = s.findSession(h.name) orelse try s.newSession(h.name, cols, rows, if (h.dir.len > 0) h.dir else null);
                 cl.session_name = sess.name;
                 cl.attached = true;
                 cl.cols = cols;
@@ -895,7 +899,8 @@ pub const Server = struct {    alloc: std.mem.Allocator,
                         if (s.findSession(h.name) != null) {
                             s.sendText(cl.fd, .result, "warning: session exists");
                         } else {
-                            _ = try s.newSession(h.name, cols, rows);
+                            const cwd: ?[]const u8 = if (h.dir.len > 0) h.dir else null;
+                            _ = try s.newSession(h.name, cols, rows, cwd);
                             s.sendText(cl.fd, .result, "created");
                         }
                         cl.close_after = true;

@@ -205,10 +205,14 @@ fn queryCommand(alloc: std.mem.Allocator, sock_path: []const u8, cmd: protocol.C
 
 /// One-shot command (session new/list/kill, server kill). Returns process exit code.
 pub fn runCommand(alloc: std.mem.Allocator, sock_path: []const u8, cmd: protocol.CmdKind, name: []const u8) !u8 {
+    return runCommandWithDir(alloc, sock_path, cmd, name, "");
+}
+
+pub fn runCommandWithDir(alloc: std.mem.Allocator, sock_path: []const u8, cmd: protocol.CmdKind, name: []const u8, dir: []const u8) !u8 {
     try ensureServer(alloc, sock_path);
     const fd = try pty.connectUnix(sock_path);
     defer pty.closeFd(fd);
-    try sendHello(alloc, fd, .{ .mode = .command, .cmd = cmd, .cols = 0, .rows = 0, .name = name });
+    try sendHello(alloc, fd, .{ .mode = .command, .cmd = cmd, .cols = 0, .rows = 0, .name = name, .dir = dir });
     var buf = std.ArrayList(u8).empty;
     defer buf.deinit(alloc);
     var tmp: [8192]u8 = undefined;

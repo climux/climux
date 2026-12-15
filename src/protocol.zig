@@ -76,7 +76,7 @@ pub const MouseMods = struct {
     pub const ctrl: u8 = 4;
 };
 
-pub const Hello = struct { mode: HelloMode, cmd: CmdKind, cols: u16, rows: u16, name: []const u8 };
+pub const Hello = struct { mode: HelloMode, cmd: CmdKind, cols: u16, rows: u16, name: []const u8, dir: []const u8 = "" };
 
 pub fn appendFrame(alloc: std.mem.Allocator, buf: *std.ArrayList(u8), tag: Tag, payload: []const u8) !void {
     if (payload.len + 1 > max_frame) return error.FrameTooLarge;
@@ -110,6 +110,8 @@ pub fn helloPayload(alloc: std.mem.Allocator, h: Hello) ![]u8 {
     std.mem.writeInt(u16, &tmp, rows, .little); try b.appendSlice(alloc, &tmp);
     std.mem.writeInt(u16, &tmp, @intCast(h.name.len), .little); try b.appendSlice(alloc, &tmp);
     try b.appendSlice(alloc, h.name);
+    std.mem.writeInt(u16, &tmp, @intCast(h.dir.len), .little); try b.appendSlice(alloc, &tmp);
+    try b.appendSlice(alloc, h.dir);
     return b.toOwnedSlice(alloc);
 }
 
@@ -121,7 +123,13 @@ pub fn parseHello(p: []const u8) !Hello {
     const rows = std.mem.readInt(u16, p[5..7], .little);
     const nlen: usize = std.mem.readInt(u16, p[7..9], .little);
     if (p.len < 9 + nlen) return error.BadHello;
-    return .{ .mode = mode, .cmd = cmd, .cols = cols, .rows = rows, .name = p[9 .. 9 + nlen] };
+    var dir: []const u8 = "";
+    const after = 9 + nlen;
+    if (p.len >= after + 2) {
+        const dlen: usize = std.mem.readInt(u16, p[after..][0..2], .little);
+        if (p.len >= after + 2 + dlen) dir = p[after + 2 .. after + 2 + dlen];
+    }
+    return .{ .mode = mode, .cmd = cmd, .cols = cols, .rows = rows, .name = p[9 .. 9 + nlen], .dir = dir };
 }
 
 // Snapshot: cols u16, rows u16, active_win u16, win_count u16, pane_count u16,
