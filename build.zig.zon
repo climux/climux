@@ -33,8 +33,8 @@
     // internet connectivity.
     .dependencies = .{
         .args = .{
-            .url = "git+https://github.com/climux/args#03789e44f818b8ae1bd77185f669e6f5283533b7223f67b5fd2796138959961b",
-            .hash = "args-0.0.1-EJm8GSZoAABY_0Gb64le8EPqPY09mLo6s5RYI3Olo48P",
+            .url = "git+https://github.com/climux/args#c326464aabc20b0df69a718a8254acf35ca459b22c7e044d5b54971567869d5c",
+            .hash = "args-0.0.1-EJm8GfiBAADeK6Z7iHIMhAifxFQhL6JZCICZDm29hw7K",
         },
     },
     .paths = .{
