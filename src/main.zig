@@ -36,7 +36,9 @@ const App = struct {
     code: u8 = 0,
 };
 
-var app: App = undefined;
+fn getApp(ctx: *cli.Context) *App {
+    return @ptrCast(@alignCast(ctx.userdata.?));
+}
 
 pub fn main(init: std.process.Init) void {
     pty.ignoreSigpipe(); // Darwin has no MSG_NOSIGNAL; a closed peer must not kill us
@@ -90,9 +92,9 @@ pub fn main(init: std.process.Init) void {
     if (init.environ_map.get("CLIMUX_HOOK") == null) {
         _ = config.load(init.arena.allocator(), init.io, init.environ_map); // hook: server is up
     }
-    app = .{ .init = init, .alloc = alloc, .sock_path = sock_path, .cfg = .{} };
+    var app: App = .{ .init = init, .alloc = alloc, .sock_path = sock_path, .cfg = .{} };
 
-    root.execute(alloc, items) catch |e| {
+    root.executeWith(alloc, items, @ptrCast(&app)) catch |e| {
         switch (e) {
             error.UnknownFlag, error.MissingValue, error.UnknownCommand, error.InvalidValue => {
                 std.debug.print("climux: {s}\n", .{@errorName(e)});
@@ -125,113 +127,119 @@ fn validName(name: []const u8) bool {
     return true;
 }
 
-fn runAttachLoop(name: []const u8) !void {
+fn runAttachLoop(a: *App, name: []const u8) !void {
     var target_owned: ?[]u8 = null;
-    defer if (target_owned) |s| app.alloc.free(s);
+    defer if (target_owned) |s| a.alloc.free(s);
     var target: []const u8 = name;
     while (true) {
         var switch_to: ?[]u8 = null;
-        const code = try client.runAttach(app.init.io, app.alloc, app.sock_path, target, app.cfg.prefix, &switch_to);
+        const code = try client.runAttach(a.init.io, a.alloc, a.sock_path, target, a.cfg.prefix, &switch_to);
         if (switch_to) |s| {
-            if (target_owned) |old| app.alloc.free(old);
+            if (target_owned) |old| a.alloc.free(old);
             target_owned = s;
             target = s;
             continue;
         }
-        app.code = code;
+        a.code = code;
         return;
     }
 }
 
 fn runDefault(ctx: *cli.Context) !void {
+    const a = getApp(ctx);
     if (ctx.positionals.len > 0) {
         std.debug.print("climux: unknown command '{s}'\n{s}", .{ ctx.positionals[0], usage });
-        app.code = 1;
+        a.code = 1;
         return;
     }
-    try runAttachLoop("default");
+    try runAttachLoop(a, "default");
 }
 
 fn runVersion(ctx: *cli.Context) !void {
-    _ = ctx;
-    try std.Io.File.stdout().writeStreamingAll(app.init.io, version ++ "\n");
+    const a = getApp(ctx);
+    try std.Io.File.stdout().writeStreamingAll(a.init.io, version ++ "\n");
 }
 
 fn runAttach(ctx: *cli.Context) !void {
+    const a = getApp(ctx);
     if (ctx.positionals.len > 1) {
         std.debug.print("climux: unknown argument '{s}'\n", .{ctx.positionals[1]});
-        app.code = 1;
+        a.code = 1;
         return;
     }
     const n = if (ctx.positionals.len == 1) ctx.positionals[0] else "default";
     if (!validName(n)) {
         std.debug.print("climux: bad session name\n", .{});
-        app.code = 1;
+        a.code = 1;
         return;
     }
-    try runAttachLoop(n);
+    try runAttachLoop(a, n);
 }
 
 fn runSessionNew(ctx: *cli.Context) !void {
+    const a = getApp(ctx);
     if (ctx.positionals.len > 1) {
         std.debug.print("climux: unknown argument '{s}'\n", .{ctx.positionals[1]});
-        app.code = 1;
+        a.code = 1;
         return;
     }
     const n = if (ctx.positionals.len == 1) ctx.positionals[0] else "default";
     if (!validName(n)) {
         std.debug.print("climux: bad session name\n", .{});
-        app.code = 1;
+        a.code = 1;
         return;
     }
     const dir = ctx.flag("directory") orelse "";
-    const dir_arg: []const u8 = if (dir.len == 0) "" else (std.Io.Dir.cwd().realPathFileAlloc(app.init.io, dir, app.alloc) catch |e| {
+    const dir_arg: []const u8 = if (dir.len == 0) "" else (std.Io.Dir.cwd().realPathFileAlloc(a.init.io, dir, a.alloc) catch |e| {
         std.debug.print("climux: bad directory '{s}': {s}\n", .{ dir, @errorName(e) });
-        app.code = 1;
+        a.code = 1;
         return;
     });
-    const rc = try client.runCommandWithDir(app.alloc, app.sock_path, .new_session, n, dir_arg);
+    const rc = try client.runCommandWithDir(a.alloc, a.sock_path, .new_session, n, dir_arg);
     if (rc != 0) {
-        app.code = rc;
+        a.code = rc;
         return;
     }
-    if (ctx.flagBool("attach")) try runAttachLoop(n);
+    if (ctx.flagBool("attach")) try runAttachLoop(a, n);
 }
 
 fn runSessionList(ctx: *cli.Context) !void {
+    const a = getApp(ctx);
     if (ctx.positionals.len > 0) {
         std.debug.print("climux: unknown argument '{s}'\n", .{ctx.positionals[0]});
-        app.code = 1;
+        a.code = 1;
         return;
     }
-    app.code = try client.runCommand(app.alloc, app.sock_path, .list_sessions, "");
+    a.code = try client.runCommand(a.alloc, a.sock_path, .list_sessions, "");
 }
 
 fn runSessionKill(ctx: *cli.Context) !void {
+    const a = getApp(ctx);
     if (ctx.positionals.len == 0) {
         std.debug.print("climux: session kill needs NAME\n", .{});
-        app.code = 1;
+        a.code = 1;
         return;
     }
     if (ctx.positionals.len > 1) {
         std.debug.print("climux: unknown argument '{s}'\n", .{ctx.positionals[1]});
-        app.code = 1;
+        a.code = 1;
         return;
     }
     if (!validName(ctx.positionals[0])) {
-        app.code = 1;
+        a.code = 1;
         return;
     }
-    app.code = try client.runCommand(app.alloc, app.sock_path, .kill_session, ctx.positionals[0]);
+    a.code = try client.runCommand(a.alloc, a.sock_path, .kill_session, ctx.positionals[0]);
 }
 
 fn runServerKill(ctx: *cli.Context) !void {
+    const a = getApp(ctx);
     if (ctx.positionals.len > 0) {
         std.debug.print("climux: unknown argument '{s}'\n", .{ctx.positionals[0]});
-        app.code = 1;
+        a.code = 1;
         return;
     }
-    app.code = try client.runCommand(app.alloc, app.sock_path, .kill_server, "");
+    a.code = try client.runCommand(a.alloc, a.sock_path, .kill_server, "");
 }
 
 const session_new = cli.Command{
@@ -248,12 +256,13 @@ const session_list = cli.Command{ .name = "list", .about = "List sessions", .run
 const session_kill = cli.Command{ .name = "kill", .about = "Kill session NAME", .run = runSessionKill };
 
 fn runSession(ctx: *cli.Context) !void {
+    const a = getApp(ctx);
     if (ctx.positionals.len > 0) {
         std.debug.print("climux: unknown command 'session {s}'\n{s}", .{ ctx.positionals[0], usage });
     } else {
         std.debug.print("climux: unknown command 'session'\n{s}", .{usage});
     }
-    app.code = 1;
+    a.code = 1;
 }
 
 const session_cmd = cli.Command{
@@ -268,12 +277,13 @@ const attach_cmd = cli.Command{ .name = "attach", .about = "Attach existing sess
 const server_kill = cli.Command{ .name = "kill", .about = "Stop server", .run = runServerKill };
 
 fn runServer(ctx: *cli.Context) !void {
+    const a = getApp(ctx);
     if (ctx.positionals.len > 0) {
         std.debug.print("climux: unknown command 'server {s}'\n{s}", .{ ctx.positionals[0], usage });
     } else {
         std.debug.print("climux: unknown command 'server'\n{s}", .{usage});
     }
-    app.code = 1;
+    a.code = 1;
 }
 
 const server_cmd = cli.Command{
