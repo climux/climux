@@ -1117,6 +1117,7 @@ const Client = struct {
     win_flags: std.ArrayList(u8) = .empty,
     prefix: bool = false,
     prefix_byte: u8 = 0x01,
+    binds: [256]?config.BindAction = [_]?config.BindAction{null} ** 256,
     base_index: u16 = 1,
     copy_mode: bool = false,
     copy_input: CopyInput = .{},
@@ -1576,13 +1577,13 @@ fn termSize() struct { cols: u16, rows: u16 } {
     return .{ .cols = 80, .rows = 23 };
 }
 
-pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, name: []const u8, prefix: u8, mouse: bool, copy_on_select: bool, base_index: u16, detach_others: bool, readonly: bool, ambiguous_wide: bool, theme: []const u8, switch_to: *?[]u8) !u8 {
+pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, name: []const u8, cfg: config.Config, detach_others: bool, readonly: bool, switch_to: *?[]u8) !u8 {
     switch_to.* = null;
     try ensureServer(alloc, sock_path);
     const fd = try pty.connectUnix(sock_path);
     defer pty.closeFd(fd);
     const sz = termSize();
-    try sendHello(alloc, fd, .{ .mode = .attach, .cmd = .none, .cols = sz.cols, .rows = sz.rows, .name = name, .detach_others = detach_others, .readonly = readonly, .copy_on_select = copy_on_select, .ambiguous_wide = ambiguous_wide });
+    try sendHello(alloc, fd, .{ .mode = .attach, .cmd = .none, .cols = sz.cols, .rows = sz.rows, .name = name, .detach_others = detach_others, .readonly = readonly, .copy_on_select = cfg.copy_on_select, .ambiguous_wide = cfg.ambiguous_wide });
 
     var pipefds: [2]c_int = .{ -1, -1 };
     if (pipe(&pipefds) != 0) return error.PipeFailed;
@@ -1594,10 +1595,10 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
     const raw = makeRaw();
     defer if (raw) restoreTermios();
     // Mouse reporting from the outer terminal; restored on every exit path.
-    if (mouse) pty.writeAllRaw(1, "\x1b[?1000h\x1b[?1002h\x1b[?1006h") catch {};
-    defer if (mouse) pty.writeAllRaw(1, "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l") catch {};
+    if (cfg.mouse) pty.writeAllRaw(1, "\x1b[?1000h\x1b[?1002h\x1b[?1006h") catch {};
+    defer if (cfg.mouse) pty.writeAllRaw(1, "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l") catch {};
 
-    var cl = Client{ .alloc = alloc, .name = try alloc.dupe(u8, ""), .prefix_byte = prefix, .mouse = mouse, .base_index = base_index, .theme_light = std.mem.eql(u8, theme, "light") };
+    var cl = Client{ .alloc = alloc, .name = try alloc.dupe(u8, ""), .prefix_byte = cfg.prefix, .mouse = cfg.mouse, .base_index = cfg.base_index, .theme_light = std.mem.eql(u8, cfg.theme, "light"), .binds = cfg.binds };
     defer {
         for (cl.panes.items) |p| { if (p.title.len > 0) alloc.free(p.title); p.grid.deinit(); }
         cl.panes.deinit(alloc);
@@ -2011,6 +2012,39 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                     cl.prefix = false;
                     if (byte == cl.prefix_byte) {
                         try fwd.append(alloc, byte);
+                    } else if (cl.binds[byte]) |ba| {
+                        switch (ba) {
+                            .detach => {
+                                if (fwd.items.len > 0) try sendFrame(alloc, fd, .input, fwd.items);
+                                try sendFrame(alloc, fd, .detach, "");
+                                exit_msg = "";
+                                break :outer;
+                            },
+                            .search => {
+                                cl.search_mode = true;
+                                cl.drawAll() catch {};
+                            },
+                            .command => {
+                                cl.command_mode = true;
+                                cl.command_query.clearRetainingCapacity();
+                                cl.drawAll() catch {};
+                            },
+                            .session_menu => {
+                                cl.openSessionMenu(sock_path, 1, cl.rows) catch {};
+                                cl.drawAll() catch {};
+                            },
+                            .pane_pick => {
+                                cl.pane_pick_mode = true;
+                                cl.drawAll() catch {};
+                            },
+                            .action => |act| {
+                                try actions.append(alloc, @intFromEnum(act));
+                                if (act == .copy_mode) {
+                                    cl.copy_mode = true;
+                                    cl.copy_input = .{};
+                                }
+                            },
+                        }
                     } else switch (byte) {
                         'd' => {
                             if (fwd.items.len > 0) try sendFrame(alloc, fd, .input, fwd.items);

@@ -79,33 +79,41 @@ The client and server rendezvous on a Unix socket:
 
 ## Configuration
 
-Optional config hook: a POSIX sh script executed by the client/argv process
-(server is started first for normal commands). Path precedence:
+Two files under `~/.config/climux/` (or `$XDG_CONFIG_HOME/climux/`):
 
-1. `CLIMUX_CONFIG`
-2. `$XDG_CONFIG_HOME/climux/config`
-3. `$HOME/.config/climux/config`
+1. **`config`** — initial configuration (key=value), managed with `climux config set|get|list|unset`.
+   - `prefix` = `C-<letter>` (default `C-a`)
+   - `shell` = absolute path (default `/bin/bash`; overrides `$SHELL` when set)
+   - `mouse` = `on`|`off` (default `on`)
+   - `copy-on-select` = `on`|`off` (default `off`)
+   - `base-index` = `0`-`99` (default `1`)
+   - `ambiguous-width` = `wide`|`narrow` (default `narrow`)
+   - `theme` = `dark`|`light` (default `dark`)
+   - `bind_<key>` = `<action>` (e.g. `climux config set bind_x kill-pane`)
 
-Example (create sessions on startup):
+2. **`autostart`** — hook script (POSIX sh), run for side effects on climux
+   client/argv invocations (2 s timeout, errors are warnings, never fatal;
+   server never runs it).
+
+Env overrides: `CLIMUX_CONFIG`, `CLIMUX_AUTOSTART`.
+
+Example:
+
+```sh
+# ~/.config/climux/config
+prefix=C-b
+bind_x=kill-pane
+```
 
 ```sh
 #!/bin/sh
+# ~/.config/climux/autostart
 climux session new work
-climux session new dev
 ```
-
-The hook is for side effects. It runs on climux client/argv invocations, has a 2 s
-timeout, and errors are warnings (never fatal).
-
-Known config keys (`climux config set|get|list|unset`):
-
-- `mouse` = `on`|`off` (default `on`) — outer-terminal mouse reporting.
-- `copy-on-select` = `on`|`off` (default `off`) — auto-yank on mouse selection release.
-- `base-index` = `0`-`99` (default `1`) — first window number shown in the status row.
 
 ## Key bindings
 
-Prefix key: `Ctrl-A`.
+Prefix key: `Ctrl-A` (configurable with `prefix=C-<letter>`).
 
 | Key | Action |
 | --- | --- |
@@ -184,7 +192,8 @@ to create a window. The active pane's cwd is shown on the right side. Pane borde
 
 ## Pane shell
 
-Panes run `$SHELL` (fallback `/bin/bash`). Query-waiting shells such as fish
-block until terminal queries are answered, and climux's VT layer does not
-answer them yet, so forwarded input can be swallowed (known risk). A
-nonexistent path makes new panes exit immediately.
+Panes run the configured `shell` (config key) when set; otherwise `$SHELL`
+(fallback `/bin/bash`). Query-waiting shells such as fish block until terminal
+queries are answered, and climux's VT layer does not answer them yet, so
+forwarded input can be swallowed (known risk). A nonexistent path makes new
+panes exit immediately.

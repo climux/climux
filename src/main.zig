@@ -58,8 +58,9 @@ pub fn main(init: std.process.Init) void {
             std.debug.print("climux: unknown argument '{s}'\n", .{items[2]});
             std.process.exit(1);
         }
-        const shell = shellFromEnv(init.environ_map);
         const arena_alloc = init.arena.allocator();
+        const file_cfg = config.read(arena_alloc, init.io, init.environ_map); // values only, no hook
+        const shell = if (!std.mem.eql(u8, file_cfg.shell, "/bin/bash")) file_cfg.shell else shellFromEnv(init.environ_map);
         const sock = pty.socketPath(arena_alloc) catch |e| die(e);
         const state_path = (state_mod.path(arena_alloc, init.environ_map) catch |e| die(e)) orelse "";
         var srv = server_mod.Server{ .alloc = arena_alloc, .shell = shell, .state_path = state_path, .io = init.io };
@@ -140,7 +141,7 @@ fn runAttachLoop(a: *App, name: []const u8, detach_others: bool, readonly: bool)
     var target: []const u8 = name;
     while (true) {
         var switch_to: ?[]u8 = null;
-        const code = try client.runAttach(a.init.io, a.alloc, a.sock_path, target, a.cfg.prefix, a.cfg.mouse, a.cfg.copy_on_select, a.cfg.base_index, detach_others, readonly, a.cfg.ambiguous_wide, a.cfg.theme, &switch_to);
+        const code = try client.runAttach(a.init.io, a.alloc, a.sock_path, target, a.cfg, detach_others, readonly, &switch_to);
         if (switch_to) |s| {
             if (target_owned) |old| a.alloc.free(old);
             target_owned = s;

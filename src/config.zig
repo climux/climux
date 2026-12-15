@@ -1,6 +1,16 @@
-//! Optional user config hook: a POSIX sh script executed once by the client/argv
-//! process for side effects. No key/value parsing. Server never runs it.
+//! Optional user config hook (POSIX sh, side effects) + separate settings file
+//! managed by `climux config set/get/list/unset`. Server never runs the hook.
 const std = @import("std");
+const protocol = @import("protocol.zig");
+
+pub const BindAction = union(enum) {
+    action: protocol.Action,
+    detach,
+    search,
+    command,
+    session_menu,
+    pane_pick,
+};
 
 pub const Config = struct {
     prefix: u8 = 0x01,
@@ -10,13 +20,13 @@ pub const Config = struct {
     base_index: u16 = 1,
     ambiguous_wide: bool = false,
     theme: []const u8 = "dark",
+    binds: [256]?BindAction = [_]?BindAction{null} ** 256,
 };
 
 const prefix_key = "prefix=";
 
-/// Path precedence: CLIMUX_CONFIG -> $XDG_CONFIG_HOME/climux/config ->
-/// $HOME/.config/climux/config; empty values count as unset. Pure given `env`.
-pub fn path(alloc: std.mem.Allocator, env: *const std.process.Environ.Map) !?[]u8 {
+/// Config (settings) path: CLIMUX_CONFIG -> $XDG_CONFIG_HOME/climux/config -> ~/.config/climux/config
+pub fn configPath(alloc: std.mem.Allocator, env: *const std.process.Environ.Map) !?[]u8 {
     if (env.get("CLIMUX_CONFIG")) |p| {
         if (p.len > 0) return try alloc.dupe(u8, p);
     }
@@ -25,6 +35,20 @@ pub fn path(alloc: std.mem.Allocator, env: *const std.process.Environ.Map) !?[]u
     }
     if (env.get("HOME")) |h| {
         if (h.len > 0) return try std.fmt.allocPrint(alloc, "{s}/.config/climux/config", .{h});
+    }
+    return null;
+}
+
+/// Autostart hook path: CLIMUX_AUTOSTART -> $XDG_CONFIG_HOME/climux/autostart -> ~/.config/climux/autostart
+pub fn autostartPath(alloc: std.mem.Allocator, env: *const std.process.Environ.Map) !?[]u8 {
+    if (env.get("CLIMUX_AUTOSTART")) |p| {
+        if (p.len > 0) return try alloc.dupe(u8, p);
+    }
+    if (env.get("XDG_CONFIG_HOME")) |d| {
+        if (d.len > 0) return try std.fmt.allocPrint(alloc, "{s}/climux/autostart", .{d});
+    }
+    if (env.get("HOME")) |h| {
+        if (h.len > 0) return try std.fmt.allocPrint(alloc, "{s}/.config/climux/autostart", .{h});
     }
     return null;
 }
@@ -114,6 +138,41 @@ fn parseBool(v: []const u8) ?bool {
     return null;
 }
 
+fn parseActionName(name: []const u8) ?BindAction {
+    if (std.mem.eql(u8, name, "detach")) return .detach;
+    if (std.mem.eql(u8, name, "search")) return .search;
+    if (std.mem.eql(u8, name, "command")) return .command;
+    if (std.mem.eql(u8, name, "session-menu")) return .session_menu;
+    if (std.mem.eql(u8, name, "pane-pick")) return .pane_pick;
+    const map = .{
+        .{ "split-vertical", protocol.Action.split_vertical },
+        .{ "split-horizontal", protocol.Action.split_horizontal },
+        .{ "focus-left", protocol.Action.focus_left },
+        .{ "focus-down", protocol.Action.focus_down },
+        .{ "focus-up", protocol.Action.focus_up },
+        .{ "focus-right", protocol.Action.focus_right },
+        .{ "new-window", protocol.Action.new_window },
+        .{ "kill-pane", protocol.Action.kill_pane },
+        .{ "kill-window", protocol.Action.kill_window },
+        .{ "next-window", protocol.Action.next_window },
+        .{ "prev-window", protocol.Action.prev_window },
+        .{ "resize-left", protocol.Action.resize_left },
+        .{ "resize-down", protocol.Action.resize_down },
+        .{ "resize-up", protocol.Action.resize_up },
+        .{ "resize-right", protocol.Action.resize_right },
+        .{ "zoom-toggle", protocol.Action.zoom_toggle },
+        .{ "copy-mode", protocol.Action.copy_mode },
+        .{ "layout-next", protocol.Action.layout_next },
+        .{ "toggle-popup", protocol.Action.toggle_popup },
+        .{ "rotate-panes", protocol.Action.rotate_panes },
+    };
+    inline for (map) |e| {
+        if (std.mem.eql(u8, name, e[0])) return .{ .action = e[1] };
+    }
+    if (std.meta.stringToEnum(protocol.Action, name)) |a| return .{ .action = a };
+    return null;
+}
+
 /// Reads known key=value lines; last occurrence wins, unknown ignored. Invalid values keep default.
 pub fn parseOutput(out: []const u8) Config {
     const raw = parseRaw(out);
@@ -139,6 +198,14 @@ pub fn parseOutput(out: []const u8) Config {
     if (raw.theme) |v| {
         if (std.mem.eql(u8, v, "light") or std.mem.eql(u8, v, "dark")) cfg.theme = v;
     }
+    var lines = std.mem.splitScalar(u8, out, '\n');
+    while (lines.next()) |line| {
+        const is_bind = (std.mem.startsWith(u8, line, "bind_") or std.mem.startsWith(u8, line, "bind-"));
+        if (is_bind and line.len >= 7 and line[6] == '=') {
+            const key = line[5];
+            if (parseActionName(line[7..])) |act| cfg.binds[key] = act;
+        }
+    }
     return cfg;
 }
 
@@ -146,40 +213,35 @@ fn warn(comptime fmt: []const u8, args: anytype) void {
     std.debug.print("climux: config: " ++ fmt ++ "\n", args);
 }
 
-/// Run the config file as a side-effect hook once, and read `mouse=` from it.
-/// Hook failure warns and keeps defaults; config is never fatal.
-pub fn load(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map) Config {
-    const found = path(alloc, env) catch return .{};
+/// Read known key=value lines from the config file. No hook execution.
+pub fn read(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map) Config {
+    const found = configPath(alloc, env) catch return .{};
     const cfg_path = found orelse return .{};
     defer alloc.free(cfg_path);
-    std.Io.Dir.cwd().access(io, cfg_path, .{}) catch |e| switch (e) {
-        error.FileNotFound => return .{}, // absent config is normal: silent
+    const content = std.Io.Dir.cwd().readFileAlloc(io, cfg_path, alloc, .limited(1 << 20)) catch return .{};
+    defer alloc.free(content);
+    var cfg = parseOutput(content);
+    const def = Config{};
+    if (cfg.shell.ptr != def.shell.ptr) cfg.shell = alloc.dupe(u8, cfg.shell) catch def.shell;
+    if (cfg.theme.ptr != def.theme.ptr) cfg.theme = alloc.dupe(u8, cfg.theme) catch def.theme;
+    return cfg;
+}
+
+/// Read config values, then run the autostart hook once for side effects.
+/// Hook failure warns and keeps parsed values.
+pub fn load(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map) Config {
+    const cfg = read(alloc, io, env);
+    const found = autostartPath(alloc, env) catch return cfg;
+    const hook_path = found orelse return cfg;
+    defer alloc.free(hook_path);
+    std.Io.Dir.cwd().access(io, hook_path, .{}) catch |e| switch (e) {
+        error.FileNotFound => return cfg, // absent hook is normal
         else => {},
     };
-    var cfg: Config = .{};
-    if (std.Io.Dir.cwd().readFileAlloc(io, cfg_path, alloc, .limited(1 << 20))) |content| {
-        defer alloc.free(content);
-        const raw = parseRaw(content);
-        if (raw.mouse) |v| {
-            if (parseBool(v)) |b| cfg.mouse = b;
-        }
-        if (raw.copy_on_select) |v| {
-            if (parseBool(v)) |b| cfg.copy_on_select = b;
-        }
-        if (raw.base_index) |v| {
-            cfg.base_index = std.fmt.parseInt(u16, v, 10) catch cfg.base_index;
-        }
-        if (raw.ambiguous_width) |v| {
-            if (std.mem.eql(u8, v, "wide")) cfg.ambiguous_wide = true else if (std.mem.eql(u8, v, "narrow")) cfg.ambiguous_wide = false;
-        }
-        if (raw.theme) |v| {
-            if (std.mem.eql(u8, v, "light") or std.mem.eql(u8, v, "dark")) cfg.theme = v;
-        }
-    } else |_| {}
     var child_env = env.clone(alloc) catch return cfg;
     defer child_env.deinit();
     child_env.put("CLIMUX_HOOK", "1") catch return cfg;
-    const argv = [_][]const u8{ "/bin/sh", cfg_path };
+    const argv = [_][]const u8{ "/bin/sh", hook_path };
     const res = std.process.run(alloc, io, .{
         .argv = &argv,
         .environ_map = &child_env,
@@ -250,7 +312,8 @@ fn knownKey(key: []const u8) bool {
         std.mem.eql(u8, key, "copy-on-select") or
         std.mem.eql(u8, key, "base-index") or
         std.mem.eql(u8, key, "ambiguous-width") or
-        std.mem.eql(u8, key, "theme");
+        std.mem.eql(u8, key, "theme") or
+        ((std.mem.startsWith(u8, key, "bind_") or std.mem.startsWith(u8, key, "bind-")) and key.len == 6);
 }
 
 fn validValue(key: []const u8, v: []const u8) bool {
@@ -262,6 +325,7 @@ fn validValue(key: []const u8, v: []const u8) bool {
     }
     if (std.mem.eql(u8, key, "ambiguous-width")) return std.mem.eql(u8, v, "wide") or std.mem.eql(u8, v, "narrow");
     if (std.mem.eql(u8, key, "theme")) return std.mem.eql(u8, v, "dark") or std.mem.eql(u8, v, "light");
+    if ((std.mem.startsWith(u8, key, "bind_") or std.mem.startsWith(u8, key, "bind-")) and key.len == 6) return parseActionName(v) != null;
     return validShell(v) and shellSafe(v);
 }
 
@@ -281,6 +345,8 @@ fn invalidValue(key: []const u8, v: []const u8) void {
         std.debug.print("climux: config: invalid 'ambiguous-width' value '{s}' (expected wide|narrow)\n", .{v});
     } else if (std.mem.eql(u8, key, "theme")) {
         std.debug.print("climux: config: invalid 'theme' value '{s}' (expected dark|light)\n", .{v});
+    } else if (std.mem.startsWith(u8, key, "bind_") or std.mem.startsWith(u8, key, "bind-")) {
+        std.debug.print("climux: config: invalid bind action '{s}' for '{s}'\n", .{ v, key });
     } else {
         std.debug.print("climux: config: invalid 'shell' value '{s}' (absolute path, no whitespace or shell metacharacters)\n", .{v});
     }
@@ -305,7 +371,7 @@ fn editKey(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Environ
             return 1;
         }
     }
-    const found = try path(alloc, env);
+    const found = try configPath(alloc, env);
     const cfg_path = found orelse {
         std.debug.print("climux: config: no config path (set CLIMUX_CONFIG, XDG_CONFIG_HOME or HOME)\n", .{});
         return 1;
@@ -324,15 +390,8 @@ fn editKey(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Environ
     }
     if (old == null and value == null) return 0; // unset on a missing file: no-op
 
-    const edited = try editValue(alloc, if (old) |o| o else "", key, value);
-    defer alloc.free(edited);
-    const content = if (old == null)
-        try std.fmt.allocPrint(alloc, "#!/bin/sh\n{s}", .{edited})
-    else
-        edited;
-    defer {
-        if (old == null) alloc.free(content);
-    }
+    const content = try editValue(alloc, if (old) |o| o else "", key, value);
+    defer alloc.free(content);
     if (old) |o| if (std.mem.eql(u8, o, content)) return 0;
 
     writeFileAtomic(io, cfg_path, content) catch |e| {
@@ -360,6 +419,20 @@ fn show(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Ma
             try out.writeStreamingAll(io, if (cfg.ambiguous_wide) "wide" else "narrow");
         } else if (std.mem.eql(u8, k, "theme")) {
             try out.writeStreamingAll(io, cfg.theme);
+        } else if ((std.mem.startsWith(u8, k, "bind_") or std.mem.startsWith(u8, k, "bind-")) and k.len == 6) {
+            if (cfg.binds[k[5]]) |ba| {
+                const name = switch (ba) {
+                    .action => |a| @tagName(a),
+                    .detach => "detach",
+                    .search => "search",
+                    .command => "command",
+                    .session_menu => "session-menu",
+                    .pane_pick => "pane-pick",
+                };
+                try out.writeStreamingAll(io, name);
+            } else {
+                try out.writeStreamingAll(io, "(none)");
+            }
         } else {
             try out.writeStreamingAll(io, cfg.shell);
         }
@@ -417,35 +490,35 @@ test "path precedence: CLIMUX_CONFIG > XDG > HOME, empty treated as unset" {
     var env = std.process.Environ.Map.init(a);
     defer env.deinit();
 
-    try std.testing.expectEqual(@as(?[]u8, null), try path(a, &env));
+    try std.testing.expectEqual(@as(?[]u8, null), try configPath(a, &env));
 
     try env.put("HOME", "/home/u");
-    const p1 = try path(a, &env);
+    const p1 = try configPath(a, &env);
     defer a.free(p1.?);
     try std.testing.expectEqualStrings("/home/u/.config/climux/config", p1.?);
 
     try env.put("XDG_CONFIG_HOME", "/xdg");
-    const p2 = try path(a, &env);
+    const p2 = try configPath(a, &env);
     defer a.free(p2.?);
     try std.testing.expectEqualStrings("/xdg/climux/config", p2.?);
 
     try env.put("CLIMUX_CONFIG", "/custom/cfg");
-    const p3 = try path(a, &env);
+    const p3 = try configPath(a, &env);
     defer a.free(p3.?);
     try std.testing.expectEqualStrings("/custom/cfg", p3.?);
 
     try env.put("CLIMUX_CONFIG", "");
-    const p4 = try path(a, &env);
+    const p4 = try configPath(a, &env);
     defer a.free(p4.?);
     try std.testing.expectEqualStrings("/xdg/climux/config", p4.?);
 
     try env.put("XDG_CONFIG_HOME", "");
-    const p5 = try path(a, &env);
+    const p5 = try configPath(a, &env);
     defer a.free(p5.?);
     try std.testing.expectEqualStrings("/home/u/.config/climux/config", p5.?);
 
     try env.put("HOME", "");
-    try std.testing.expectEqual(@as(?[]u8, null), try path(a, &env));
+    try std.testing.expectEqual(@as(?[]u8, null), try configPath(a, &env));
 }
 
 test "parseOutput: known keys, last wins, unknown ignored, defaults" {
@@ -473,6 +546,15 @@ test "mouse config: parse and validate" {
     try std.testing.expect(!validValue("mouse", "1"));
 }
 
+test "bind: parsed from file" {
+    const cfg = parseOutput("bind_x=kill-pane\nbind_d=detach\nbind_ =layout-next\n");
+    try std.testing.expect(cfg.binds['x'] != null);
+    try std.testing.expectEqual(protocol.Action.kill_pane, cfg.binds['x'].?.action);
+    try std.testing.expect(cfg.binds['d'] != null);
+    try std.testing.expect(cfg.binds['d'].? == .detach);
+    try std.testing.expectEqual(protocol.Action.layout_next, cfg.binds[' '].?.action);
+}
+
 test "prefix: C-<letter> case-insensitive, invalid rejected" {
     try std.testing.expectEqual(@as(?u8, 0x01), parsePrefix("C-a"));
     try std.testing.expectEqual(@as(?u8, 0x02), parsePrefix("c-B"));
@@ -485,7 +567,7 @@ test "prefix: C-<letter> case-insensitive, invalid rejected" {
     try std.testing.expectEqual(@as(u8, 0x01), parseOutput("prefix=xyz\n").prefix);
 }
 
-test "load: runs config as side-effect hook, returns defaults" {
+test "load: runs autostart hook and reads config file" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -499,34 +581,32 @@ test "load: runs config as side-effect hook, returns defaults" {
     var env = std.process.Environ.Map.init(a);
     defer env.deinit();
 
-    // Hook executes (side effect) but does not configure vars.
+    const hook_path = try std.fmt.allocPrint(a, "{s}/autostart", .{pbuf[0..plen]});
     const cfg_path = try std.fmt.allocPrint(a, "{s}/config", .{pbuf[0..plen]});
-    const marker = try std.fmt.allocPrint(a, "{s}/config.ran", .{pbuf[0..plen]});
-    const script = try std.fmt.allocPrint(a, "#!/bin/sh\n: > \"{s}\"\nprefix=C-b\n", .{marker});
-    try tmp.dir.writeFile(io, .{ .sub_path = "config", .data = script });
+    const marker = try std.fmt.allocPrint(a, "{s}/hook.ran", .{pbuf[0..plen]});
+    try tmp.dir.writeFile(io, .{ .sub_path = "autostart", .data = try std.fmt.allocPrint(a, "#!/bin/sh\n: > \"{s}\"\n", .{marker}) });
+    try tmp.dir.writeFile(io, .{ .sub_path = "config", .data = "prefix=C-b\nshell=/bin/zsh\n" });
+    try env.put("CLIMUX_AUTOSTART", hook_path);
     try env.put("CLIMUX_CONFIG", cfg_path);
     const cfg = load(a, io, &env);
-    try std.testing.expectEqual(@as(u8, 0x01), cfg.prefix);
-    try std.testing.expectEqualStrings("/bin/bash", cfg.shell);
-    _ = try tmp.dir.statFile(io, "config.ran", .{});
+    try std.testing.expectEqual(@as(u8, 0x02), cfg.prefix);
+    try std.testing.expectEqualStrings("/bin/zsh", cfg.shell);
+    _ = try tmp.dir.statFile(io, "hook.ran", .{});
 
     try tmp.dir.writeFile(io, .{ .sub_path = "bad", .data = "if\n" });
-    try env.put("CLIMUX_CONFIG", try std.fmt.allocPrint(a, "{s}/bad", .{pbuf[0..plen]}));
+    try env.put("CLIMUX_AUTOSTART", try std.fmt.allocPrint(a, "{s}/bad", .{pbuf[0..plen]}));
     const bad = load(a, io, &env);
-    try std.testing.expectEqual(@as(u8, 0x01), bad.prefix);
+    try std.testing.expectEqual(@as(u8, 0x02), bad.prefix); // config still read
 
-    try env.put("CLIMUX_CONFIG", try std.fmt.allocPrint(a, "{s}/nope", .{pbuf[0..plen]}));
+    try env.put("CLIMUX_AUTOSTART", try std.fmt.allocPrint(a, "{s}/nope", .{pbuf[0..plen]}));
     const missing = load(a, io, &env);
-    try std.testing.expectEqual(@as(u8, 0x01), missing.prefix);
+    try std.testing.expectEqual(@as(u8, 0x02), missing.prefix); // no hook, config still read
 
-    // Timeout (2 s) kills the hook: defaults + one warning, never fatal. Adding ~2 s.
-    try tmp.dir.writeFile(io, .{ .sub_path = "slow", .data =
-        \\#!/bin/sh
-        \\sleep 5
-    });
-    try env.put("CLIMUX_CONFIG", try std.fmt.allocPrint(a, "{s}/slow", .{pbuf[0..plen]}));
+    // Timeout (2 s) kills the hook: config still returned. Adding ~2 s.
+    try tmp.dir.writeFile(io, .{ .sub_path = "slow", .data = "#!/bin/sh\nsleep 5\n" });
+    try env.put("CLIMUX_AUTOSTART", try std.fmt.allocPrint(a, "{s}/slow", .{pbuf[0..plen]}));
     const slow = load(a, io, &env);
-    try std.testing.expectEqual(@as(u8, 0x01), slow.prefix);
+    try std.testing.expectEqual(@as(u8, 0x02), slow.prefix);
 }
 
 fn captureRun(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, tmp: *std.testing.TmpDir, args: []const []const u8) ![]u8 {
@@ -575,7 +655,7 @@ test "editValue: empty content and missing trailing newline" {
     try std.testing.expectEqualStrings("", none);
 }
 
-test "editValue output is written; load runs hook and returns defaults" {
+test "editValue output is written; read() reads settings" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -592,17 +672,17 @@ test "editValue output is written; load runs hook and returns defaults" {
         .{ .key = "prefix", .value = "C-b" },
         .{ .key = "shell", .value = "/bin/sh" },
     };
-    var content: []const u8 = "#!/bin/sh\n";
+    var content: []const u8 = "";
     for (cases) |c| content = try editValue(a, content, c.key, c.value);
-    try tmp.dir.writeFile(io, .{ .sub_path = "config", .data = content });
-    try env.put("CLIMUX_CONFIG", try std.fmt.allocPrint(a, "{s}/config", .{pbuf[0..plen]}));
+    try tmp.dir.writeFile(io, .{ .sub_path = "settings", .data = content });
+    try env.put("CLIMUX_CONFIG", try std.fmt.allocPrint(a, "{s}/settings", .{pbuf[0..plen]}));
 
-    const cfg = load(a, io, &env);
-    try std.testing.expectEqual(@as(u8, 0x01), cfg.prefix);
-    try std.testing.expectEqualStrings("/bin/bash", cfg.shell);
+    const cfg = read(a, io, &env);
+    try std.testing.expectEqual(@as(u8, 0x02), cfg.prefix);
+    try std.testing.expectEqualStrings("/bin/sh", cfg.shell);
 }
 
-test "load: hook runs but values are not read" {
+test "read: reads shell and prefix from settings file" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -614,14 +694,15 @@ test "load: hook runs but values are not read" {
     const plen = try tmp.dir.realPath(io, &pbuf);
     var env = std.process.Environ.Map.init(a);
     defer env.deinit();
-    try env.put("CLIMUX_CONFIG", try std.fmt.allocPrint(a, "{s}/config", .{pbuf[0..plen]}));
+    try env.put("CLIMUX_CONFIG", try std.fmt.allocPrint(a, "{s}/settings", .{pbuf[0..plen]}));
 
-    try tmp.dir.writeFile(io, .{ .sub_path = "config", .data = "#!/bin/sh\nshell=/bin/sh\n" });
-    const cfg = load(a, io, &env);
-    try std.testing.expectEqualStrings("/bin/bash", cfg.shell);
+    try tmp.dir.writeFile(io, .{ .sub_path = "settings", .data = "shell=/bin/sh\nprefix=C-b\n" });
+    const cfg = read(a, io, &env);
+    try std.testing.expectEqualStrings("/bin/sh", cfg.shell);
+    try std.testing.expectEqual(@as(u8, 0x02), cfg.prefix);
 }
 
-test "runCommand: set/unset edit file; get/list return defaults" {
+test "runCommand: set/unset edit settings; get/list reflect values" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -633,35 +714,34 @@ test "runCommand: set/unset edit file; get/list return defaults" {
     const plen = try tmp.dir.realPath(io, &pbuf);
     var env = std.process.Environ.Map.init(a);
     defer env.deinit();
-    try env.put("CLIMUX_CONFIG", try std.fmt.allocPrint(a, "{s}/config", .{pbuf[0..plen]}));
+    try env.put("CLIMUX_CONFIG", try std.fmt.allocPrint(a, "{s}/settings", .{pbuf[0..plen]}));
 
-    // Missing file: set creates it starting with the shebang.
+    // Missing file: set creates plain settings file.
     try std.testing.expectEqual(@as(u8, 0), try runCommand(a, io, &env, &.{ "set", "prefix", "C-b" }));
-    const first = try tmp.dir.readFileAlloc(io, "config", a, .limited(1 << 20));
-    try std.testing.expectEqualStrings("#!/bin/sh\nprefix=C-b\n", first);
+    const first = try tmp.dir.readFileAlloc(io, "settings", a, .limited(1 << 20));
+    try std.testing.expectEqualStrings("prefix=C-b\n", first);
 
     // Set twice: exactly one line remains.
     try std.testing.expectEqual(@as(u8, 0), try runCommand(a, io, &env, &.{ "set", "prefix", "C-c" }));
-    const twice = try tmp.dir.readFileAlloc(io, "config", a, .limited(1 << 20));
-    try std.testing.expectEqualStrings("#!/bin/sh\nprefix=C-c\n", twice);
+    const twice = try tmp.dir.readFileAlloc(io, "settings", a, .limited(1 << 20));
+    try std.testing.expectEqualStrings("prefix=C-c\n", twice);
 
-    // Config is a side-effect hook now; get/list do not read file values.
     const got = try captureRun(a, io, &env, &tmp, &.{ "get", "prefix" });
-    try std.testing.expectEqualStrings("C-a\n", got);
+    try std.testing.expectEqualStrings("C-c\n", got);
     const listed = try captureRun(a, io, &env, &tmp, &.{ "list" });
-    try std.testing.expectEqualStrings("prefix=C-a\nshell=/bin/bash\nmouse=on\ncopy-on-select=off\nbase-index=1\nambiguous-width=narrow\ntheme=dark\n", listed);
+    try std.testing.expect(std.mem.startsWith(u8, listed, "prefix=C-c\nshell=/bin/bash\n"));
 
     // Unset removes the line; unset on a missing file is a no-op success.
     try std.testing.expectEqual(@as(u8, 0), try runCommand(a, io, &env, &.{ "unset", "prefix" }));
-    const unset = try tmp.dir.readFileAlloc(io, "config", a, .limited(1 << 20));
-    try std.testing.expectEqualStrings("#!/bin/sh\n", unset);
+    const unset = try tmp.dir.readFileAlloc(io, "settings", a, .limited(1 << 20));
+    try std.testing.expectEqualStrings("", unset);
 
     try env.put("CLIMUX_CONFIG", try std.fmt.allocPrint(a, "{s}/absent", .{pbuf[0..plen]}));
     try std.testing.expectEqual(@as(u8, 0), try runCommand(a, io, &env, &.{ "unset", "shell" }));
     try std.testing.expectError(error.FileNotFound, tmp.dir.readFileAlloc(io, "absent", a, .limited(1 << 20)));
 }
 
-test "runCommand: get/list return defaults (hook, no file parsing)" {
+test "runCommand: get/list read settings values" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -673,16 +753,13 @@ test "runCommand: get/list return defaults (hook, no file parsing)" {
     const plen = try tmp.dir.realPath(io, &pbuf);
     var env = std.process.Environ.Map.init(a);
     defer env.deinit();
-    try env.put("CLIMUX_CONFIG", try std.fmt.allocPrint(a, "{s}/config", .{pbuf[0..plen]}));
-    try tmp.dir.writeFile(io, .{ .sub_path = "config", .data =
-        \\#!/bin/sh
-        \\prefix=C-z
-    });
+    try env.put("CLIMUX_CONFIG", try std.fmt.allocPrint(a, "{s}/settings", .{pbuf[0..plen]}));
+    try tmp.dir.writeFile(io, .{ .sub_path = "settings", .data = "prefix=C-z\n" });
 
     const prefix = try captureRun(a, io, &env, &tmp, &.{ "get", "prefix" });
-    try std.testing.expectEqualStrings("C-a\n", prefix);
+    try std.testing.expectEqualStrings("C-z\n", prefix);
     const listed = try captureRun(a, io, &env, &tmp, &.{ "list" });
-    try std.testing.expectEqualStrings("prefix=C-a\nshell=/bin/bash\nmouse=on\ncopy-on-select=off\nbase-index=1\nambiguous-width=narrow\ntheme=dark\n", listed);
+    try std.testing.expect(std.mem.startsWith(u8, listed, "prefix=C-z\nshell=/bin/bash\n"));
 }
 
 test "runCommand: invalid values, unknown keys and argument errors leave the file unchanged" {
@@ -697,10 +774,10 @@ test "runCommand: invalid values, unknown keys and argument errors leave the fil
     const plen = try tmp.dir.realPath(io, &pbuf);
     var env = std.process.Environ.Map.init(a);
     defer env.deinit();
-    try env.put("CLIMUX_CONFIG", try std.fmt.allocPrint(a, "{s}/config", .{pbuf[0..plen]}));
+    try env.put("CLIMUX_CONFIG", try std.fmt.allocPrint(a, "{s}/settings", .{pbuf[0..plen]}));
 
-    const before = "#!/bin/sh\nprefix=C-b\n";
-    try tmp.dir.writeFile(io, .{ .sub_path = "config", .data = before });
+    const before = "prefix=C-b\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "settings", .data = before });
 
     const bad_args = [_][]const []const u8{
         &.{ "set", "prefix", "xyz" },
@@ -714,21 +791,21 @@ test "runCommand: invalid values, unknown keys and argument errors leave the fil
     };
     for (bad_args) |args| {
         try std.testing.expectEqual(@as(u8, 1), try runCommand(a, io, &env, args));
-        const now = try tmp.dir.readFileAlloc(io, "config", a, .limited(1 << 20));
+        const now = try tmp.dir.readFileAlloc(io, "settings", a, .limited(1 << 20));
         try std.testing.expectEqualStrings(before, now);
     }
 
     // Read-only dir: the atomic write fails and the old content survives (root bypasses the mode).
     if (std.c.geteuid() != 0) {
         try tmp.dir.createDir(io, "ro", .fromMode(0o700));
-        try tmp.dir.writeFile(io, .{ .sub_path = "ro/config", .data = before });
+        try tmp.dir.writeFile(io, .{ .sub_path = "ro/settings", .data = before });
         var ro = try tmp.dir.openDir(io, "ro", .{});
         defer ro.close(io);
         try ro.setPermissions(io, .fromMode(0o500));
         defer ro.setPermissions(io, .fromMode(0o700)) catch {};
-        try env.put("CLIMUX_CONFIG", try std.fmt.allocPrint(a, "{s}/ro/config", .{pbuf[0..plen]}));
+        try env.put("CLIMUX_CONFIG", try std.fmt.allocPrint(a, "{s}/ro/settings", .{pbuf[0..plen]}));
         try std.testing.expectEqual(@as(u8, 1), try runCommand(a, io, &env, &.{ "set", "prefix", "C-c" }));
-        const after = try tmp.dir.readFileAlloc(io, "ro/config", a, .limited(1 << 20));
+        const after = try tmp.dir.readFileAlloc(io, "ro/settings", a, .limited(1 << 20));
         try std.testing.expectEqualStrings(before, after);
     }
 }
@@ -745,9 +822,9 @@ test "runCommand: invalid value prints the documented message" {
     const plen = try tmp.dir.realPath(io, &pbuf);
     var env = std.process.Environ.Map.init(a);
     defer env.deinit();
-    try env.put("CLIMUX_CONFIG", try std.fmt.allocPrint(a, "{s}/config", .{pbuf[0..plen]}));
-    const before = "#!/bin/sh\nprefix=C-b\n";
-    try tmp.dir.writeFile(io, .{ .sub_path = "config", .data = before });
+    try env.put("CLIMUX_CONFIG", try std.fmt.allocPrint(a, "{s}/settings", .{pbuf[0..plen]}));
+    const before = "prefix=C-b\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "settings", .data = before });
 
     // std.debug.print writes fd 2: point fd 2 at a temp file to capture the message.
     const err_file = try tmp.dir.createFile(io, "stderr", .{});
@@ -765,7 +842,7 @@ test "runCommand: invalid value prints the documented message" {
     try std.testing.expectEqual(@as(u8, 1), code);
     const msg = try tmp.dir.readFileAlloc(io, "stderr", a, .limited(1 << 20));
     try std.testing.expectEqualStrings("climux: config: invalid 'prefix' value 'xyz' (expected C-<letter>)\n", msg);
-    try std.testing.expectEqualStrings(before, try tmp.dir.readFileAlloc(io, "config", a, .limited(1 << 20)));
+    try std.testing.expectEqualStrings(before, try tmp.dir.readFileAlloc(io, "settings", a, .limited(1 << 20)));
 }
 
 test "runCommand: no path in env: set fails, get/list print defaults" {
