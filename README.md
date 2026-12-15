@@ -20,7 +20,7 @@ curl -fsSL https://raw.githubusercontent.com/climux/climux/master/install.sh | s
 
 Installs the latest release binary to `$HOME/.local/bin` (`INSTALL_DIR`
 overrides). Supported release targets: `x86_64-linux-musl`,
-`aarch64-linux-musl`, `x86_64-macos`, `aarch64-macos`.
+`aarch64-linux-musl`.
 
 ## Build & test
 
@@ -137,6 +137,7 @@ active.
 | `Home` / `g` | oldest retained line |
 | `End` / `G` | live bottom |
 | `v` | start, extend or clear a character-wise selection |
+| `V` | start, extend or clear a line-wise selection |
 | `y` | yank the selection to the system clipboard and exit |
 | `q`, `Esc` | exit copy mode |
 

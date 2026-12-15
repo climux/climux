@@ -47,6 +47,7 @@ const Copy = struct {
     offset: usize, // lines back from live (0 = live)
     cursor: Pos,
     anchor: ?Pos = null,
+    linewise: bool = false,
 };
 const Session = struct {
     name: []u8,
@@ -167,7 +168,7 @@ fn moveCopyCursor(cp: *Copy, g: *vt.Grid, up: bool) void {
 
 /// Selection bounding box (anchor..cursor, inclusive) mapped to copy-viewport
 /// coords, clamped to the grid. Rows/cols are viewport indices.
-fn selectionRect(g: *vt.Grid, anchor: Pos, cursor: Pos, off: usize) SelRect {
+fn selectionRect(g: *vt.Grid, anchor: Pos, cursor: Pos, off: usize, linewise: bool) SelRect {
     const hlen: usize = if (g.history) |h| h.len else 0;
     const top_id: usize = hlen - @min(off, hlen);
     var al = anchor.line;
@@ -187,6 +188,10 @@ fn selectionRect(g: *vt.Grid, anchor: Pos, cursor: Pos, off: usize) SelRect {
     var x1 = bc;
     if (x1 >= g.cols) x1 = g.cols - 1;
     if (x1 < x0) x1 = x0;
+    if (linewise) {
+        x0 = 0;
+        x1 = if (g.cols > 0) g.cols - 1 else 0;
+    }
     return .{ .x0 = x0, .x1 = x1, .y0 = y0, .y1 = y1 };
 }
 
@@ -439,7 +444,7 @@ pub const Server = struct {    alloc: std.mem.Allocator,
                         const click_focus = off == 0 and cp.anchor != null and posEq(cp.anchor.?, cp.cursor);
                         if (!click_focus) {
                             const vp = viewportPos(g, cp.cursor, off);
-                            const rect = selectionRect(g, cp.anchor orelse cp.cursor, cp.cursor, off);
+                            const rect = selectionRect(g, cp.anchor orelse cp.cursor, cp.cursor, off, cp.linewise);
                             copy_view = .{
                                 .cursor_row = @intCast(vp.row),
                                 .cursor_col = @intCast(vp.col),
@@ -645,14 +650,18 @@ pub const Server = struct {    alloc: std.mem.Allocator,
                 moveCopyCursor(cp, g, act == .copy_up);
                 s.sendSnapshot(sess) catch {};
             },
-            .copy_toggle => {
+            .copy_toggle, .copy_toggle_line => {
                 const cp = if (sess.copy) |*cp| cp else return;
+                const want_line = act == .copy_toggle_line;
                 if (cp.anchor == null) {
                     cp.anchor = cp.cursor;
-                } else if (posEq(cp.anchor.?, cp.cursor)) {
+                    cp.linewise = want_line;
+                } else if (posEq(cp.anchor.?, cp.cursor) and cp.linewise == want_line) {
                     cp.anchor = null;
+                    cp.linewise = false;
                 } else {
                     cp.anchor = cp.cursor;
+                    cp.linewise = want_line;
                 }
                 s.sendSnapshot(sess) catch {};
             },
@@ -670,7 +679,7 @@ pub const Server = struct {    alloc: std.mem.Allocator,
                 };
                 const g = pane.grid;
                 const off: usize = cp.offset;
-                const rect = selectionRect(g, cp.anchor.?, cp.cursor, off);
+                const rect = selectionRect(g, cp.anchor.?, cp.cursor, off, cp.linewise);
                 const text = vt.selectionText(g, rect.x0, rect.x1, rect.y0, rect.y1, off) catch return;
                 for (s.clients.items) |cl| {
                     if (!attachedTo(cl, sess)) continue;
@@ -812,6 +821,7 @@ pub const Server = struct {    alloc: std.mem.Allocator,
                 } else if (sess.copy) |*cp| {
                     cp.cursor = pos;
                     cp.anchor = pos;
+                    cp.linewise = false;
                 }
                 if (dbl) {
                     if (sess.copy) |*cp| {
@@ -826,6 +836,7 @@ pub const Server = struct {    alloc: std.mem.Allocator,
                 if (sess.copy) |*cp| {
                     if (cp.pane == pane.id) {
                         cp.cursor = cellPos(g, cp.offset, vp.row, vp.col);
+                        cp.linewise = false;
                         try s.sendSnapshot(sess);
                     }
                 }
