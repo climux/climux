@@ -1769,6 +1769,10 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                             cl.command_query.clearRetainingCapacity();
                             cl.drawAll() catch {};
                         },
+                        's' => {
+                            cl.openSessionMenu(sock_path, 1, cl.rows) catch {};
+                            cl.drawAll() catch {};
+                        },
                         else => try fwd.append(alloc, byte),
                     }
                 } else if (byte == cl.prefix_byte) {

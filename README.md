@@ -112,6 +112,7 @@ Prefix key: `Ctrl-A`.
 | `Ctrl-A H/J/K/L` | resize pane left/down/up/right |
 | `Ctrl-A c` | new window |
 | `Ctrl-A n` / `Ctrl-A p` | next / previous window |
+| `Ctrl-A s` | session selector |
 | `Ctrl-A x` | kill pane |
 | `Ctrl-A z` | zoom active pane (toggle full window) |
 | `Ctrl-A [` | enter copy mode (scrollback; `q`/Esc exits) |
