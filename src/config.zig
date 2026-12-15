@@ -22,7 +22,9 @@ pub const Config = struct {
     base_index: u16 = 1,
     ambiguous_wide: bool = false,
     theme: []const u8 = "dark",
-    binds: [256]?BindAction = [_]?BindAction{null} ** 256,
+    binds: [256]?BindAction = [_]?BindAction{null} ** 256, // prefix table
+    root_binds: [256]?BindAction = [_]?BindAction{null} ** 256, // root table (-n)
+    copy_binds: [256]?BindAction = [_]?BindAction{null} ** 256, // copy-mode table
     env: []const EnvEntry = &.{},
 };
 
@@ -180,42 +182,236 @@ fn isNoneAction(name: []const u8) bool {
     return std.mem.eql(u8, name, "none") or std.mem.eql(u8, name, "unbind");
 }
 
-/// Reads known key=value lines; last occurrence wins, unknown ignored. Invalid values keep default.
-pub fn parseOutput(out: []const u8) Config {
-    const raw = parseRaw(out);
-    var cfg = Config{};
-    if (raw.prefix) |v| {
+/// Parse a key token for bind-key: single byte, or C-x / M-x / C-space.
+fn parseKeyToken(tok: []const u8) ?u8 {
+    if (tok.len == 1) return tok[0];
+    if (parsePrefix(tok)) |b| return b;
+    if (std.ascii.eqlIgnoreCase(tok, "Space")) return ' ';
+    if (std.ascii.eqlIgnoreCase(tok, "BSpace") or std.ascii.eqlIgnoreCase(tok, "BSpace")) return 0x7f;
+    return null;
+}
+
+const Table = enum { prefix, root, copy_mode };
+
+fn parseTableName(name: []const u8) ?Table {
+    if (std.mem.eql(u8, name, "prefix")) return .prefix;
+    if (std.mem.eql(u8, name, "root")) return .root;
+    if (std.mem.eql(u8, name, "copy-mode") or std.mem.eql(u8, name, "copy-mode-vi") or std.mem.eql(u8, name, "copy")) return .copy_mode;
+    return null;
+}
+
+fn bindTable(cfg: *Config, table: Table) *[256]?BindAction {
+    return switch (table) {
+        .prefix => &cfg.binds,
+        .root => &cfg.root_binds,
+        .copy_mode => &cfg.copy_binds,
+    };
+}
+fn bindTableConst(cfg: *const Config, table: Table) *const [256]?BindAction {
+    return switch (table) {
+        .prefix => &cfg.binds,
+        .root => &cfg.root_binds,
+        .copy_mode => &cfg.copy_binds,
+    };
+}
+
+fn splitTokens(line: []const u8, out: *[16][]const u8) usize {
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < line.len and n < out.len) {
+        while (i < line.len and (line[i] == ' ' or line[i] == '\t')) i += 1;
+        if (i >= line.len) break;
+        if (line[i] == '"' or line[i] == '\'') {
+            const q = line[i];
+            i += 1;
+            const start = i;
+            while (i < line.len and line[i] != q) i += 1;
+            out[n] = line[start..i];
+            n += 1;
+            if (i < line.len) i += 1;
+        } else {
+            const start = i;
+            while (i < line.len and line[i] != ' ' and line[i] != '\t') i += 1;
+            out[n] = line[start..i];
+            n += 1;
+        }
+    }
+    return n;
+}
+
+fn applyBindArgs(cfg: *Config, toks: []const []const u8, unbind: bool) void {
+    var table: Table = .prefix;
+    var i: usize = 0;
+    while (i < toks.len) : (i += 1) {
+        const t = toks[i];
+        if (std.mem.eql(u8, t, "-n")) {
+            table = .root;
+            continue;
+        }
+        if (std.mem.eql(u8, t, "-T") or std.mem.eql(u8, t, "-t")) {
+            i += 1;
+            if (i >= toks.len) return;
+            table = parseTableName(toks[i]) orelse return;
+            continue;
+        }
+        if (t.len > 0 and t[0] == '-') continue; // ignore unknown flags (-r etc)
+        // t is the key
+        const key = parseKeyToken(t) orelse return;
+        const bt = bindTable(cfg, table);
+        if (unbind) {
+            bt[key] = null;
+            return;
+        }
+        i += 1;
+        if (i >= toks.len) return;
+        const action_name = toks[i];
+        if (isNoneAction(action_name)) {
+            bt[key] = null;
+        } else if (parseActionName(action_name)) |act| {
+            bt[key] = act;
+        }
+        return;
+    }
+}
+
+fn applySetEnv(cfg: *Config, alloc: std.mem.Allocator, toks: []const []const u8, unset: bool) void {
+    var i: usize = 0;
+    var do_unset = unset;
+    while (i < toks.len and toks[i].len > 0 and toks[i][0] == '-') {
+        if (std.mem.indexOfScalar(u8, toks[i], 'u') != null) do_unset = true;
+        i += 1;
+    }
+    if (i >= toks.len) return;
+    const name = toks[i];
+    if (!isEnvName(name)) return;
+    i += 1;
+    const value: ?[]const u8 = if (do_unset or i >= toks.len) null else toks[i];
+    setEnvEntry(cfg, alloc, name, value);
+}
+
+fn setEnvEntry(cfg: *Config, alloc: std.mem.Allocator, name: []const u8, value: ?[]const u8) void {
+    var list = std.ArrayList(EnvEntry).empty;
+    for (cfg.env) |e| list.append(alloc, e) catch return;
+    if (value) |v| {
+        var replaced = false;
+        for (list.items) |*e| {
+            if (std.mem.eql(u8, e.name, name)) {
+                e.* = .{ .name = name, .value = alloc.dupe(u8, v) catch v };
+                replaced = true;
+                break;
+            }
+        }
+        if (!replaced) list.append(alloc, .{ .name = alloc.dupe(u8, name) catch name, .value = alloc.dupe(u8, v) catch v }) catch {};
+    } else {
+        var i: usize = 0;
+        while (i < list.items.len) {
+            if (std.mem.eql(u8, list.items[i].name, name)) {
+                _ = list.swapRemove(i);
+            } else i += 1;
+        }
+    }
+    const old = cfg.env;
+    cfg.env = list.toOwnedSlice(alloc) catch {
+        list.deinit(alloc);
+        return;
+    };
+    if (old.len > 0) alloc.free(old);
+}
+
+fn applyCommandLine(cfg: *Config, alloc: std.mem.Allocator, line: []const u8) void {
+    var toks_buf: [16][]const u8 = undefined;
+    const n = splitTokens(line, &toks_buf);
+    if (n == 0) return;
+    const toks = toks_buf[0..n];
+    const cmd = toks[0];
+    if (std.mem.eql(u8, cmd, "bind-key") or std.mem.eql(u8, cmd, "bind")) {
+        applyBindArgs(cfg, toks[1..], false);
+    } else if (std.mem.eql(u8, cmd, "unbind-key") or std.mem.eql(u8, cmd, "unbind")) {
+        applyBindArgs(cfg, toks[1..], true);
+    } else if (std.mem.eql(u8, cmd, "set-environment") or std.mem.eql(u8, cmd, "setenv")) {
+        applySetEnv(cfg, alloc, toks[1..], false);
+    } else if (std.mem.eql(u8, cmd, "set-option") or std.mem.eql(u8, cmd, "set") or std.mem.eql(u8, cmd, "setw") or std.mem.eql(u8, cmd, "set-window-option")) {
+        // minimal: accept `set -g key value` / `set -g key=value`
+        var i: usize = 1;
+        while (i < toks.len and toks[i].len > 0 and toks[i][0] == '-') i += 1;
+        if (i >= toks.len) return;
+        const kv = toks[i];
+        if (std.mem.indexOfScalar(u8, kv, '=')) |eq| {
+            applyKv(cfg, kv[0..eq], kv[eq + 1 ..]);
+        } else if (i + 1 < toks.len) {
+            applyKv(cfg, kv, toks[i + 1]);
+        }
+    } else if (std.mem.eql(u8, cmd, "source-file") or std.mem.eql(u8, cmd, "source")) {
+        // handled during merge/load; ignore here
+    }
+}
+
+fn applyKv(cfg: *Config, key: []const u8, v: []const u8) void {
+    if (std.mem.eql(u8, key, "prefix")) {
         if (parsePrefix(v)) |b| cfg.prefix = b;
-    }
-    if (raw.shell) |v| {
+    } else if (std.mem.eql(u8, key, "shell")) {
         if (validShell(v)) cfg.shell = v;
-    }
-    if (raw.mouse) |v| {
+    } else if (std.mem.eql(u8, key, "mouse")) {
         if (parseBool(v)) |b| cfg.mouse = b;
-    }
-    if (raw.copy_on_select) |v| {
+    } else if (std.mem.eql(u8, key, "copy-on-select")) {
         if (parseBool(v)) |b| cfg.copy_on_select = b;
-    }
-    if (raw.base_index) |v| {
+    } else if (std.mem.eql(u8, key, "base-index")) {
         cfg.base_index = std.fmt.parseInt(u16, v, 10) catch cfg.base_index;
-    }
-    if (raw.ambiguous_width) |v| {
+    } else if (std.mem.eql(u8, key, "ambiguous-width")) {
         if (std.mem.eql(u8, v, "wide")) cfg.ambiguous_wide = true else if (std.mem.eql(u8, v, "narrow")) cfg.ambiguous_wide = false;
-    }
-    if (raw.theme) |v| {
+    } else if (std.mem.eql(u8, key, "theme")) {
         if (std.mem.eql(u8, v, "light") or std.mem.eql(u8, v, "dark")) cfg.theme = v;
     }
+}
+
+/// Reads known key=value lines; last occurrence wins, unknown ignored. Invalid values keep default.
+pub fn parseOutput(out: []const u8) Config {
+    var cfg = Config{};
     var lines = std.mem.splitScalar(u8, out, '\n');
     while (lines.next()) |line| {
-        const is_bind = (std.mem.startsWith(u8, line, "bind_") or std.mem.startsWith(u8, line, "bind-"));
-        if (is_bind and line.len >= 7 and line[6] == '=') {
-            const key = line[5];
-            const v = line[7..];
-            if (isNoneAction(v)) {
-                cfg.binds[key] = null;
-            } else if (parseActionName(v)) |act| {
-                cfg.binds[key] = act;
+        if (line.len == 0 or line[0] == '#') continue;
+        // tmux-style command lines
+        if (std.mem.startsWith(u8, line, "bind-key ") or std.mem.startsWith(u8, line, "bind ") or
+            std.mem.startsWith(u8, line, "unbind-key ") or std.mem.startsWith(u8, line, "unbind ") or
+            std.mem.startsWith(u8, line, "set-environment ") or std.mem.startsWith(u8, line, "setenv ") or
+            std.mem.startsWith(u8, line, "set-option ") or std.mem.startsWith(u8, line, "set ") or
+            std.mem.startsWith(u8, line, "setw ") or std.mem.startsWith(u8, line, "set-window-option "))
+        {
+            // env lines handled by parseOutputAlloc; others are alloc-free.
+            if (!(std.mem.startsWith(u8, line, "set-environment ") or std.mem.startsWith(u8, line, "setenv "))) {
+                applyCommandLine(&cfg, std.heap.page_allocator, line);
             }
+            continue;
+        }
+        if (std.mem.startsWith(u8, line, "source-file ") or std.mem.startsWith(u8, line, "source ")) continue; // merged earlier
+        if (std.mem.indexOfScalar(u8, line, '=')) |eq| {
+            const k = line[0..eq];
+            const v = line[eq + 1 ..];
+            if (isBindKey(k)) {
+                const table: Table = if (std.mem.startsWith(u8, k, "bindn")) .root else if (std.mem.startsWith(u8, k, "bindc")) .copy_mode else .prefix;
+                const bt = bindTable(&cfg, table);
+                const kb = bindKeyByte(k);
+                if (isNoneAction(v)) bt[kb] = null else if (parseActionName(v)) |act| bt[kb] = act;
+                continue;
+            }
+            if (v.len == 0) continue;
+            applyKv(&cfg, k, v);
+        }
+    }
+    return cfg;
+}
+
+pub fn parseOutputAlloc(alloc: std.mem.Allocator, out: []const u8) Config {
+    var cfg = parseOutput(out);
+    // second pass for env commands needing allocator
+    var lines = std.mem.splitScalar(u8, out, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.startsWith(u8, line, "set-environment ") or std.mem.startsWith(u8, line, "setenv ")) {
+            var toks_buf: [16][]const u8 = undefined;
+            const n = splitTokens(line, &toks_buf);
+            if (n > 0) applySetEnv(&cfg, alloc, toks_buf[1..n], false);
+        } else if (std.mem.startsWith(u8, line, "env_")) {
+            // already parsed by parseEnvEntries in read(); ignore
         }
     }
     return cfg;
@@ -298,11 +494,15 @@ pub fn read(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Enviro
     defer alloc.free(content);
     const merged = mergedContent(alloc, io, content, 4);
     defer alloc.free(merged);
-    var cfg = parseOutput(merged);
+    var cfg = parseOutputAlloc(alloc, merged);
     const def = Config{};
     if (cfg.shell.ptr != def.shell.ptr) cfg.shell = alloc.dupe(u8, cfg.shell) catch def.shell;
     if (cfg.theme.ptr != def.theme.ptr) cfg.theme = alloc.dupe(u8, cfg.theme) catch def.theme;
-    cfg.env = parseEnvEntries(alloc, merged);
+    const env_entries = parseEnvEntries(alloc, merged);
+    if (env_entries.len > 0) {
+        if (cfg.env.len > 0) alloc.free(cfg.env);
+        cfg.env = env_entries; // env_ lines override/extend
+    }
     return cfg;
 }
 
@@ -393,6 +593,23 @@ fn isEnvKey(key: []const u8) bool {
     return true;
 }
 
+fn isBindKey(key: []const u8) bool {
+    return ((std.mem.startsWith(u8, key, "bind_") or std.mem.startsWith(u8, key, "bind-")) and key.len == 6) or
+        ((std.mem.startsWith(u8, key, "bindn_") or std.mem.startsWith(u8, key, "bindn-")) and key.len == 7) or
+        ((std.mem.startsWith(u8, key, "bindc_") or std.mem.startsWith(u8, key, "bindc-")) and key.len == 7);
+}
+
+fn bindKeyByte(key: []const u8) u8 {
+    return key[key.len - 1];
+}
+
+fn isEnvName(name: []const u8) bool {
+    if (name.len == 0) return false;
+    if (!std.ascii.isAlphabetic(name[0]) and name[0] != '_') return false;
+    for (name[1..]) |c| if (!std.ascii.isAlphanumeric(c) and c != '_') return false;
+    return true;
+}
+
 fn knownKey(key: []const u8) bool {
     return std.mem.eql(u8, key, "prefix") or
         std.mem.eql(u8, key, "shell") or
@@ -401,7 +618,7 @@ fn knownKey(key: []const u8) bool {
         std.mem.eql(u8, key, "base-index") or
         std.mem.eql(u8, key, "ambiguous-width") or
         std.mem.eql(u8, key, "theme") or
-        ((std.mem.startsWith(u8, key, "bind_") or std.mem.startsWith(u8, key, "bind-")) and key.len == 6) or
+        isBindKey(key) or
         isEnvKey(key);
 }
 
@@ -414,7 +631,7 @@ fn validValue(key: []const u8, v: []const u8) bool {
     }
     if (std.mem.eql(u8, key, "ambiguous-width")) return std.mem.eql(u8, v, "wide") or std.mem.eql(u8, v, "narrow");
     if (std.mem.eql(u8, key, "theme")) return std.mem.eql(u8, v, "dark") or std.mem.eql(u8, v, "light");
-    if ((std.mem.startsWith(u8, key, "bind_") or std.mem.startsWith(u8, key, "bind-")) and key.len == 6) return parseActionName(v) != null or isNoneAction(v);
+    if (isBindKey(key)) return parseActionName(v) != null or isNoneAction(v);
     if (isEnvKey(key)) {
         for (v) |b| if (b == 0 or b == '\n' or b == '\r') return false;
         return true;
@@ -423,7 +640,7 @@ fn validValue(key: []const u8, v: []const u8) bool {
 }
 
 fn unknownKey(key: []const u8) u8 {
-    std.debug.print("climux: config: unknown key '{s}' (known: prefix, shell, mouse, copy-on-select, base-index, ambiguous-width, theme, bind_<key>, env_<NAME>)\n", .{key});
+    std.debug.print("climux: config: unknown key '{s}' (known: prefix, shell, mouse, copy-on-select, base-index, ambiguous-width, theme, bind_<key>, bindn_<key>, bindc_<key>, env_<NAME>)\n", .{key});
     return 1;
 }
 
@@ -514,8 +731,10 @@ fn show(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Ma
             try out.writeStreamingAll(io, if (cfg.ambiguous_wide) "wide" else "narrow");
         } else if (std.mem.eql(u8, k, "theme")) {
             try out.writeStreamingAll(io, cfg.theme);
-        } else if ((std.mem.startsWith(u8, k, "bind_") or std.mem.startsWith(u8, k, "bind-")) and k.len == 6) {
-            if (cfg.binds[k[5]]) |ba| {
+        } else if (isBindKey(k)) {
+            const table: Table = if (std.mem.startsWith(u8, k, "bindn")) .root else if (std.mem.startsWith(u8, k, "bindc")) .copy_mode else .prefix;
+            const bt = bindTableConst(&cfg, table);
+            if (bt[bindKeyByte(k)]) |ba| {
                 const name = switch (ba) {
                     .action => |a| @tagName(a),
                     .detach => "detach",
@@ -571,14 +790,27 @@ fn show(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Ma
             try out.writeStreamingAll(io, "\nbind_");
             try out.writeStreamingAll(io, &[_]u8{k});
             try out.writeStreamingAll(io, "=");
-            const name = switch (ba) {
-                .action => |a| @tagName(a),
-                .detach => "detach",
-                .search => "search",
-                .command => "command",
-                .session_menu => "session-menu",
-                .pane_pick => "pane-pick",
-            };
+            const name = switch (ba) { .action => |a| @tagName(a), .detach => "detach", .search => "search", .command => "command", .session_menu => "session-menu", .pane_pick => "pane-pick" };
+            try out.writeStreamingAll(io, name);
+        }
+        for (0..cfg.root_binds.len) |i| {
+            const ba = cfg.root_binds[i] orelse continue;
+            const k: u8 = @intCast(i);
+            if (k < 0x20 or k == 0x7f) continue;
+            try out.writeStreamingAll(io, "\nbindn_");
+            try out.writeStreamingAll(io, &[_]u8{k});
+            try out.writeStreamingAll(io, "=");
+            const name = switch (ba) { .action => |a| @tagName(a), .detach => "detach", .search => "search", .command => "command", .session_menu => "session-menu", .pane_pick => "pane-pick" };
+            try out.writeStreamingAll(io, name);
+        }
+        for (0..cfg.copy_binds.len) |i| {
+            const ba = cfg.copy_binds[i] orelse continue;
+            const k: u8 = @intCast(i);
+            if (k < 0x20 or k == 0x7f) continue;
+            try out.writeStreamingAll(io, "\nbindc_");
+            try out.writeStreamingAll(io, &[_]u8{k});
+            try out.writeStreamingAll(io, "=");
+            const name = switch (ba) { .action => |a| @tagName(a), .detach => "detach", .search => "search", .command => "command", .session_menu => "session-menu", .pane_pick => "pane-pick" };
             try out.writeStreamingAll(io, name);
         }
         try out.writeStreamingAll(io, "\n");
@@ -600,6 +832,36 @@ fn sourceFile(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Envi
     var lines = std.mem.splitScalar(u8, content, '\n');
     while (lines.next()) |line| {
         if (line.len == 0 or line[0] == '#') continue;
+        // tmux-style command lines
+        var toks_buf: [16][]const u8 = undefined;
+        const n = splitTokens(line, &toks_buf);
+        if (n > 0) {
+            const cmd = toks_buf[0];
+            if (std.mem.eql(u8, cmd, "bind-key") or std.mem.eql(u8, cmd, "bind")) {
+                _ = try bindKeyCommand(alloc, io, env, toks_buf[1..n], false);
+                continue;
+            } else if (std.mem.eql(u8, cmd, "unbind-key") or std.mem.eql(u8, cmd, "unbind")) {
+                _ = try bindKeyCommand(alloc, io, env, toks_buf[1..n], true);
+                continue;
+            } else if (std.mem.eql(u8, cmd, "set-environment") or std.mem.eql(u8, cmd, "setenv")) {
+                _ = try setEnvCommand(alloc, io, env, toks_buf[1..n]);
+                continue;
+            } else if (std.mem.eql(u8, cmd, "set-option") or std.mem.eql(u8, cmd, "set") or std.mem.eql(u8, cmd, "setw") or std.mem.eql(u8, cmd, "set-window-option")) {
+                var j: usize = 1;
+                while (j < n and toks_buf[j].len > 0 and toks_buf[j][0] == '-') j += 1;
+                if (j < n) {
+                    const k = toks_buf[j];
+                    const kk = if (std.mem.indexOfScalar(u8, k, '=')) |eq2| k[0..eq2] else k;
+                    if (knownKey(kk)) {
+                        _ = try setOptionCommand(alloc, io, env, toks_buf[1..n]);
+                    }
+                }
+                continue;
+            } else if (std.mem.eql(u8, cmd, "source-file") or std.mem.eql(u8, cmd, "source")) {
+                if (n >= 2) _ = try sourceFile(alloc, io, env, toks_buf[1]);
+                continue;
+            }
+        }
         const eq = std.mem.indexOfScalar(u8, line, '=') orelse continue;
         const key = line[0..eq];
         const val = line[eq + 1 ..];
@@ -659,8 +921,102 @@ fn runCommandTo(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.En
         const key = [_]u8{ 'b', 'i', 'n', 'd', '_', args[1][0] };
         return editKey(alloc, io, env, &key, null);
     }
+    if (std.mem.eql(u8, verb, "bind-key")) {
+        return bindKeyCommand(alloc, io, env, args[1..], false);
+    }
+    if (std.mem.eql(u8, verb, "unbind-key")) {
+        return bindKeyCommand(alloc, io, env, args[1..], true);
+    }
+    if (std.mem.eql(u8, verb, "set-environment") or std.mem.eql(u8, verb, "setenv")) {
+        return setEnvCommand(alloc, io, env, args[1..]);
+    }
+    if (std.mem.eql(u8, verb, "show-environment") or std.mem.eql(u8, verb, "showenv")) {
+        return showEnvCommand(alloc, io, env, out);
+    }
+    if (std.mem.eql(u8, verb, "update-environment")) {
+        return 0; // no-op: climux passes env at pane spawn; command accepted for compat
+    }
+    if (std.mem.eql(u8, verb, "set-option") or std.mem.eql(u8, verb, "set") or std.mem.eql(u8, verb, "setw") or std.mem.eql(u8, verb, "set-window-option")) {
+        return setOptionCommand(alloc, io, env, args[1..]);
+    }
     std.debug.print("climux: config: unknown command '{s}'\n", .{verb});
     return usageErr("");
+}
+
+fn bindKeyCommand(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, args: []const []const u8, unbind: bool) !u8 {
+    var table: Table = .prefix;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const t = args[i];
+        if (std.mem.eql(u8, t, "-n")) { table = .root; continue; }
+        if (std.mem.eql(u8, t, "-T") or std.mem.eql(u8, t, "-t")) {
+            i += 1;
+            if (i >= args.len) return usageErr("bind-key -T <table> <key> <action>");
+            table = parseTableName(args[i]) orelse {
+                std.debug.print("climux: config: unknown key table '{s}'\n", .{args[i]});
+                return 1;
+            };
+            continue;
+        }
+        if (t.len > 0 and t[0] == '-') continue;
+        const key = parseKeyToken(t) orelse {
+            std.debug.print("climux: config: bad key '{s}'\n", .{t});
+            return 1;
+        };
+        const prefix: []const u8 = switch (table) { .prefix => "bind_", .root => "bindn_", .copy_mode => "bindc_" };
+        var kbuf: [7]u8 = undefined;
+        @memcpy(kbuf[0..prefix.len], prefix);
+        kbuf[prefix.len] = key;
+        const k = kbuf[0 .. prefix.len + 1];
+        if (unbind) return editKey(alloc, io, env, k, null);
+        i += 1;
+        if (i >= args.len) return usageErr("bind-key <key> <action>");
+        return editKey(alloc, io, env, k, args[i]);
+    }
+    if (unbind) return usageErr("unbind-key <key>");
+    return usageErr("bind-key <key> <action>");
+}
+
+fn setEnvCommand(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, args: []const []const u8) !u8 {
+    var i: usize = 0;
+    var unset = false;
+    while (i < args.len and args[i].len > 0 and args[i][0] == '-') {
+        if (std.mem.indexOfScalar(u8, args[i], 'u') != null) unset = true;
+        i += 1;
+    }
+    if (i >= args.len) return usageErr("set-environment <NAME> [VALUE]");
+    const name = args[i];
+    if (!isEnvName(name)) {
+        std.debug.print("climux: config: bad env name '{s}'\n", .{name});
+        return 1;
+    }
+    var kbuf: [128]u8 = undefined;
+    const k = std.fmt.bufPrint(&kbuf, "env_{s}", .{name}) catch return 1;
+    if (unset or i + 1 >= args.len) return editKey(alloc, io, env, k, null);
+    return editKey(alloc, io, env, k, args[i + 1]);
+}
+
+fn showEnvCommand(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, out: std.Io.File) !u8 {
+    const cfg = read(alloc, io, env);
+    for (cfg.env) |e| {
+        try out.writeStreamingAll(io, e.name);
+        try out.writeStreamingAll(io, "=");
+        try out.writeStreamingAll(io, e.value);
+        try out.writeStreamingAll(io, "\n");
+    }
+    return 0;
+}
+
+fn setOptionCommand(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, args: []const []const u8) !u8 {
+    var i: usize = 0;
+    while (i < args.len and args[i].len > 0 and args[i][0] == '-') i += 1; // skip -g/-s/-w etc
+    if (i >= args.len) return usageErr("set-option <key> <value>");
+    const key = args[i];
+    if (std.mem.indexOfScalar(u8, key, '=')) |eq| {
+        return editKey(alloc, io, env, key[0..eq], key[eq + 1 ..]);
+    }
+    if (i + 1 >= args.len) return usageErr("set-option <key> <value>");
+    return editKey(alloc, io, env, key, args[i + 1]);
 }
 
 test "path precedence: CLIMUX_CONFIG > XDG > HOME, empty treated as unset" {
@@ -1042,4 +1398,29 @@ test "runCommand: no path in env: set fails, get/list print defaults" {
     try std.testing.expectEqualStrings("/bin/bash\n", shell);
     const listed = try captureRun(a, io, &env, &tmp, &.{ "list" });
     try std.testing.expectEqualStrings("prefix=C-a\nshell=/bin/bash\nmouse=on\ncopy-on-select=off\nbase-index=1\nambiguous-width=narrow\ntheme=dark\n", listed);
+}
+
+test "bind-key command lines and key tables" {
+    const cfg = parseOutput("bind-key x kill-pane\nbind-key -n y new-window\nbind-key -T copy-mode v copy_toggle\nunbind-key x\nset -g prefix C-b\n");
+    try std.testing.expect(cfg.binds['x'] == null); // unbound
+    try std.testing.expect(cfg.root_binds['y'] != null);
+    try std.testing.expectEqual(protocol.Action.new_window, cfg.root_binds['y'].?.action);
+    try std.testing.expect(cfg.copy_binds['v'] != null);
+    try std.testing.expectEqual(protocol.Action.copy_toggle, cfg.copy_binds['v'].?.action);
+    try std.testing.expectEqual(@as(u8, 0x02), cfg.prefix);
+}
+
+test "set-environment parseOutputAlloc" {
+    const a = std.testing.allocator;
+    const cfg = parseOutputAlloc(a, "set-environment -g FOO bar\nsetenv BAZ qux\n");
+    defer {
+        for (cfg.env) |e| {
+            a.free(@constCast(e.name));
+            a.free(@constCast(e.value));
+        }
+        a.free(cfg.env);
+    }
+    try std.testing.expectEqual(@as(usize, 2), cfg.env.len);
+    try std.testing.expectEqualStrings("FOO", cfg.env[0].name);
+    try std.testing.expectEqualStrings("bar", cfg.env[0].value);
 }

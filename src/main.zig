@@ -36,11 +36,16 @@ pub fn main(init: std.process.Init) void {
     }
     const items = args.items;
 
-    // config: edits or shows the config file. Never touches socket/server.
-    if (items.len > 0 and std.mem.eql(u8, items[0], "config")) {
-        const code = config.runCommand(init.arena.allocator(), init.io, init.environ_map, items[1..]) catch |e| die(e);
-        if (code != 0) std.process.exit(code);
-        return;
+    // config-like commands: edit/show config file. Never touch socket/server.
+    if (items.len > 0) {
+        const c0 = items[0];
+        const is_cfg = std.mem.eql(u8, c0, "config") or std.mem.eql(u8, c0, "bind-key") or std.mem.eql(u8, c0, "unbind-key") or std.mem.eql(u8, c0, "source-file") or std.mem.eql(u8, c0, "set-environment") or std.mem.eql(u8, c0, "setenv") or std.mem.eql(u8, c0, "show-environment") or std.mem.eql(u8, c0, "showenv") or std.mem.eql(u8, c0, "update-environment") or std.mem.eql(u8, c0, "set-option") or std.mem.eql(u8, c0, "set") or std.mem.eql(u8, c0, "setw");
+        if (is_cfg) {
+            const args2 = if (std.mem.eql(u8, c0, "config")) items[1..] else items;
+            const code = config.runCommand(init.arena.allocator(), init.io, init.environ_map, args2) catch |e| die(e);
+            if (code != 0) std.process.exit(code);
+            return;
+        }
     }
 
     if (items.len > 0 and (std.mem.eql(u8, items[0], "version"))) {

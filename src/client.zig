@@ -1118,6 +1118,8 @@ const Client = struct {
     prefix: bool = false,
     prefix_byte: u8 = 0x01,
     binds: [256]?config.BindAction = [_]?config.BindAction{null} ** 256,
+    root_binds: [256]?config.BindAction = [_]?config.BindAction{null} ** 256,
+    copy_binds: [256]?config.BindAction = [_]?config.BindAction{null} ** 256,
     base_index: u16 = 1,
     copy_mode: bool = false,
     copy_input: CopyInput = .{},
@@ -1598,7 +1600,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
     if (cfg.mouse) pty.writeAllRaw(1, "\x1b[?1000h\x1b[?1002h\x1b[?1006h") catch {};
     defer if (cfg.mouse) pty.writeAllRaw(1, "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l") catch {};
 
-    var cl = Client{ .alloc = alloc, .name = try alloc.dupe(u8, ""), .prefix_byte = cfg.prefix, .mouse = cfg.mouse, .base_index = cfg.base_index, .theme_light = std.mem.eql(u8, cfg.theme, "light"), .binds = cfg.binds };
+    var cl = Client{ .alloc = alloc, .name = try alloc.dupe(u8, ""), .prefix_byte = cfg.prefix, .mouse = cfg.mouse, .base_index = cfg.base_index, .theme_light = std.mem.eql(u8, cfg.theme, "light"), .binds = cfg.binds, .root_binds = cfg.root_binds, .copy_binds = cfg.copy_binds };
     defer {
         for (cl.panes.items) |p| { if (p.title.len > 0) alloc.free(p.title); p.grid.deinit(); }
         cl.panes.deinit(alloc);
@@ -2001,6 +2003,16 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                         sendSearch(alloc, fd, if (byte == 'n') 0 else 1, cl.search_query.items) catch {};
                         continue;
                     }
+                    if (cl.copy_binds[byte]) |ba| {
+                        switch (ba) {
+                            .action => |act| {
+                                try actions.append(alloc, @intFromEnum(act));
+                                if (act == .copy_exit or act == .copy_yank) cl.copy_mode = false;
+                            },
+                            else => {},
+                        }
+                        continue;
+                    }
                     // Copy-mode keys never reach the pane; they become actions.
                     if (cl.copy_input.feed(byte)) |act| {
                         try actions.append(alloc, @intFromEnum(act));
@@ -2093,6 +2105,23 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                             cl.drawAll() catch {};
                         },
                         else => try fwd.append(alloc, byte),
+                    }
+                } else if (cl.root_binds[byte]) |ba| {
+                    switch (ba) {
+                        .detach => {
+                            if (fwd.items.len > 0) try sendFrame(alloc, fd, .input, fwd.items);
+                            try sendFrame(alloc, fd, .detach, "");
+                            exit_msg = "";
+                            break :outer;
+                        },
+                        .search => { cl.search_mode = true; cl.drawAll() catch {}; },
+                        .command => { cl.command_mode = true; cl.command_query.clearRetainingCapacity(); cl.drawAll() catch {}; },
+                        .session_menu => { cl.openSessionMenu(sock_path, 1, cl.rows) catch {}; cl.drawAll() catch {}; },
+                        .pane_pick => { cl.pane_pick_mode = true; cl.drawAll() catch {}; },
+                        .action => |act| {
+                            try actions.append(alloc, @intFromEnum(act));
+                            if (act == .copy_mode) { cl.copy_mode = true; cl.copy_input = .{}; }
+                        },
                     }
                 } else if (byte == cl.prefix_byte) {
                     cl.prefix = true;
