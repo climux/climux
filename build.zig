@@ -107,14 +107,10 @@ pub fn build(b: *std.Build) void {
 
     linkPlatformLibs(exe, target);
 
-    // Install to ~/.local/bin (`zig build` / `zig build install`).
-    if (b.graph.environ_map.get("HOME")) |home| {
-        const local_bin = b.fmt("{s}/.local/bin", .{home});
-        const install_exe = b.addInstallArtifact(exe, .{
-            .dest_dir = .{ .override = .{ .custom = local_bin } },
-        });
-        b.getInstallStep().dependOn(&install_exe.step);
-    }
+    // This declares intent for the executable to be installed into the
+    // install prefix when running `zig build` (i.e. when executing the default
+    // step). By default the install prefix is `zig-out/`.
+    b.installArtifact(exe);
 
     // This creates a top level step. Top level steps have a name and can be
     // invoked by name when running `zig build` (e.g. `zig build run`).
@@ -184,9 +180,9 @@ pub fn build(b: *std.Build) void {
     // and reading its source code will allow you to master it.
 }
 
-/// forkpty lives in libutil on macOS/BSD (it is in libc on Linux).
+/// forkpty lives in libutil on BSD (it is in libc/libSystem on Linux/macOS).
 fn linkPlatformLibs(step: *std.Build.Step.Compile, target: std.Build.ResolvedTarget) void {
-    if (target.result.os.tag.isDarwin() or target.result.os.tag.isBSD()) {
+    if (target.result.os.tag.isBSD()) {
         step.root_module.linkSystemLibrary("util", .{});
     }
 }

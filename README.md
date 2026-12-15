@@ -35,7 +35,7 @@ zig build test --summary all
 to the host platform. On Linux hosts it defaults to `x86_64-linux-musl` (the
 host glibc's `.sframe` relocations are rejected by Zig 0.16's linker; musl
 links `forkpty` cleanly); override with `-Dtarget=...`. On macOS/BSD it builds
-natively and links `libutil` (where `forkpty` lives). Cross-compiling to macOS
+natively (BSD links `libutil` for `forkpty`). Cross-compiling to macOS
 from Linux needs a macOS SDK.
 
 `zig build test --summary all` must report the tests actually executed, not
