@@ -447,7 +447,7 @@ fn invalidValue(key: []const u8, v: []const u8) void {
     }
 }
 
-const config_usage = "usage: climux config set <key> <value> | unset <key> | get <key> | list | source-file <path> | bind <key> <action> | unbind <key>\n";
+const config_usage = "usage: climux config set|unset|get|list | source-file <path> | bind|unbind <key> [action]\n";
 
 fn usageErr(comptime tail: []const u8) u8 {
     if (tail.len == 0) {
@@ -563,6 +563,23 @@ fn show(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Ma
             try out.writeStreamingAll(io, e.name);
             try out.writeStreamingAll(io, "=");
             try out.writeStreamingAll(io, e.value);
+        }
+        for (0..cfg.binds.len) |i| {
+            const ba = cfg.binds[i] orelse continue;
+            const k: u8 = @intCast(i);
+            if (k < 0x20 or k == 0x7f) continue;
+            try out.writeStreamingAll(io, "\nbind_");
+            try out.writeStreamingAll(io, &[_]u8{k});
+            try out.writeStreamingAll(io, "=");
+            const name = switch (ba) {
+                .action => |a| @tagName(a),
+                .detach => "detach",
+                .search => "search",
+                .command => "command",
+                .session_menu => "session-menu",
+                .pane_pick => "pane-pick",
+            };
+            try out.writeStreamingAll(io, name);
         }
         try out.writeStreamingAll(io, "\n");
     }

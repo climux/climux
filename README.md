@@ -90,7 +90,7 @@ Two files under `~/.config/climux/` (or `$XDG_CONFIG_HOME/climux/`):
    - `ambiguous-width` = `wide`|`narrow` (default `narrow`)
    - `theme` = `dark`|`light` (default `dark`)
    - `bind_<key>` = `<action>|none` (e.g. `climux config bind x kill-pane`, `climux config unbind x`)
-   - `env_<NAME>` = value (set for newly spawned panes, e.g. `climux config set env_EDITOR nvim`)
+   - `env_<NAME>` = value for newly spawned panes (e.g. `climux config set env_EDITOR nvim`, `config get env_EDITOR`, `config unset env_EDITOR`)
 
    `climux config source-file <path>` merges known key=value lines from a file. Config files may also include `source=` / `source-file=` lines.
 
