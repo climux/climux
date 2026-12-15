@@ -47,6 +47,7 @@ can run zero tests and still succeed.
 ```text
 climux                     create-or-attach session "default"
 climux session new [NAME]  create then attach
+climux session create [NAME] create only (no attach)
 climux attach [NAME]       attach existing session
 climux session list
 climux session kill NAME
@@ -59,6 +60,8 @@ climux version
   Attaching starts the server daemon automatically if none is running.
 - `session new [NAME]` creates a session, then attaches to it (warns and
   attaches if the name already exists).
+- `session create [NAME]` creates a session and exits (no attach). Useful in
+  the config hook.
 - `attach [NAME]` attaches to `NAME`, creating it if missing (defaults to
   `default`).
 - `server start` runs the daemon in the foreground; `server kill` stops it.
@@ -86,8 +89,8 @@ Example (create sessions on startup):
 
 ```sh
 #!/bin/sh
-climux session new work
-climux session new dev
+climux session create work
+climux session create dev
 ```
 
 The hook is for side effects (no key/value config parsing). It runs on

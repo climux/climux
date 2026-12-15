@@ -156,8 +156,8 @@ fn copyExternal(io: std.Io, text: []const u8) void {
     const tries = [_][]const []const u8{
         &.{ "xclip", "-selection", "clipboard", "-in" },
         &.{ "xsel", "-b", "-i" },
-        &.{ "wl-copy" },
-        &.{ "pbcopy" }, // macOS; the others are usually absent there
+        &.{"wl-copy"},
+        &.{"pbcopy"}, // macOS; the others are usually absent there
     };
     for (tries) |argv| {
         var child = std.process.spawn(io, .{
@@ -239,7 +239,12 @@ pub fn runCommand(alloc: std.mem.Allocator, sock_path: []const u8, cmd: protocol
 
 // ---- rendering ----
 const PaneState = struct {
-    id: u32, x: u16, y: u16, w: u16, h: u16, active: bool,
+    id: u32,
+    x: u16,
+    y: u16,
+    w: u16,
+    h: u16,
+    active: bool,
     grid: *vt.Grid,
     copy_offset: u16 = 0, // > 0: cells are the copy-mode viewport, suppress output
     copy_view: ?protocol.CopyView = null, // selection rect + copy cursor (viewport coords)
@@ -275,14 +280,22 @@ fn sgrFor(out: *std.ArrayList(u8), alloc: std.mem.Allocator, cell: vt.Cell, last
     if (cell.fg != 0xFFFF) {
         const code: u32 = if (cell.fg < 8) 30 + cell.fg else if (cell.fg < 16) 90 + (cell.fg - 8) else 0;
         if (code != 0) {
-            if (std.fmt.bufPrint(codes[cl..], ";{d}", .{code})) |s| { cl += s.len; } else |_| {}
-        } else if (std.fmt.bufPrint(codes[cl..], ";38;5;{d}", .{cell.fg})) |s| { cl += s.len; } else |_| {}
+            if (std.fmt.bufPrint(codes[cl..], ";{d}", .{code})) |s| {
+                cl += s.len;
+            } else |_| {}
+        } else if (std.fmt.bufPrint(codes[cl..], ";38;5;{d}", .{cell.fg})) |s| {
+            cl += s.len;
+        } else |_| {}
     }
     if (cell.bg != 0xFFFF) {
         const code: u32 = if (cell.bg < 8) 40 + cell.bg else if (cell.bg < 16) 100 + (cell.bg - 8) else 0;
         if (code != 0) {
-            if (std.fmt.bufPrint(codes[cl..], ";{d}", .{code})) |s| { cl += s.len; } else |_| {}
-        } else if (std.fmt.bufPrint(codes[cl..], ";48;5;{d}", .{cell.bg})) |s| { cl += s.len; } else |_| {}
+            if (std.fmt.bufPrint(codes[cl..], ";{d}", .{code})) |s| {
+                cl += s.len;
+            } else |_| {}
+        } else if (std.fmt.bufPrint(codes[cl..], ";48;5;{d}", .{cell.bg})) |s| {
+            cl += s.len;
+        } else |_| {}
     }
     add(&codes, &cl, "m");
     try out.appendSlice(alloc, codes[0..cl]);
@@ -1048,7 +1061,10 @@ const Client = struct {
         // select current session if present
         var sel: usize = 0;
         for (self.menu_owned_labels.items, 0..) |name, i| {
-            if (std.mem.eql(u8, name, self.name)) { sel = i; break; }
+            if (std.mem.eql(u8, name, self.name)) {
+                sel = i;
+                break;
+            }
         }
         self.menu = .{ .items = self.menu_owned_items.items, .selected = sel, .x = anchor_x, .y = anchor_y };
         self.menu_input = .{};
@@ -1134,10 +1150,7 @@ const Client = struct {
                 const u = y > 0 and self.covered(x, y - 1);
                 const d = y + 1 < self.rows and self.covered(x, y + 1);
                 var ch: ?[]const u8 = null;
-                if (l and r and u and d) ch = "┼"
-                else if (l and r) ch = "│"
-                else if (u and d) ch = "─"
-                else continue;
+                if (l and r and u and d) ch = "┼" else if (l and r) ch = "│" else if (u and d) ch = "─" else continue;
                 const s = std.fmt.bufPrint(&tmp, "\x1b[{d};{d}H", .{ y + 1, x + 1 }) catch continue;
                 try out.appendSlice(self.alloc, s);
                 try out.appendSlice(self.alloc, if (self.adjacentToActive(x, y)) "\x1b[0;7m" else "\x1b[0;90m");
@@ -1159,7 +1172,8 @@ const Client = struct {
             var tbuf: [80]u8 = undefined;
             const wname: []const u8 = if (widx < self.win_names.items.len and self.win_names.items[widx].len > 0)
                 self.win_names.items[widx]
-            else "";
+            else
+                "";
             const t = if (wname.len > 0)
                 (std.fmt.bufPrint(&tbuf, " {s} ", .{wname}) catch " ? ")
             else
@@ -1269,10 +1283,17 @@ const Client = struct {
             if (sp.cells.len == g.cells.len) @memcpy(g.cells, sp.cells);
             g.cx = sp.curx;
             g.cy = sp.cury;
-            g.cur_fg = sp.cur_fg; g.cur_bg = sp.cur_bg; g.cur_attrs = sp.cur_attrs;
-            if (sp.grid_rows > 0) { g.scroll_top = sp.scroll_top; g.scroll_bottom = sp.scroll_bottom; }
-            g.saved_cx = sp.saved_cx; g.saved_cy = sp.saved_cy;
-            g.alt = sp.alt; g.pending_wrap = sp.pending_wrap;
+            g.cur_fg = sp.cur_fg;
+            g.cur_bg = sp.cur_bg;
+            g.cur_attrs = sp.cur_attrs;
+            if (sp.grid_rows > 0) {
+                g.scroll_top = sp.scroll_top;
+                g.scroll_bottom = sp.scroll_bottom;
+            }
+            g.saved_cx = sp.saved_cx;
+            g.saved_cy = sp.saved_cy;
+            g.alt = sp.alt;
+            g.pending_wrap = sp.pending_wrap;
             if (sp.saved_main) |sm| {
                 const copy = try self.alloc.alloc(vt.Cell, sm.len);
                 @memcpy(copy, sm);

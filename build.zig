@@ -107,11 +107,14 @@ pub fn build(b: *std.Build) void {
 
     linkPlatformLibs(exe, target);
 
-    // This declares intent for the executable to be installed into the
-    // install prefix when running `zig build` (i.e. when executing the default
-    // step). By default the install prefix is `zig-out/` but can be overridden
-    // by passing `--prefix` or `-p`.
-    b.installArtifact(exe);
+    // Install to ~/.local/bin (`zig build` / `zig build install`).
+    if (b.graph.environ_map.get("HOME")) |home| {
+        const local_bin = b.fmt("{s}/.local/bin", .{home});
+        const install_exe = b.addInstallArtifact(exe, .{
+            .dest_dir = .{ .override = .{ .custom = local_bin } },
+        });
+        b.getInstallStep().dependOn(&install_exe.step);
+    }
 
     // This creates a top level step. Top level steps have a name and can be
     // invoked by name when running `zig build` (e.g. `zig build run`).

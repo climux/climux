@@ -13,6 +13,7 @@ const version = @import("build_options").version;
 const usage =
     \\usage: climux                     create-or-attach session "default"
     \\       climux session new [NAME]  create then attach
+    \\       climux session create [NAME] create only (no attach)
     \\       climux attach [NAME]       attach existing session
     \\       climux session list
     \\       climux session kill NAME
@@ -150,6 +151,16 @@ fn run(init: std.process.Init) !u8 {
                 }
                 return code;
             }
+        }
+        if (std.mem.eql(u8, verb, "create")) {
+            if (r2.len > 0 and dashName(r2[0])) return unknownArg(r2[0]);
+            if (r2.len > 1) return unknownArg(r2[1]);
+            const n = if (r2.len == 1) r2[0] else "default";
+            if (!validName(n)) {
+                std.debug.print("climux: bad session name\n", .{});
+                return 1;
+            }
+            return client.runCommand(alloc, sock_path, .new_session, n);
         }
         if (std.mem.eql(u8, verb, "list")) {
             if (r2.len > 0) return unknownArg(r2[0]);
