@@ -8,6 +8,8 @@ const pty = @import("pty.zig");
 const server_mod = @import("server.zig");
 const client = @import("client.zig");
 
+const version = @import("build_options").version;
+
 const usage =
     \\usage: climux                     create-or-attach session "default"
     \\       climux session new [NAME]  create then attach
@@ -20,6 +22,7 @@ const usage =
     \\       climux config unset KEY
     \\       climux config get KEY
     \\       climux config list
+    \\       climux version
     \\
 ;
 
@@ -66,6 +69,12 @@ fn run(init: std.process.Init) !u8 {
     // `get`/`list` evaluate inside runCommand. No subcommand touches the socket.
     if (items.len > 0 and std.mem.eql(u8, items[0], "config")) {
         return config.runCommand(init.arena.allocator(), init.io, init.environ_map, items[1..]);
+    }
+
+    if (items.len > 0 and std.mem.eql(u8, items[0], "version")) {
+        if (items.len > 1) return unknownArg(items[1]);
+        try std.Io.File.stdout().writeStreamingAll(init.io, version ++ "\n");
+        return 0;
     }
 
     const shell = blk: {
