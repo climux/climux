@@ -153,6 +153,7 @@ pub const Grid = struct {
     history: ?History = null, // enabled only for server-side panes
     links: std.ArrayList([]u8) = .empty, // 1-based ids stored in Cell.link (0 = none)
     cur_link: u16 = 0,
+    title: []u8 = &.{}, // OSC 0/2
     // shortcut: ambiguous width treated as narrow unless configured wide; wcwidth-lite only.
     ambiguous_wide: bool = false,
     state: State = .ground,
@@ -187,6 +188,7 @@ pub const Grid = struct {
         if (g.clipboard) |c| g.alloc.free(c);
         for (g.links.items) |s| g.alloc.free(s);
         g.links.deinit(g.alloc);
+        if (g.title.len > 0) g.alloc.free(g.title);
         if (g.history) |*h| h.deinit();
         g.alloc.destroy(g);
     }
@@ -695,6 +697,13 @@ pub const Grid = struct {
             var tmp: [48]u8 = undefined;
             const s = std.fmt.bufPrint(&tmp, "\x1b]4;{d};rgb:8080/8080/8080\x07", .{idx}) catch return;
             try resp.appendSlice(alloc, s);
+        }
+        // OSC 0/2: set window/pane title
+        if (p.len > 2 and (std.mem.startsWith(u8, p, "0;") or std.mem.startsWith(u8, p, "2;"))) {
+            const t = p[2..];
+            if (g.title.len > 0) g.alloc.free(g.title);
+            g.title = g.alloc.dupe(u8, t) catch &.{};
+            return;
         }
         // OSC 8 hyperlinks: 8;params;uri
         if (p.len >= 2 and std.mem.startsWith(u8, p, "8;")) {

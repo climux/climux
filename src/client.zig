@@ -253,6 +253,9 @@ const PaneState = struct {
     copy_offset: u16 = 0, // > 0: cells are the copy-mode viewport, suppress output
     copy_view: ?protocol.CopyView = null, // selection rect + copy cursor (viewport coords)
     mouse_mode: u8 = 0, // app-requested mouse tracking bits (vt.mouse_*)
+    title: []const u8 = "",
+    floating: bool = false,
+    border_style: u8 = 1,
 };
 
 fn freeSnapshot(alloc: std.mem.Allocator, s: protocol.Snapshot) void {
@@ -784,11 +787,30 @@ fn execCommandLine(alloc: std.mem.Allocator, cl: *Client, io: std.Io, fd: i32, s
         return .none;
     }
 
-    if (std.mem.eql(u8, t[0], "layout")) {
-        if (t.len >= 2 and std.mem.eql(u8, t[1], "tiled")) {
-            const one = [_]u8{@intFromEnum(protocol.Action.layout_tiled)};
+    if (std.mem.eql(u8, t[0], "layout") or std.mem.eql(u8, t[0], "select-layout")) {
+        const name = if (t.len >= 2) t[1] else "tiled";
+        if (std.mem.eql(u8, name, "next")) {
+            const one = [_]u8{@intFromEnum(protocol.Action.layout_next)};
             sendFrame(alloc, fd, .action, &one) catch {};
+        } else {
+            // send as select_layout payload
+            var buf = std.ArrayList(u8).empty;
+            defer buf.deinit(alloc);
+            buf.append(alloc, @intFromEnum(protocol.Action.select_layout)) catch return .none;
+            buf.appendSlice(alloc, name) catch return .none;
+            sendFrame(alloc, fd, .action, buf.items) catch {};
         }
+        return .none;
+    }
+    if (std.mem.eql(u8, t[0], "display-popup") or std.mem.eql(u8, t[0], "popup")) {
+        const one = [_]u8{@intFromEnum(protocol.Action.toggle_popup)};
+        sendFrame(alloc, fd, .action, &one) catch {};
+        return .none;
+    }
+    if (std.mem.eql(u8, t[0], "swap-pane")) {
+        const act: protocol.Action = if (t.len >= 2 and (std.mem.eql(u8, t[1], "-U") or std.mem.eql(u8, t[1], "up"))) .swap_pane_up else .swap_pane_down;
+        const one = [_]u8{@intFromEnum(act)};
+        sendFrame(alloc, fd, .action, &one) catch {};
         return .none;
     }
 
@@ -1252,8 +1274,17 @@ const Client = struct {
         defer out.deinit(self.alloc);
         try out.appendSlice(self.alloc, "\x1b[?25l\x1b[2J\x1b[H\x1b[0m");
         for (self.panes.items) |p| try drawPaneRows(&out, self.alloc, p);
-        // borders in uncovered gaps
+        // borders in uncovered gaps (pane-border-lines/style + indicators)
         var tmp: [32]u8 = undefined;
+        const bchars = struct {
+            fn get(style: u8) struct { h: []const u8, v: []const u8, x: []const u8 } {
+                return switch (style) {
+                    2 => .{ .h = "═", .v = "║", .x = "╬" },
+                    3 => .{ .h = "━", .v = "┃", .x = "╋" },
+                    else => .{ .h = "─", .v = "│", .x = "┼" },
+                };
+            }
+        }.get;
         for (0..self.rows) |yy| {
             const y: u16 = @intCast(yy);
             for (0..self.cols) |xx| {
@@ -1264,26 +1295,94 @@ const Client = struct {
                 const u = y > 0 and self.covered(x, y - 1);
                 const d = y + 1 < self.rows and self.covered(x, y + 1);
                 var ch: ?[]const u8 = null;
-                if (l and r and u and d) ch = "┼" else if (l and r) ch = "│" else if (u and d) ch = "─" else continue;
+                // pick style from adjacent active pane, else any adjacent pane
+                var style: u8 = 1;
+                for (self.panes.items) |p| {
+                    const near_x = (x + 1 == p.x) or (x == p.x +% p.w);
+                    const near_y = (y + 1 == p.y) or (y == p.y +% p.h);
+                    const in_y = y >= p.y and y < p.y +% p.h;
+                    const in_x = x >= p.x and x < p.x +% p.w;
+                    if ((near_x and in_y) or (near_y and in_x)) { style = p.border_style; if (p.active) break; }
+                }
+                if (style == 0) continue;
+                const bc = bchars(style);
+                if (l and r and u and d) ch = bc.x else if (l and r) ch = bc.v else if (u and d) ch = bc.h else continue;
                 const s = std.fmt.bufPrint(&tmp, "\x1b[{d};{d}H", .{ y + 1, x + 1 }) catch continue;
                 try out.appendSlice(self.alloc, s);
-                try out.appendSlice(self.alloc, if (self.adjacentToActive(x, y)) "\x1b[0;7m" else "\x1b[0;90m");
+                try out.appendSlice(self.alloc, if (self.adjacentToActive(x, y)) "\x1b[0;32m" else "\x1b[0;90m");
                 try out.appendSlice(self.alloc, ch.?);
             }
         }
-        // pane titles on top border gap
+        // pane titles on top border gap (pane-border-status/formats + indicators)
         for (self.panes.items) |p| {
             if (p.y == 0) continue;
             const by = p.y - 1;
             if (self.covered(p.x, by)) continue;
-            var tbuf: [32]u8 = undefined;
-            const label = std.fmt.bufPrint(&tbuf, " {d}{s} ", .{ p.id, if (p.active) "*" else "" }) catch continue;
+            var tbuf: [96]u8 = undefined;
+            const title = if (p.title.len > 0) p.title else "";
+            const indicator: []const u8 = if (p.active) "*" else "-";
+            const label = if (title.len > 0)
+                (std.fmt.bufPrint(&tbuf, " {d}:{s}{s} ", .{ p.id, indicator, title }) catch continue)
+            else
+                (std.fmt.bufPrint(&tbuf, " {d}{s} ", .{ p.id, indicator }) catch continue);
             var i: usize = 0;
             while (i < label.len and i < p.w) : (i += 1) {
                 const sx = std.fmt.bufPrint(&tmp, "\x1b[{d};{d}H", .{ by + 1, p.x + 1 + @as(u16, @intCast(i)) }) catch break;
                 try out.appendSlice(self.alloc, sx);
-                try out.appendSlice(self.alloc, if (p.active) "\x1b[0;7m" else "\x1b[0;90m");
+                try out.appendSlice(self.alloc, if (p.active) "\x1b[0;1;32m" else "\x1b[0;90m");
                 try out.append(self.alloc, label[i]);
+            }
+        }
+        // floating pane border/title overlay
+        for (self.panes.items) |p| {
+            if (!p.floating) continue;
+            const bc = bchars(p.border_style);
+            const top = p.y -| 1;
+            const bot = p.y + p.h;
+            const left = p.x -| 1;
+            const right = p.x + p.w;
+            const draw = struct { fn f(o: *std.ArrayList(u8), a: std.mem.Allocator, row: u16, col: u16, style: []const u8, ch: []const u8) void {
+                var b: [32]u8 = undefined;
+                const s = std.fmt.bufPrint(&b, "\x1b[{d};{d}H{s}{s}", .{ row + 1, col + 1, style, ch }) catch return;
+                o.appendSlice(a, s) catch {};
+            } }.f;
+            // top/bottom
+            var x: u16 = p.x;
+            while (x < p.x + p.w and x < self.cols) : (x += 1) {
+                if (p.y > 0) draw(&out, self.alloc, top, x, if (p.active) "\x1b[0;35m" else "\x1b[0;90m", bc.h);
+                if (bot < self.rows) draw(&out, self.alloc, bot, x, if (p.active) "\x1b[0;35m" else "\x1b[0;90m", bc.h);
+            }
+            // sides
+            var yy2: u16 = p.y;
+            while (yy2 < p.y + p.h and yy2 < self.rows) : (yy2 += 1) {
+                if (p.x > 0) draw(&out, self.alloc, yy2, left, if (p.active) "\x1b[0;35m" else "\x1b[0;90m", bc.v);
+                if (right < self.cols) draw(&out, self.alloc, yy2, right, if (p.active) "\x1b[0;35m" else "\x1b[0;90m", bc.v);
+            }
+            // corners
+            if (p.y > 0 and p.x > 0) draw(&out, self.alloc, top, left, "\x1b[0;35m", "┌");
+            if (p.y > 0 and right < self.cols) draw(&out, self.alloc, top, right, "\x1b[0;35m", "┐");
+            if (bot < self.rows and p.x > 0) draw(&out, self.alloc, bot, left, "\x1b[0;35m", "└");
+            if (bot < self.rows and right < self.cols) draw(&out, self.alloc, bot, right, "\x1b[0;35m", "┘");
+            // title
+            var tbuf2: [64]u8 = undefined;
+            const t = if (p.title.len > 0) p.title else "popup";
+            const label2 = std.fmt.bufPrint(&tbuf2, " {s} ", .{t}) catch " popup ";
+            var ti: usize = 0;
+            while (ti < label2.len and p.x + @as(u16, @intCast(ti)) < p.x + p.w) : (ti += 1) {
+                if (p.y > 0) draw(&out, self.alloc, top, p.x + @as(u16, @intCast(ti)), "\x1b[0;1;35m", label2[ti .. ti + 1]);
+            }
+        }
+        // scrollbar (copy-mode / scrolled viewport)
+        for (self.panes.items) |p| {
+            if (p.copy_offset == 0 or p.h < 2) continue;
+            const col = p.x + p.w -| 1;
+            var row: u16 = 0;
+            const pos = @min(@as(u32, p.h - 1), @as(u32, @intCast((@as(u32, p.h - 1) * @min(p.copy_offset, 2000)) / @max(@as(u32, @min(p.copy_offset, 2000) + p.h), 1))));
+            const thumb = p.h - 1 - @as(u16, @intCast(pos));
+            while (row < p.h) : (row += 1) {
+                const sx = std.fmt.bufPrint(&tmp, "\x1b[{d};{d}H", .{ p.y + row + 1, col + 1 }) catch continue;
+                try out.appendSlice(self.alloc, sx);
+                try out.appendSlice(self.alloc, if (row == thumb) "\x1b[0;7m▐\x1b[0m" else "\x1b[0;90m▕\x1b[0m");
             }
         }
         // status row
@@ -1421,7 +1520,7 @@ const Client = struct {
         const new_cwd = try shortenHome(self.alloc, snap.cwd);
         if (self.cwd.len > 0) self.alloc.free(self.cwd);
         self.cwd = new_cwd;
-        for (self.panes.items) |p| p.grid.deinit();
+        for (self.panes.items) |p| { if (p.title.len > 0) self.alloc.free(p.title); p.grid.deinit(); }
         self.panes.clearRetainingCapacity();
         for (snap.panes) |sp| {
             const g = try vt.Grid.init(self.alloc, @max(sp.grid_cols, 1), @max(sp.grid_rows, 1));
@@ -1449,7 +1548,9 @@ const Client = struct {
                 errdefer self.alloc.free(dup);
                 try g.links.append(self.alloc, dup);
             }
-            try self.panes.append(self.alloc, .{ .id = sp.id, .x = sp.x, .y = sp.y, .w = sp.w, .h = sp.h, .active = sp.active, .grid = g, .copy_offset = sp.copy_offset, .copy_view = sp.copy_view, .mouse_mode = sp.mouse_mode });
+            const tdup = try self.alloc.dupe(u8, sp.title);
+            errdefer self.alloc.free(tdup);
+            try self.panes.append(self.alloc, .{ .id = sp.id, .x = sp.x, .y = sp.y, .w = sp.w, .h = sp.h, .active = sp.active, .grid = g, .copy_offset = sp.copy_offset, .copy_view = sp.copy_view, .mouse_mode = sp.mouse_mode, .title = tdup, .floating = sp.floating, .border_style = sp.border_style });
         }
         // Any-motion reporting on the outer terminal only while some pane app
         // asked for it (1003 floods the socket otherwise).
@@ -1498,7 +1599,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
 
     var cl = Client{ .alloc = alloc, .name = try alloc.dupe(u8, ""), .prefix_byte = prefix, .mouse = mouse, .base_index = base_index, .theme_light = std.mem.eql(u8, theme, "light") };
     defer {
-        for (cl.panes.items) |p| p.grid.deinit();
+        for (cl.panes.items) |p| { if (p.title.len > 0) alloc.free(p.title); p.grid.deinit(); }
         cl.panes.deinit(alloc);
         for (cl.win_names.items) |n| alloc.free(n);
         cl.win_names.deinit(alloc);
@@ -1932,7 +2033,8 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                         'p' => try actions.append(alloc, @intFromEnum(protocol.Action.prev_window)),
                         'x' => try actions.append(alloc, @intFromEnum(protocol.Action.kill_pane)),
                         'z' => try actions.append(alloc, @intFromEnum(protocol.Action.zoom_toggle)),
-                        ' ' => try actions.append(alloc, @intFromEnum(protocol.Action.layout_tiled)),
+                        ' ' => try actions.append(alloc, @intFromEnum(protocol.Action.layout_next)),
+                        'P' => try actions.append(alloc, @intFromEnum(protocol.Action.toggle_popup)),
                         'o' => try actions.append(alloc, @intFromEnum(protocol.Action.rotate_panes)),
                         'q' => {
                             cl.pane_pick_mode = true;

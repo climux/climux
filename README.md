@@ -103,37 +103,36 @@ Known config keys (`climux config set|get|list|unset`):
 - `copy-on-select` = `on`|`off` (default `off`) — auto-yank on mouse selection release.
 - `base-index` = `0`-`99` (default `1`) — first window number shown in the status row.
 
-Defaults: prefix `Ctrl-A`, session `default`, pane shell `$SHELL` (fallback `/bin/bash`).
-
 ## Key bindings
 
 Prefix key: `Ctrl-A`.
 
 | Key | Action |
 | --- | --- |
-| `Ctrl-A d` | detach |
-| `Ctrl-A \` | split left/right |
-| `Ctrl-A -` | split top/bottom |
-| `Ctrl-A h/j/k/l` | focus left/down/up/right |
-| `Ctrl-A H/J/K/L` | resize pane left/down/up/right |
-| `Ctrl-A c` | new window |
-| `Ctrl-A n` / `Ctrl-A p` | next / previous window |
-| `Ctrl-A s` | session selector |
-| `Ctrl-A x` | kill pane |
-| `Ctrl-A z` | zoom active pane (toggle full window) |
-| `Ctrl-A Space` | tiled layout |
-| `Ctrl-A o` | rotate panes |
-| `Ctrl-A q` | display pane numbers (press id to select) |
-| `Ctrl-A [` | enter copy mode (scrollback; `q`/Esc exits) |
-| `Ctrl-A /` | search (prompt; Enter finds, `n`/`N` next/prev in copy mode) |
-| `Ctrl-A :` | command mode (run a climux command without the `climux` prefix) |
-| `Ctrl-A Ctrl-A` | send a literal `Ctrl-A` to the pane |
+| `prefix d` | detach |
+| `prefix \` | split left/right |
+| `prefix -` | split top/bottom |
+| `prefix h/j/k/l` | focus left/down/up/right |
+| `prefix H/J/K/L` | resize pane left/down/up/right |
+| `prefix c` | new window |
+| `prefix n` / `prefix p` | next / previous window |
+| `prefix s` | session selector |
+| `prefix x` | kill pane |
+| `prefix z` | zoom active pane (toggle full window) |
+| `prefix Space` | cycle layout preset (tiled/even-h/even-v/main-h/main-v) |
+| `prefix P` | toggle floating popup pane (display-popup) |
+| `prefix o` | rotate panes |
+| `prefix q` | display pane numbers (press id to select) |
+| `prefix [` | enter copy mode (scrollback; `q`/Esc exits) |
+| `prefix /` | search (prompt; Enter finds, `n`/`N` next/prev in copy mode) |
+| `prefix :` | command mode (run a climux command without the `climux` prefix) |
+| `prefix Ctrl-A` | send a literal `Ctrl-A` to the pane |
 
 Any key after the prefix not listed above is forwarded to the pane as-is.
 
 ### Copy mode
 
-`Ctrl-A [` enters view-only copy mode at the live bottom. The server keeps
+`prefix [` enters view-only copy mode at the live bottom. The server keeps
 2000 lines of scrollback per pane (a constant; no config key). Full-screen
 alt-screen apps capture no history, and scroll keys are no-ops while one is
 active.
@@ -150,21 +149,24 @@ active.
 | `y` | yank the selection to the system clipboard and exit |
 | `q`, `Esc` | exit copy mode |
 
+A scrollbar is shown on the pane's right edge while scrolled back.
 While scrolled back the view stays anchored as new output arrives; at the
 bottom (offset 0) live output follows again. `y` with no selection just exits.
 Yank sends OSC 52 to the outer terminal and also pipes the text to
 `xclip`, `xsel`, `wl-copy` or `pbcopy` when one is available (st and others
 ignore OSC 52 unless enabled, e.g. `allowwindowops = 1` in st's `config.h`).
-Search: `Ctrl-A /` opens a prompt; Enter jumps to a match; in copy mode `n`/`N` repeat next/prev. Literal, case-insensitive.
+Search: `prefix /` opens a prompt; Enter jumps to a match; in copy mode `n`/`N` repeat next/prev. Literal, case-insensitive.
 
 ### Command mode
 
-`Ctrl-A :` opens a `:` prompt on the status row. Type a climux command without
+`prefix :` opens a `:` prompt on the status row. Type a climux command without
 the leading `climux` and press Enter; Esc cancels.
 
 Examples: `window close`, `window rename job-a`, `window move <session>`, `window sync`,
 `window remain-on-exit`, `pane respawn`, `pane mark`, `pane swap`, `pane break`, `pane rotate`, `pane pipe /tmp/out.log`, `pane pipe off`, `pane resize left 20%`,
-`layout tiled`, `session close`, `session rename work`, `config set shell /bin/bash`.
+`layout tiled|even-horizontal|even-vertical|main-horizontal|main-vertical|next` (or a layout string like `V500(1,2)`),
+`display-popup`/`popup`, `swap-pane up|down`,
+`session close`, `session rename work`, `config set shell /bin/bash`.
 
 ## Mouse
 
@@ -178,7 +180,7 @@ locally instead. Middle-click paste is not implemented. Set `climux config set m
 Status row (tabs): left-press the session name to switch sessions; left-press a
 window tab to activate it; middle-press a window tab to close it; right-press a
 window tab for a Rename/Close menu (Rename opens a status-row prompt); left-press `+`
-to create a window. The active pane's cwd is shown on the right side. Pane borders show pane id on the top gap (`*` = active).
+to create a window. The active pane's cwd is shown on the right side. Pane borders show pane id/title on the top gap (`*` = active), and floating popup panes render as an overlay.
 
 ## Pane shell
 

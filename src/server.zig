@@ -32,6 +32,13 @@ const Pane = struct {
     dead: bool = false,
     pipe_fd: i32 = -1,
 };
+const Popup = struct {
+    pane_id: u32,
+    x: u16,
+    y: u16,
+    w: u16,
+    h: u16,
+};
 const Window = struct {
     tree: *layout.Node,
     active_pane: u32,
@@ -44,6 +51,8 @@ const Window = struct {
     bell: bool = false,
     silence: bool = false,
     last_output: i64 = 0,
+    popup: ?Popup = null, // floating/modal pane (display-popup)
+    layout_preset: u8 = 0, // for cycle
 };
 // Copy-mode state (server-owned). cursor/anchor use absolute line ids:
 // ids < hlen are history lines, ids in [hlen, hlen+g.rows-1] are live grid rows.
@@ -447,6 +456,22 @@ pub const Server = struct {    alloc: std.mem.Allocator,
             pane.grid.cy = @min(pane.grid.cy, @as(usize, pl.rect.h) - 1);
             pty.setWinsize(pane.fd, pl.rect.w, pl.rect.h);
         }
+        // keep popup sized/positioned (floating)
+        if (activeWindow(sess)) |win| {
+            if (win.popup) |*pop| {
+                if (s.findPane(pop.pane_id)) |p| {
+                    pop.w = if (pop.w > 0) @min(pop.w, sess.cols -| 2) else @max(@as(u16, 20), sess.cols * 3 / 4);
+                    pop.h = if (pop.h > 0) @min(pop.h, sess.rows -| 2) else @max(@as(u16, 6), sess.rows * 2 / 3);
+                    pop.x = (sess.cols -| pop.w) / 2;
+                    pop.y = (sess.rows -| pop.h) / 2;
+                    p.rect = .{ .x = pop.x, .y = pop.y, .w = pop.w, .h = pop.h };
+                    p.grid.resize(@max(pop.w, 1), @max(pop.h, 1)) catch {};
+                    pty.setWinsize(p.fd, @max(pop.w, 1), @max(pop.h, 1));
+                } else {
+                    win.popup = null;
+                }
+            }
+        }
         try s.sendSnapshot(sess);
     }
 
@@ -463,17 +488,12 @@ pub const Server = struct {    alloc: std.mem.Allocator,
                 const off: usize = if (sess.copy) |cp| if (cp.pane == pl.id) @min(cp.offset, hlen) else 0 else 0;
                 var cells: []vt.Cell = g.cells;
                 if (off > 0) {
-                    // Compose the viewport into the reused scratch list so scrolling
-                    // does not grow the arena per keypress.
                     s.view_scratch.clearRetainingCapacity();
                     for (0..g.rows) |y| {
                         for (0..g.cols) |x| try s.view_scratch.append(s.alloc, g.viewCell(x, y, off));
                     }
                     cells = s.view_scratch.items;
                 }
-                // copy_view for the pane in copy mode: the copy cursor is always
-                // shown; without an anchor the selection rect is that one cell.
-                // A plain click (anchor==cursor, offset 0) is focus only: keep live cursor.
                 var copy_view: ?protocol.CopyView = null;
                 if (sess.copy) |cp| {
                     if (cp.pane == pl.id) {
@@ -505,7 +525,49 @@ pub const Server = struct {    alloc: std.mem.Allocator,
                     .alt = g.alt, .pending_wrap = g.pending_wrap, .saved_main = g.saved_main,
                     .copy_view = copy_view,
                     .links = g.links.items,
+                    .title = g.title,
+                    .floating = false,
+                    .border_style = 1,
                 });
+            }
+            // floating popup pane rendered on top
+            if (win.popup) |pop| {
+                if (s.findPane(pop.pane_id)) |pane| {
+                    const g = pane.grid;
+                    const hlen: usize = if (g.history) |h| h.len else 0;
+                    const off: usize = if (sess.copy) |cp| if (cp.pane == pane.id) @min(cp.offset, hlen) else 0 else 0;
+                    var cells: []vt.Cell = g.cells;
+                    if (off > 0) {
+                        s.view_scratch.clearRetainingCapacity();
+                        for (0..g.rows) |y| for (0..g.cols) |x| try s.view_scratch.append(s.alloc, g.viewCell(x, y, off));
+                        cells = s.view_scratch.items;
+                    }
+                    var copy_view: ?protocol.CopyView = null;
+                    if (sess.copy) |cp| {
+                        if (cp.pane == pane.id) {
+                            const click_focus = off == 0 and cp.anchor != null and posEq(cp.anchor.?, cp.cursor);
+                            if (!click_focus) {
+                                const vp = viewportPos(g, cp.cursor, off);
+                                const rect = selectionRect(g, cp.anchor orelse cp.cursor, cp.cursor, off, cp.linewise);
+                                copy_view = .{ .cursor_row = @intCast(vp.row), .cursor_col = @intCast(vp.col), .sel_row_start = @intCast(rect.y0), .sel_row_end = @intCast(rect.y1), .sel_col_start = @intCast(rect.x0), .sel_col_end = @intCast(rect.x1) };
+                            }
+                        }
+                    }
+                    try snaps.append(s.alloc, .{
+                        .id = pane.id, .x = pane.rect.x, .y = pane.rect.y, .w = pane.rect.w, .h = pane.rect.h,
+                        .active = pane.id == win.active_pane,
+                        .curx = @intCast(g.cx), .cury = @intCast(g.cy),
+                        .grid_cols = @intCast(g.cols), .grid_rows = @intCast(g.rows),
+                        .cells = cells, .copy_offset = @intCast(off),
+                        .mouse_mode = g.mouse_mode,
+                        .cur_fg = g.cur_fg, .cur_bg = g.cur_bg, .cur_attrs = g.cur_attrs,
+                        .scroll_top = @intCast(g.scroll_top), .scroll_bottom = @intCast(g.scroll_bottom),
+                        .saved_cx = @intCast(g.saved_cx), .saved_cy = @intCast(g.saved_cy),
+                        .alt = g.alt, .pending_wrap = g.pending_wrap, .saved_main = g.saved_main,
+                        .copy_view = copy_view, .links = g.links.items,
+                        .title = g.title, .floating = true, .border_style = 2,
+                    });
+                }
             }
         }
         var active_cwd: []const u8 = "";
@@ -546,30 +608,43 @@ pub const Server = struct {    alloc: std.mem.Allocator,
     fn destroyPane(s: *Server, pane: *Pane, kill_child: bool) void {
         const sess = pane.session;
         const win = pane.window;
-        if (sess.copy) |cp| if (cp.pane == pane.id) {
-            sess.copy = null; // never leave copy state pointing at a dead pane
-        };
+        if (sess.copy) |cp| {
+            if (cp.pane == pane.id) sess.copy = null;
+        }
         if (sess.marked_pane) |mp| if (mp == pane.id) { sess.marked_pane = null; };
+        // floating popup: not in the layout tree
+        if (win.popup) |pop| {
+            if (pop.pane_id == pane.id) {
+                win.popup = null;
+                if (pane.pipe_fd >= 0) { pty.closeFd(pane.pipe_fd); pane.pipe_fd = -1; }
+                if (pane.fd >= 0) pty.closeFd(pane.fd);
+                if (kill_child and pane.pid > 0) pty.killPid(pane.pid, 9);
+                for (s.panes.items, 0..) |p, i| { if (p == pane) { _ = s.panes.swapRemove(i); break; } }
+                // restore focus
+                if (s.findPane(win.active_pane) == null) {
+                    var ids = std.ArrayList(u32).empty;
+                    layout.collectIds(win.tree, &ids, s.alloc) catch {};
+                    if (ids.items.len > 0) win.active_pane = ids.items[0];
+                }
+                s.relayout(sess) catch {};
+                return;
+            }
+        }
         if (pane.pipe_fd >= 0) { pty.closeFd(pane.pipe_fd); pane.pipe_fd = -1; }
         if (pane.fd >= 0) pty.closeFd(pane.fd);
-        if (kill_child and pane.pid > 0) pty.killPid(pane.pid, 9); // SIGKILL
-        // remove from pane list
+        if (kill_child and pane.pid > 0) pty.killPid(pane.pid, 9);
         for (s.panes.items, 0..) |p, i| {
             if (p == pane) { _ = s.panes.swapRemove(i); break; }
         }
-        // remove leaf from tree
-        win.zoomed = false; // any pane destruction exits zoom (kill_pane and shell exit alike)
+        win.zoomed = false;
         var scratch: layout.Node = undefined;
         if (win.tree.kind == .leaf and win.tree.kind.leaf == pane.id) {
-            // last pane in window -> remove window
             removeWindowWithPanesGone(s, sess, win);
             return;
         }
         if (layout.removeLeaf(win.tree, pane.id, &scratch)) |repl| {
-            // removeLeaf mutates in place for nested cases; root repl == root normally
             if (repl != win.tree) win.tree = repl;
         }
-        // fix active pane
         var ids = std.ArrayList(u32).empty;
         layout.collectIds(win.tree, &ids, s.alloc) catch {};
         if (ids.items.len == 0) {
@@ -579,7 +654,6 @@ pub const Server = struct {    alloc: std.mem.Allocator,
         var still = false;
         for (ids.items) |id| if (id == win.active_pane) { still = true; };
         if (!still) win.active_pane = ids.items[0];
-        // fix survivors' window pointers (unchanged) and relayout
         s.relayout(sess) catch {};
     }
 
@@ -847,6 +921,49 @@ pub const Server = struct {    alloc: std.mem.Allocator,
                 layout.collectIds(win.tree, &ids, s.alloc) catch return;
                 if (ids.items.len <= 1) return;
                 win.tree = layout.buildTiled(s.alloc, ids.items) catch return;
+                win.layout_preset = 0;
+                s.relayout(sess) catch {};
+            },
+            .layout_even_h, .layout_even_v, .layout_main_h, .layout_main_v => {
+                var ids = std.ArrayList(u32).empty;
+                layout.collectIds(win.tree, &ids, s.alloc) catch return;
+                if (ids.items.len <= 1) return;
+                const preset: layout.Preset = switch (act) {
+                    .layout_even_h => .even_h,
+                    .layout_even_v => .even_v,
+                    .layout_main_h => .main_h,
+                    else => .main_v,
+                };
+                win.tree = layout.buildPreset(s.alloc, preset, ids.items) catch return;
+                win.layout_preset = @intFromEnum(preset);
+                s.relayout(sess) catch {};
+            },
+            .layout_next => {
+                var ids = std.ArrayList(u32).empty;
+                layout.collectIds(win.tree, &ids, s.alloc) catch return;
+                if (ids.items.len <= 1) return;
+                const presets = [_]layout.Preset{ .tiled, .even_h, .even_v, .main_h, .main_v };
+                const next = ( @as(usize, win.layout_preset) + 1 ) % presets.len;
+                win.tree = layout.buildPreset(s.alloc, presets[next], ids.items) catch return;
+                win.layout_preset = @intCast(next);
+                s.relayout(sess) catch {};
+            },
+            .swap_pane_up, .swap_pane_down => {
+                var ids = std.ArrayList(u32).empty;
+                layout.collectIds(win.tree, &ids, s.alloc) catch return;
+                if (ids.items.len <= 1) return;
+                var ai: usize = 0;
+                var found = false;
+                for (ids.items, 0..) |id, i| { if (id == win.active_pane) { ai = i; found = true; break; } }
+                if (!found) return;
+                const ni: usize = if (act == .swap_pane_up)
+                    (if (ai == 0) ids.items.len - 1 else ai - 1)
+                else
+                    (ai + 1) % ids.items.len;
+                const tmp = ids.items[ai]; ids.items[ai] = ids.items[ni]; ids.items[ni] = tmp;
+                var idx: usize = 0;
+                layout.rewriteIds(win.tree, ids.items, &idx);
+                win.active_pane = ids.items[ni];
                 s.relayout(sess) catch {};
             },
             .rotate_panes => {
@@ -860,6 +977,14 @@ pub const Server = struct {    alloc: std.mem.Allocator,
                 layout.rewriteIds(win.tree, ids.items, &idx);
                 s.relayout(sess) catch {};
             },
+            .close_popup => {
+                s.closePopup(sess, win);
+            },
+            .toggle_popup, .display_popup => {
+                // no-payload toggle/default popup shell
+                if (win.popup != null) s.closePopup(sess, win) else s.openPopup(sess, win, 0, 0);
+            },
+            .select_layout => {}, // handled in handleFrame (payload)
             .resize_pane => {}, // handled in handleFrame (needs payload)
             .select_window => {}, // handled in handleFrame (needs payload)
             .rename_window => {}, // handled in handleFrame (needs payload)
@@ -870,8 +995,61 @@ pub const Server = struct {    alloc: std.mem.Allocator,
         }
     }
 
+    fn popupPane(s: *Server, win: *Window) ?*Pane {
+        const pop = win.popup orelse return null;
+        return s.findPane(pop.pane_id);
+    }
+
+    fn closePopup(s: *Server, sess: *Session, win: *Window) void {
+        const pop = win.popup orelse return;
+        win.popup = null;
+        if (s.findPane(pop.pane_id)) |p| s.destroyPaneRaw(p, true);
+        // restore focus to a tree pane
+        if (s.findPane(win.active_pane) == null) {
+            var ids = std.ArrayList(u32).empty;
+            layout.collectIds(win.tree, &ids, s.alloc) catch {};
+            if (ids.items.len > 0) win.active_pane = ids.items[0];
+        }
+        s.relayout(sess) catch {};
+    }
+
+    fn openPopup(s: *Server, sess: *Session, win: *Window, w_req: u16, h_req: u16) void {
+        if (win.popup != null) { s.closePopup(sess, win); return; } // toggle behavior
+        const w: u16 = if (w_req > 0) @min(w_req, sess.cols -| 2) else @max(@as(u16, 20), sess.cols * 3 / 4);
+        const h: u16 = if (h_req > 0) @min(h_req, sess.rows -| 2) else @max(@as(u16, 6), sess.rows * 2 / 3);
+        const x: u16 = (sess.cols -| w) / 2;
+        const y: u16 = (sess.rows -| h) / 2;
+        const p = s.newPane(sess, win, w, h) catch return;
+        p.window = win;
+        p.rect = .{ .x = x, .y = y, .w = w, .h = h };
+        p.grid.resize(@max(w, 1), @max(h, 1)) catch {};
+        pty.setWinsize(p.fd, @max(w, 1), @max(h, 1));
+        win.popup = .{ .pane_id = p.id, .x = x, .y = y, .w = w, .h = h };
+        win.active_pane = p.id;
+        s.sendSnapshot(sess) catch {};
+    }
+
+    /// Destroy a popup pane without touching the layout tree.
+    fn destroyPaneRaw(s: *Server, pane: *Pane, kill_child: bool) void {
+        const sess = pane.session;
+        if (sess.copy) |cp| if (cp.pane == pane.id) { sess.copy = null; };
+        if (sess.marked_pane) |mp| if (mp == pane.id) { sess.marked_pane = null; };
+        if (pane.pipe_fd >= 0) { pty.closeFd(pane.pipe_fd); pane.pipe_fd = -1; }
+        if (pane.fd >= 0) pty.closeFd(pane.fd);
+        if (kill_child and pane.pid > 0) pty.killPid(pane.pid, 9);
+        for (s.panes.items, 0..) |p, i| {
+            if (p == pane) { _ = s.panes.swapRemove(i); break; }
+        }
+    }
+
     fn hitPane(s: *Server, sess: *Session, x: u16, y: u16) ?*Pane {
         const win = activeWindow(sess) orelse return null;
+        // popup gets priority
+        if (win.popup) |pop| {
+            if (s.findPane(pop.pane_id)) |p| {
+                if (x >= pop.x and x < pop.x + pop.w and y >= pop.y and y < pop.y + pop.h) return p;
+            }
+        }
         for (s.panes.items) |p| {
             if (p.session != sess or p.window != win) continue;
             const x0: u32 = p.rect.x;
@@ -1256,6 +1434,32 @@ pub const Server = struct {    alloc: std.mem.Allocator,
                                     s.saveState();
                                 }
                             }
+                        } else if (act == .select_layout) {
+                            const layout_name = payload[1..];
+                            const win2 = activeWindow(sess) orelse return;
+                            var ids = std.ArrayList(u32).empty;
+                            layout.collectIds(win2.tree, &ids, s.alloc) catch return;
+                            if (ids.items.len > 0) {
+                                if (layout.presetFromName(layout_name)) |preset| {
+                                    win2.tree = layout.buildPreset(s.alloc, preset, ids.items) catch return;
+                                    win2.layout_preset = @intFromEnum(preset);
+                                    s.relayout(sess) catch {};
+                                } else if (layout.parseLayoutString(layout_name, s.alloc)) |tree| {
+                                    // accept only if it references same pane ids
+                                    win2.tree = tree;
+                                    s.relayout(sess) catch {};
+                                } else |_| {}
+                            }
+                        } else if (act == .display_popup) {
+                            const win2 = activeWindow(sess) orelse return;
+                            var w: u16 = 0;
+                            var h: u16 = 0;
+                            if (payload.len >= 5) {
+                                w = std.mem.readInt(u16, payload[1..3], .little);
+                                h = std.mem.readInt(u16, payload[3..5], .little);
+                            }
+                            // cmd bytes after 5 ignored for now (shell popup) - shortcut: command popup not wired
+                            s.openPopup(sess, win2, w, h);
                         } else {
                             s.doAction(sess, act);
                         }

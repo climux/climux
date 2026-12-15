@@ -497,6 +497,116 @@ fn buildTiledRec(alloc: std.mem.Allocator, ids: []const u32, vertical: bool) err
     return n;
 }
 
+fn buildChain(alloc: std.mem.Allocator, ids: []const u32, vertical: bool) error{OutOfMemory}!*Node {
+    if (ids.len <= 1) return Node.leaf(alloc, if (ids.len == 1) ids[0] else 0);
+    const left = try Node.leaf(alloc, ids[0]);
+    const right = try buildChain(alloc, ids[1..], vertical);
+    const n = try alloc.create(Node);
+    // give left 1/N of remaining
+    const n_total: u16 = @intCast(ids.len);
+    const ratio: u16 = @intCast(@max(@as(u32, 100), @min(@as(u32, 900), @as(u32, 1000) / n_total)));
+    n.* = .{ .kind = .{ .split = .{ .vertical = vertical, .ratio = ratio, .left = left, .right = right } } };
+    return n;
+}
+
+pub fn buildEvenH(alloc: std.mem.Allocator, ids: []const u32) error{OutOfMemory}!*Node { return buildChain(alloc, ids, true); }
+pub fn buildEvenV(alloc: std.mem.Allocator, ids: []const u32) error{OutOfMemory}!*Node { return buildChain(alloc, ids, false); }
+
+pub fn buildMainH(alloc: std.mem.Allocator, ids: []const u32) error{OutOfMemory}!*Node {
+    if (ids.len <= 1) return Node.leaf(alloc, if (ids.len == 1) ids[0] else 0);
+    const main = try Node.leaf(alloc, ids[0]);
+    const rest = try buildChain(alloc, ids[1..], false);
+    const n = try alloc.create(Node);
+    n.* = .{ .kind = .{ .split = .{ .vertical = true, .ratio = 500, .left = main, .right = rest } } };
+    return n;
+}
+pub fn buildMainV(alloc: std.mem.Allocator, ids: []const u32) error{OutOfMemory}!*Node {
+    if (ids.len <= 1) return Node.leaf(alloc, if (ids.len == 1) ids[0] else 0);
+    const main = try Node.leaf(alloc, ids[0]);
+    const rest = try buildChain(alloc, ids[1..], true);
+    const n = try alloc.create(Node);
+    n.* = .{ .kind = .{ .split = .{ .vertical = false, .ratio = 500, .left = main, .right = rest } } };
+    return n;
+}
+
+pub const Preset = enum { tiled, even_h, even_v, main_h, main_v };
+pub fn presetFromName(name: []const u8) ?Preset {
+    if (std.mem.eql(u8, name, "tiled")) return .tiled;
+    if (std.mem.eql(u8, name, "even-horizontal") or std.mem.eql(u8, name, "even-h")) return .even_h;
+    if (std.mem.eql(u8, name, "even-vertical") or std.mem.eql(u8, name, "even-v")) return .even_v;
+    if (std.mem.eql(u8, name, "main-horizontal") or std.mem.eql(u8, name, "main-h")) return .main_h;
+    if (std.mem.eql(u8, name, "main-vertical") or std.mem.eql(u8, name, "main-v")) return .main_v;
+    return null;
+}
+
+pub fn formatLayout(node: *Node, out: *std.ArrayList(u8), alloc: std.mem.Allocator) !void {
+    switch (node.kind) {
+        .leaf => |id| {
+            var tmp: [16]u8 = undefined;
+            const s = std.fmt.bufPrint(&tmp, "{d}", .{id}) catch return;
+            try out.appendSlice(alloc, s);
+        },
+        .split => |sp| {
+            try out.append(alloc, if (sp.vertical) 'V' else 'H');
+            var tmp: [8]u8 = undefined;
+            const s = std.fmt.bufPrint(&tmp, "{d}", .{sp.ratio}) catch return;
+            try out.appendSlice(alloc, s);
+            try out.append(alloc, '(');
+            try formatLayout(sp.left, out, alloc);
+            try out.append(alloc, ',');
+            try formatLayout(sp.right, out, alloc);
+            try out.append(alloc, ')');
+        },
+    }
+}
+
+const LParse = struct {
+    buf: []const u8,
+    pos: usize = 0,
+    fn peek(self: *LParse) ?u8 { return if (self.pos < self.buf.len) self.buf[self.pos] else null; }
+    fn take(self: *LParse) ?u8 { if (self.pos >= self.buf.len) return null; const c = self.buf[self.pos]; self.pos += 1; return c; }
+    fn num(self: *LParse) ?u32 {
+        const start = self.pos;
+        while (self.pos < self.buf.len and self.buf[self.pos] >= '0' and self.buf[self.pos] <= '9') self.pos += 1;
+        if (self.pos == start) return null;
+        return std.fmt.parseInt(u32, self.buf[start..self.pos], 10) catch null;
+    }
+};
+fn parseLayoutNode(p: *LParse, alloc: std.mem.Allocator) error{ BadLayout, OutOfMemory }!*Node {
+    const c = p.peek() orelse return error.BadLayout;
+    if (c == 'V' or c == 'H') {
+        _ = p.take();
+        const ratio32 = p.num() orelse return error.BadLayout;
+        if ((p.take() orelse 0) != '(') return error.BadLayout;
+        const left = try parseLayoutNode(p, alloc);
+        errdefer freeTree(alloc, left);
+        if ((p.take() orelse 0) != ',') return error.BadLayout;
+        const right = try parseLayoutNode(p, alloc);
+        errdefer freeTree(alloc, right);
+        if ((p.take() orelse 0) != ')') return error.BadLayout;
+        const n = try alloc.create(Node);
+        n.* = .{ .kind = .{ .split = .{ .vertical = c == 'V', .ratio = @intCast(std.math.clamp(ratio32, 100, 900)), .left = left, .right = right } } };
+        return n;
+    }
+    const id = p.num() orelse return error.BadLayout;
+    return Node.leaf(alloc, id);
+}
+pub fn parseLayoutString(s: []const u8, alloc: std.mem.Allocator) !*Node {
+    var p = LParse{ .buf = s };
+    const n = try parseLayoutNode(&p, alloc);
+    if (p.pos != p.buf.len) { freeTree(alloc, n); return error.BadLayout; }
+    return n;
+}
+pub fn buildPreset(alloc: std.mem.Allocator, preset: Preset, ids: []const u32) error{OutOfMemory}!*Node {
+    return switch (preset) {
+        .tiled => buildTiled(alloc, ids),
+        .even_h => buildEvenH(alloc, ids),
+        .even_v => buildEvenV(alloc, ids),
+        .main_h => buildMainH(alloc, ids),
+        .main_v => buildMainV(alloc, ids),
+    };
+}
+
 /// Rewrite leaf ids in pre-order from `ids`.
 pub fn rewriteIds(node: *Node, ids: []const u32, idx: *usize) void {
     switch (node.kind) {

@@ -68,6 +68,17 @@ pub const Action = enum(u8) {
     pipe_pane = 42, // payload: file path bytes; empty = stop piping
     move_window = 43, // payload: target session name bytes
     select_pane = 44, // payload: [u32 pane_id LE]
+    layout_even_h = 45,
+    layout_even_v = 46,
+    layout_main_h = 47,
+    layout_main_v = 48,
+    layout_next = 49, // cycle presets
+    swap_pane_up = 50,
+    swap_pane_down = 51,
+    select_layout = 52, // payload: preset name or layout string
+    display_popup = 53, // payload: [w u16][h u16][cmd bytes] (empty cmd = shell)
+    close_popup = 54,
+    toggle_popup = 55,
 };
 
 pub const HelloMode = enum(u8) { attach = 0, command = 1 };pub const CmdKind = enum(u8) { none = 0, list_sessions = 1, kill_session = 2, kill_server = 3, new_session = 4 };
@@ -203,6 +214,9 @@ pub const PaneSnap = struct {
     alt: bool = false, pending_wrap: bool = false, saved_main: ?[]vt.Cell = null,
     copy_view: ?CopyView = null,
     links: []const []u8 = &.{},
+    title: []const u8 = "",
+    floating: bool = false,
+    border_style: u8 = 1, // 0=none 1=single 2=double 3=heavy
 };
 
 /// Copy-mode selection view for the pane in copy mode: viewport coords.
@@ -273,6 +287,9 @@ pub fn snapshotPayload(alloc: std.mem.Allocator, s: Snapshot) ![]u8 {
         }
         try w16(&b, alloc, @intCast(p.links.len));
         for (p.links) |lnk| { try w16(&b, alloc, @intCast(lnk.len)); try b.appendSlice(alloc, lnk); }
+        try w16(&b, alloc, @intCast(p.title.len)); try b.appendSlice(alloc, p.title);
+        try b.append(alloc, @intFromBool(p.floating));
+        try b.append(alloc, p.border_style);
     }
     try w16(&b, alloc, @intCast(s.cwd.len)); try b.appendSlice(alloc, s.cwd);
     for (s.window_names) |wn| {
@@ -354,6 +371,14 @@ pub fn parseSnapshot(alloc: std.mem.Allocator, p: []const u8) !Snapshot {
                 ok = li + 1;
             }
             panes[i].links = arr;
+        }
+        if (r.i + 2 <= r.p.len) {
+            const tlen = try r.rd16();
+            panes[i].title = try r.take(tlen);
+        }
+        if (r.i + 2 <= r.p.len) {
+            panes[i].floating = (try r.rd8()) != 0;
+            panes[i].border_style = try r.rd8();
         }
     }
     var cwd: []const u8 = "";
