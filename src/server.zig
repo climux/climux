@@ -29,11 +29,14 @@ const Pane = struct {
     session: *Session,
     window: *Window,
     rect: layout.Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 }, // last laid-out screen box
+    dead: bool = false,
 };
 const Window = struct {
     tree: *layout.Node,
     active_pane: u32,
     zoomed: bool = false,
+    sync: bool = false,
+    remain_on_exit: bool = false,
     name: []u8 = &.{},
 };
 // Copy-mode state (server-owned). cursor/anchor use absolute line ids:
@@ -57,6 +60,7 @@ const Session = struct {
     rows: u16 = 24,
     copy: ?Copy = null,
     border_drag: bool = false,
+    marked_pane: ?u32 = null,
 };
 const Client = struct {
     fd: i32,
@@ -366,6 +370,18 @@ pub const Server = struct {    alloc: std.mem.Allocator,
         return p;
     }
 
+    fn respawnPane(s: *Server, pane: *Pane) !void {
+        const cwd = if (!pane.dead and pane.pid > 0) s.paneCwd(pane) else "";
+        if (pane.fd >= 0) pty.closeFd(pane.fd);
+        if (pane.pid > 0) pty.killPid(pane.pid, 9);
+        const sp = try pty.spawnPane(s.alloc, s.shell, @max(pane.rect.w, 1), @max(pane.rect.h, 1), if (cwd.len > 0) cwd else null);
+        pane.pid = sp.pid;
+        pane.fd = sp.fd;
+        pane.dead = false;
+        pane.grid = try vt.Grid.init(s.alloc, @max(pane.rect.w, 1), @max(pane.rect.h, 1));
+        try pane.grid.enableHistory();
+    }
+
     fn newWindow(s: *Server, sess: *Session, cols: u16, rows: u16) !*Window {
         const w = try s.alloc.create(Window);
         const p = try s.newPane(sess, w, cols, rows);
@@ -497,8 +513,9 @@ pub const Server = struct {    alloc: std.mem.Allocator,
         if (sess.copy) |cp| if (cp.pane == pane.id) {
             sess.copy = null; // never leave copy state pointing at a dead pane
         };
-        pty.closeFd(pane.fd);
-        if (kill_child) pty.killPid(pane.pid, 9); // SIGKILL
+        if (sess.marked_pane) |mp| if (mp == pane.id) { sess.marked_pane = null; };
+        if (pane.fd >= 0) pty.closeFd(pane.fd);
+        if (kill_child and pane.pid > 0) pty.killPid(pane.pid, 9); // SIGKILL
         // remove from pane list
         for (s.panes.items, 0..) |p, i| {
             if (p == pane) { _ = s.panes.swapRemove(i); break; }
@@ -751,6 +768,46 @@ pub const Server = struct {    alloc: std.mem.Allocator,
                 if (sess.windows.items.len > 0) sess.active_win = (sess.active_win + sess.windows.items.len - 1) % sess.windows.items.len;
                 s.relayout(sess) catch {};
             },
+            .toggle_sync => {
+                win.sync = !win.sync;
+                s.sendSnapshot(sess) catch {};
+            },
+            .toggle_remain_on_exit => {
+                win.remain_on_exit = !win.remain_on_exit;
+            },
+            .respawn_pane => {
+                if (s.activePane(sess)) |p| {
+                    s.respawnPane(p) catch return;
+                    s.relayout(sess) catch {};
+                }
+            },
+            .mark_pane => {
+                if (s.activePane(sess)) |p| {
+                    sess.marked_pane = if (sess.marked_pane == p.id) null else p.id;
+                }
+            },
+            .swap_marked => {
+                const marked = sess.marked_pane orelse return;
+                const active = s.activePane(sess) orelse return;
+                if (marked == active.id) return;
+                var stack = std.ArrayList(*layout.Node).empty;
+                stack.append(s.alloc, win.tree) catch return;
+                var found_m = false;
+                var found_a = false;
+                while (stack.items.len > 0) {
+                    const n = stack.pop().?;
+                    switch (n.kind) {
+                        .leaf => |id| {
+                            if (id == marked) { n.kind = .{ .leaf = active.id }; found_m = true; } else if (id == active.id) { n.kind = .{ .leaf = marked }; found_a = true; }
+                        },
+                        .split => |sp| {
+                            stack.append(s.alloc, sp.right) catch {};
+                            stack.append(s.alloc, sp.left) catch {};
+                        },
+                    }
+                }
+                if (found_m and found_a) s.relayout(sess) catch {};
+            },
             .select_window => {}, // handled in handleFrame (needs payload)
             .rename_window => {}, // handled in handleFrame (needs payload)
             .rename_session => {}, // handled in handleFrame (needs payload)
@@ -953,7 +1010,15 @@ pub const Server = struct {    alloc: std.mem.Allocator,
             .input => {
                 if (cl.session_name) |name| {
                     if (s.findSession(name)) |sess| {
-                        if (s.activePane(sess)) |p| pty.writeAllRaw(p.fd, payload) catch {};
+                        if (activeWindow(sess)) |win| {
+                            if (win.sync) {
+                                for (s.panes.items) |p| {
+                                    if (p.session == sess and p.window == win and !p.dead) pty.writeAllRaw(p.fd, payload) catch {};
+                                }
+                            } else if (s.activePane(sess)) |p| {
+                                if (!p.dead) pty.writeAllRaw(p.fd, payload) catch {};
+                            }
+                        }
                     }
                 }
             },
@@ -1267,8 +1332,15 @@ pub const Server = struct {    alloc: std.mem.Allocator,
             const pid = c.waitpid(-1, &status, c.W.NOHANG);
             if (pid <= 0) break;
             if (s.findPaneByPid(@intCast(pid))) |p| {
-                // mark by destroying; fd may still be open (EOF pending) - destroy handles
-                s.destroyPane(p, false);
+                if (p.window.remain_on_exit and !p.dead) {
+                    pty.closeFd(p.fd);
+                    p.fd = -1;
+                    p.pid = -1;
+                    p.dead = true;
+                    s.sendSnapshot(p.session) catch {};
+                } else {
+                    s.destroyPane(p, false);
+                }
             }
         }
     }
@@ -1317,7 +1389,7 @@ pub const Server = struct {    alloc: std.mem.Allocator,
             }
             // snapshot pane list (fds) since handlers mutate
             var pane_fds = std.ArrayList(i32).empty;
-            for (s.panes.items) |p| try pane_fds.append(s.alloc, p.fd);
+            for (s.panes.items) |p| if (p.fd >= 0) try pane_fds.append(s.alloc, p.fd);
             for (pane_fds.items) |fd| {
                 try pollfds.append(s.alloc, .{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 });
                 try kinds.append(s.alloc, 3); try refs.append(s.alloc, fd);

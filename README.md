@@ -153,9 +153,11 @@ Search: `Ctrl-A /` opens a prompt; Enter jumps to a match; in copy mode `n`/`N` 
 ### Command mode
 
 `Ctrl-A :` opens a `:` prompt on the status row. Type a climux command without
-the leading `climux` (for example `window close`, `window rename job-a`,
-`session close`, `session rename work`, `config set shell /bin/bash`) and press
-Enter; Esc cancels.
+the leading `climux` and press Enter; Esc cancels.
+
+Examples: `window close`, `window rename job-a`, `window sync`,
+`window remain-on-exit`, `pane respawn`, `pane mark`, `pane swap`,
+`session close`, `session rename work`, `config set shell /bin/bash`.
 
 ## Mouse
 

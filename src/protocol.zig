@@ -56,6 +56,11 @@ pub const Action = enum(u8) {
     rename_window = 30, // payload: [u16 window_index LE][name bytes]
     rename_session = 31, // payload: [name bytes]
     copy_toggle_line = 32, // toggle line-wise selection in copy mode
+    toggle_sync = 33,
+    respawn_pane = 34,
+    mark_pane = 35,
+    swap_marked = 36,
+    toggle_remain_on_exit = 37,
 };
 
 pub const HelloMode = enum(u8) { attach = 0, command = 1 };pub const CmdKind = enum(u8) { none = 0, list_sessions = 1, kill_session = 2, kill_server = 3, new_session = 4 };

@@ -656,6 +656,33 @@ fn execCommandLine(alloc: std.mem.Allocator, cl: *Client, io: std.Io, fd: i32, s
                     sendFrame(alloc, fd, .action, p.items) catch {};
                 }
                 return .none;
+            } else if (std.mem.eql(u8, t[1], "sync")) {
+                const one = [_]u8{@intFromEnum(protocol.Action.toggle_sync)};
+                sendFrame(alloc, fd, .action, &one) catch {};
+                return .none;
+            } else if (std.mem.eql(u8, t[1], "remain-on-exit")) {
+                const one = [_]u8{@intFromEnum(protocol.Action.toggle_remain_on_exit)};
+                sendFrame(alloc, fd, .action, &one) catch {};
+                return .none;
+            }
+        }
+        return .none;
+    }
+
+    if (std.mem.eql(u8, t[0], "pane")) {
+        if (t.len >= 2) {
+            if (std.mem.eql(u8, t[1], "respawn")) {
+                const one = [_]u8{@intFromEnum(protocol.Action.respawn_pane)};
+                sendFrame(alloc, fd, .action, &one) catch {};
+                return .none;
+            } else if (std.mem.eql(u8, t[1], "mark")) {
+                const one = [_]u8{@intFromEnum(protocol.Action.mark_pane)};
+                sendFrame(alloc, fd, .action, &one) catch {};
+                return .none;
+            } else if (std.mem.eql(u8, t[1], "swap")) {
+                const one = [_]u8{@intFromEnum(protocol.Action.swap_marked)};
+                sendFrame(alloc, fd, .action, &one) catch {};
+                return .none;
             }
         }
         return .none;
