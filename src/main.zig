@@ -68,11 +68,7 @@ fn run(init: std.process.Init) !u8 {
         return config.runCommand(init.arena.allocator(), init.io, init.environ_map, items[1..]);
     }
 
-    // Evaluated once, by the client/argv process only; strings live in the arena.
-    const cfg = config.load(init.arena.allocator(), init.io, init.environ_map);
-
-    // `server start`: foreground daemon in-process (was the hidden-daemon check).
-    // The server never evaluates the config: it receives the shell string.
+    // `server start`: foreground daemon in-process.
     if (items.len > 0 and std.mem.eql(u8, items[0], "server") and
         items.len > 1 and std.mem.eql(u8, items[1], "start"))
     {
@@ -80,14 +76,19 @@ fn run(init: std.process.Init) !u8 {
         const arena_alloc = init.arena.allocator();
         const sock = try pty.socketPath(arena_alloc);
         const state_path = (try state_mod.path(arena_alloc, init.environ_map)) orelse "";
-        var srv = server_mod.Server{ .alloc = arena_alloc, .shell = cfg.shell, .state_path = state_path, .io = init.io };
+        _ = config.load(init.arena.allocator(), init.io, init.environ_map); // hook (runs before listen)
+        var srv = server_mod.Server{ .alloc = arena_alloc, .shell = (config.Config{}).shell, .state_path = state_path, .io = init.io };
         try srv.runSocket(sock);
         return 0;
     }
 
+    const sock_path = try pty.socketPath(alloc);
+    defer alloc.free(sock_path);
+    try client.ensureServer(alloc, sock_path);
+    _ = config.load(init.arena.allocator(), init.io, init.environ_map); // hook: server is up
+    const cfg = config.Config{};
+
     if (items.len == 0) {
-        const sock_path = try pty.socketPath(alloc);
-        defer alloc.free(sock_path);
         var target_owned: ?[]u8 = null;
         defer if (target_owned) |s| alloc.free(s);
         var target: []const u8 = cfg.default_session;
@@ -105,9 +106,6 @@ fn run(init: std.process.Init) !u8 {
     }
     const cmd = items[0];
     const rest = items[1..];
-
-    const sock_path = try pty.socketPath(alloc);
-    defer alloc.free(sock_path);
 
     if (std.mem.eql(u8, cmd, "session")) {
         if (rest.len == 0) return unknownCmd("session");

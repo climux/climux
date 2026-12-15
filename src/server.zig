@@ -428,19 +428,23 @@ pub const Server = struct {    alloc: std.mem.Allocator,
                 }
                 // copy_view for the pane in copy mode: the copy cursor is always
                 // shown; without an anchor the selection rect is that one cell.
+                // A plain click (anchor==cursor, offset 0) is focus only: keep live cursor.
                 var copy_view: ?protocol.CopyView = null;
                 if (sess.copy) |cp| {
                     if (cp.pane == pl.id) {
-                        const vp = viewportPos(g, cp.cursor, off);
-                        const rect = selectionRect(g, cp.anchor orelse cp.cursor, cp.cursor, off);
-                        copy_view = .{
-                            .cursor_row = @intCast(vp.row),
-                            .cursor_col = @intCast(vp.col),
-                            .sel_row_start = @intCast(rect.y0),
-                            .sel_row_end = @intCast(rect.y1),
-                            .sel_col_start = @intCast(rect.x0),
-                            .sel_col_end = @intCast(rect.x1),
-                        };
+                        const click_focus = off == 0 and cp.anchor != null and posEq(cp.anchor.?, cp.cursor);
+                        if (!click_focus) {
+                            const vp = viewportPos(g, cp.cursor, off);
+                            const rect = selectionRect(g, cp.anchor orelse cp.cursor, cp.cursor, off);
+                            copy_view = .{
+                                .cursor_row = @intCast(vp.row),
+                                .cursor_col = @intCast(vp.col),
+                                .sel_row_start = @intCast(rect.y0),
+                                .sel_row_end = @intCast(rect.y1),
+                                .sel_col_start = @intCast(rect.x0),
+                                .sel_col_end = @intCast(rect.x1),
+                            };
+                        }
                     }
                 }
                 try snaps.append(s.alloc, .{
@@ -889,7 +893,7 @@ pub const Server = struct {    alloc: std.mem.Allocator,
                     },
                     .new_session => {
                         if (s.findSession(h.name) != null) {
-                            s.sendText(cl.fd, .err, "duplicate session");
+                            s.sendText(cl.fd, .result, "warning: session exists");
                         } else {
                             _ = try s.newSession(h.name, cols, rows);
                             s.sendText(cl.fd, .result, "created");

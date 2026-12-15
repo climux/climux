@@ -1,5 +1,5 @@
-//! Optional user config: a POSIX sh script evaluated once by the client/argv
-//! process. The server never evaluates it (plan §Config).
+//! Optional user config hook: a POSIX sh script executed once by the client/argv
+//! process for side effects. No key/value parsing. Server never runs it.
 const std = @import("std");
 
 pub const Config = struct {
@@ -112,9 +112,8 @@ fn warn(comptime fmt: []const u8, args: anytype) void {
     std.debug.print("climux: config: " ++ fmt ++ "\n", args);
 }
 
-/// Evaluate the config once. The only side effect: `/bin/sh` runs the file
-/// with the path as `$1` (never interpolated). Any failure warns once and
-/// keeps the defaults; config is never fatal.
+/// Run the config file as a side-effect hook once. No key/value parsing.
+/// Any failure warns once and keeps defaults; config is never fatal.
 pub fn load(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map) Config {
     const found = path(alloc, env) catch return .{};
     const cfg_path = found orelse return .{};
@@ -123,9 +122,7 @@ pub fn load(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Enviro
         error.FileNotFound => return .{}, // absent config is normal: silent
         else => {},
     };
-    const script =
-        ". \"$1\"; printf 'prefix=%s\\n' \"${prefix-}\"; printf 'default_session=%s\\n' \"${default_session-}\"; printf 'shell=%s\\n' \"${shell-}\"";
-    const argv = [_][]const u8{ "/bin/sh", "-c", script, "sh", cfg_path };
+    const argv = [_][]const u8{ "/bin/sh", cfg_path };
     const res = std.process.run(alloc, io, .{
         .argv = &argv,
         .stdout_limit = .limited(64 * 1024),
@@ -140,34 +137,8 @@ pub fn load(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Enviro
         .exited => |c| c,
         else => 255,
     };
-    if (code != 0) {
-        warn("evaluation failed (exit {d})", .{code});
-        return .{};
-    }
-    const raw = parseRaw(res.stdout);
-    var cfg = Config{};
-    if (raw.prefix) |v| {
-        if (parsePrefix(v)) |b| {
-            cfg.prefix = b;
-        } else {
-            warn("bad value for 'prefix': '{s}'", .{v});
-        }
-    }
-    if (raw.default_session) |v| {
-        if (validName(v)) {
-            cfg.default_session = alloc.dupe(u8, v) catch return cfg;
-        } else {
-            warn("bad value for 'default_session': '{s}'", .{v});
-        }
-    }
-    if (raw.shell) |v| {
-        if (validShell(v)) {
-            cfg.shell = alloc.dupe(u8, v) catch return cfg;
-        } else {
-            warn("bad value for 'shell': '{s}'", .{v});
-        }
-    }
-    return cfg;
+    if (code != 0) warn("hook failed (exit {d})", .{code});
+    return .{};
 }
 
 /// Returns the new file content. `value == null` removes every `<key>=` line.
@@ -408,7 +379,7 @@ test "prefix: C-<letter> case-insensitive, invalid rejected" {
     try std.testing.expectEqual(@as(u8, 0x01), parseOutput("prefix=xyz\n").prefix);
 }
 
-test "load: /bin/sh eval of CLIMUX_CONFIG, syntax error keeps defaults" {
+test "load: runs config as side-effect hook, returns defaults" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -422,15 +393,17 @@ test "load: /bin/sh eval of CLIMUX_CONFIG, syntax error keeps defaults" {
     var env = std.process.Environ.Map.init(a);
     defer env.deinit();
 
-    try tmp.dir.writeFile(io, .{ .sub_path = "config", .data =
-        \\#!/bin/sh
-        \\prefix=C-b
-        \\default_session=work
-    });
-    try env.put("CLIMUX_CONFIG", try std.fmt.allocPrint(a, "{s}/config", .{pbuf[0..plen]}));
+    // Hook executes (side effect) but does not configure vars.
+    const cfg_path = try std.fmt.allocPrint(a, "{s}/config", .{pbuf[0..plen]});
+    const marker = try std.fmt.allocPrint(a, "{s}/config.ran", .{pbuf[0..plen]});
+    const script = try std.fmt.allocPrint(a, "#!/bin/sh\n: > \"{s}\"\nprefix=C-b\ndefault_session=work\n", .{marker});
+    try tmp.dir.writeFile(io, .{ .sub_path = "config", .data = script });
+    try env.put("CLIMUX_CONFIG", cfg_path);
     const cfg = load(a, io, &env);
-    try std.testing.expectEqual(@as(u8, 0x02), cfg.prefix);
-    try std.testing.expectEqualStrings("work", cfg.default_session);
+    try std.testing.expectEqual(@as(u8, 0x01), cfg.prefix);
+    try std.testing.expectEqualStrings("default", cfg.default_session);
+    try std.testing.expectEqualStrings("/bin/bash", cfg.shell);
+    _ = try tmp.dir.statFile(io, "config.ran", .{});
 
     try tmp.dir.writeFile(io, .{ .sub_path = "bad", .data = "if\n" });
     try env.put("CLIMUX_CONFIG", try std.fmt.allocPrint(a, "{s}/bad", .{pbuf[0..plen]}));
@@ -443,7 +416,7 @@ test "load: /bin/sh eval of CLIMUX_CONFIG, syntax error keeps defaults" {
     try std.testing.expectEqual(@as(u8, 0x01), missing.prefix);
     try std.testing.expectEqualStrings("default", missing.default_session);
 
-    // Timeout (2 s) kills the eval: defaults + one warning, never fatal. Adding ~2 s.
+    // Timeout (2 s) kills the hook: defaults + one warning, never fatal. Adding ~2 s.
     try tmp.dir.writeFile(io, .{ .sub_path = "slow", .data =
         \\#!/bin/sh
         \\sleep 5
@@ -500,7 +473,7 @@ test "editValue: empty content and missing trailing newline" {
     try std.testing.expectEqualStrings("", none);
 }
 
-test "editValue output, sourced by /bin/sh, yields the written values" {
+test "editValue output is written; load runs hook and returns defaults" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -524,12 +497,12 @@ test "editValue output, sourced by /bin/sh, yields the written values" {
     try env.put("CLIMUX_CONFIG", try std.fmt.allocPrint(a, "{s}/config", .{pbuf[0..plen]}));
 
     const cfg = load(a, io, &env);
-    try std.testing.expectEqual(@as(u8, 0x02), cfg.prefix);
-    try std.testing.expectEqualStrings("work", cfg.default_session);
-    try std.testing.expectEqualStrings("/bin/sh", cfg.shell);
+    try std.testing.expectEqual(@as(u8, 0x01), cfg.prefix);
+    try std.testing.expectEqualStrings("default", cfg.default_session);
+    try std.testing.expectEqualStrings("/bin/bash", cfg.shell);
 }
 
-test "load: shell from file, invalid shell keeps default" {
+test "load: hook runs but values are not read" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -544,15 +517,11 @@ test "load: shell from file, invalid shell keeps default" {
     try env.put("CLIMUX_CONFIG", try std.fmt.allocPrint(a, "{s}/config", .{pbuf[0..plen]}));
 
     try tmp.dir.writeFile(io, .{ .sub_path = "config", .data = "#!/bin/sh\nshell=/bin/sh\n" });
-    const ok = load(a, io, &env);
-    try std.testing.expectEqualStrings("/bin/sh", ok.shell);
-
-    try tmp.dir.writeFile(io, .{ .sub_path = "config", .data = "#!/bin/sh\nshell=bash\n" });
-    const bad = load(a, io, &env);
-    try std.testing.expectEqualStrings("/bin/bash", bad.shell);
+    const cfg = load(a, io, &env);
+    try std.testing.expectEqualStrings("/bin/bash", cfg.shell);
 }
 
-test "runCommand: set/get/list/unset on a temp config" {
+test "runCommand: set/unset edit file; get/list return defaults" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -576,10 +545,11 @@ test "runCommand: set/get/list/unset on a temp config" {
     const twice = try tmp.dir.readFileAlloc(io, "config", a, .limited(1 << 20));
     try std.testing.expectEqualStrings("#!/bin/sh\nprefix=C-c\n", twice);
 
+    // Config is a side-effect hook now; get/list do not read file values.
     const got = try captureRun(a, io, &env, &tmp, &.{ "get", "prefix" });
-    try std.testing.expectEqualStrings("C-c\n", got);
+    try std.testing.expectEqualStrings("C-a\n", got);
     const listed = try captureRun(a, io, &env, &tmp, &.{ "list" });
-    try std.testing.expectEqualStrings("prefix=C-c\ndefault_session=default\nshell=/bin/bash\n", listed);
+    try std.testing.expectEqualStrings("prefix=C-a\ndefault_session=default\nshell=/bin/bash\n", listed);
 
     // Unset removes the line; unset on a missing file is a no-op success.
     try std.testing.expectEqual(@as(u8, 0), try runCommand(a, io, &env, &.{ "unset", "prefix" }));
@@ -591,7 +561,7 @@ test "runCommand: set/get/list/unset on a temp config" {
     try std.testing.expectError(error.FileNotFound, tmp.dir.readFileAlloc(io, "absent", a, .limited(1 << 20)));
 }
 
-test "runCommand: get/list reflect conditional assignments from the file" {
+test "runCommand: get/list return defaults (hook, no file parsing)" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -606,19 +576,16 @@ test "runCommand: get/list reflect conditional assignments from the file" {
     try env.put("CLIMUX_CONFIG", try std.fmt.allocPrint(a, "{s}/config", .{pbuf[0..plen]}));
     try tmp.dir.writeFile(io, .{ .sub_path = "config", .data =
         \\#!/bin/sh
-        \\enabled=1
-        \\[ "$enabled" = 1 ] && prefix=C-z
-        \\if [ -n "$1" ]; then
-        \\  default_session=cond
-        \\fi
+        \\prefix=C-z
+        \\default_session=cond
     });
 
     const prefix = try captureRun(a, io, &env, &tmp, &.{ "get", "prefix" });
-    try std.testing.expectEqualStrings("C-z\n", prefix);
+    try std.testing.expectEqualStrings("C-a\n", prefix);
     const session = try captureRun(a, io, &env, &tmp, &.{ "get", "default_session" });
-    try std.testing.expectEqualStrings("cond\n", session);
+    try std.testing.expectEqualStrings("default\n", session);
     const listed = try captureRun(a, io, &env, &tmp, &.{ "list" });
-    try std.testing.expectEqualStrings("prefix=C-z\ndefault_session=cond\nshell=/bin/bash\n", listed);
+    try std.testing.expectEqualStrings("prefix=C-a\ndefault_session=default\nshell=/bin/bash\n", listed);
 }
 
 test "runCommand: invalid values, unknown keys and argument errors leave the file unchanged" {
