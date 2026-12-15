@@ -2,15 +2,28 @@
 //! Device-status replies are appended to a caller-provided buffer.
 const std = @import("std");
 
+pub const default_color: u32 = 0xFFFF_FFFF;
 pub const Cell = struct {
     cp: u21 = ' ',
-    fg: u16 = 0xFFFF, // 0xFFFF = default, else palette index 0..255
-    bg: u16 = 0xFFFF,
-    attrs: u8 = 0, // bit0 bold, bit1 reverse, bit2 underline
+    fg: u32 = default_color, // default, palette 0..255, or truecolor (rgbColor)
+    bg: u32 = default_color,
+    ul: u32 = default_color, // underline color
+    attrs: u8 = 0, // bit0 bold bit1 reverse bit2 underline bit3 italic bit4 dim bit5 strike
 };
 pub const attr_bold: u8 = 1;
 pub const attr_reverse: u8 = 2;
 pub const attr_underline: u8 = 4;
+pub const attr_italic: u8 = 8;
+pub const attr_dim: u8 = 16;
+pub const attr_strike: u8 = 32;
+
+pub fn rgbColor(r: u8, g: u8, b: u8) u32 {
+    return 0x0100_0000 | (@as(u32, r) << 16) | (@as(u32, g) << 8) | @as(u32, b);
+}
+pub fn isRgb(c: u32) bool { return c & 0xFF00_0000 == 0x0100_0000; }
+pub fn rgbR(c: u32) u8 { return @intCast((c >> 16) & 0xFF); }
+pub fn rgbG(c: u32) u8 { return @intCast((c >> 8) & 0xFF); }
+pub fn rgbB(c: u32) u8 { return @intCast(c & 0xFF); }
 
 /// Scrollback lines retained per server pane. Constant by decision (no config key).
 pub const history_cap: usize = 2000;
@@ -102,7 +115,7 @@ fn rgbTo256(r: u8, g: u8, b: u8) u16 {
     return 16 + 36 * ri + 6 * gi + bi;
 }
 
-const State = enum { ground, esc, csi, osc, osc_esc, dcs, esc_skip, hash_skip };
+const State = enum { ground, esc, csi, osc, osc_esc, dcs, dcs_esc, esc_skip, hash_skip };
 
 pub const Grid = struct {
     alloc: std.mem.Allocator,
@@ -116,8 +129,9 @@ pub const Grid = struct {
     alt_cy: usize = 0,
     cx: usize = 0,
     cy: usize = 0,
-    cur_fg: u16 = 0xFFFF,
-    cur_bg: u16 = 0xFFFF,
+    cur_fg: u32 = default_color,
+    cur_bg: u32 = default_color,
+    cur_ul: u32 = default_color,
     cur_attrs: u8 = 0,
     scroll_top: usize = 0,
     scroll_bottom: usize,
@@ -137,10 +151,17 @@ pub const Grid = struct {
     csi_private: bool = false, // CSI body began with '?'
     csi_special: bool = false, // CSI body holds a private/intermediate byte: < = > or 0x20-0x2F
     csi_dollar: bool = false, // '$' intermediate seen (DECRQM)
+    csi_space: bool = false, // ' ' intermediate seen (DECSCUSR)
     esc_intermediate: bool = false,
     utf8_buf: [4]u8 = undefined,
     utf8_len: usize = 0,
     utf8_need: usize = 0,
+    cursor_style: u8 = 0, // DECSCUSR Ps
+    cursor_blink: bool = true, // ?12
+    osc_buf: [64]u8 = undefined,
+    osc_len: usize = 0,
+    dcs_buf: [16]u8 = undefined,
+    dcs_len: usize = 0,
 
     pub fn init(alloc: std.mem.Allocator, cols: usize, rows: usize) !*Grid {
         const c = max(cols, 1);
@@ -251,7 +272,7 @@ pub const Grid = struct {
             }
         }
         if (g.cy >= g.rows) return;
-        g.cells[g.cy * g.cols + g.cx] = .{ .cp = cp, .fg = g.cur_fg, .bg = g.cur_bg, .attrs = g.cur_attrs };
+        g.cells[g.cy * g.cols + g.cx] = .{ .cp = cp, .fg = g.cur_fg, .bg = g.cur_bg, .ul = g.cur_ul, .attrs = g.cur_attrs };
         g.last_cp = cp;
         if (g.cx + 1 >= g.cols) {
             g.cx = g.cols - 1;
@@ -292,12 +313,14 @@ pub const Grid = struct {
         if (g.saved_main) |s| { g.alloc.free(s); g.saved_main = null; }
         if (g.history) |*h| h.clear();
         g.alt = false; g.cx = 0; g.cy = 0;
-        g.cur_fg = 0xFFFF; g.cur_bg = 0xFFFF; g.cur_attrs = 0;
+        g.cur_fg = default_color; g.cur_bg = default_color; g.cur_ul = default_color; g.cur_attrs = 0;
         g.scroll_top = 0; g.scroll_bottom = g.rows - 1;
         g.pending_wrap = false;
         g.autowrap = true; g.origin_mode = false; g.cursor_visible = true;
         g.bracketed_paste = false; g.focus_events = false; g.last_cp = ' ';
         g.mouse_mode = 0;
+        g.cursor_style = 0; g.cursor_blink = true;
+        g.osc_len = 0; g.dcs_len = 0;
     }
 
     fn sgr(g: *Grid, params: []const i32) void {
@@ -309,36 +332,48 @@ pub const Grid = struct {
         while (i < n) : (i += 1) {
             const v = ps[i];
             switch (v) {
-                0 => { g.cur_fg = 0xFFFF; g.cur_bg = 0xFFFF; g.cur_attrs = 0; },
+                0 => { g.cur_fg = default_color; g.cur_bg = default_color; g.cur_ul = default_color; g.cur_attrs = 0; },
                 1 => g.cur_attrs |= attr_bold,
+                2 => g.cur_attrs |= attr_dim,
+                3 => g.cur_attrs |= attr_italic,
                 4 => g.cur_attrs |= attr_underline,
                 7 => g.cur_attrs |= attr_reverse,
-                22 => g.cur_attrs &= ~(attr_bold),
-                24 => g.cur_attrs &= ~(attr_underline),
-                27 => g.cur_attrs &= ~(attr_reverse),
+                9 => g.cur_attrs |= attr_strike,
+                22 => g.cur_attrs &= ~(attr_bold | attr_dim),
+                23 => g.cur_attrs &= ~attr_italic,
+                24 => g.cur_attrs &= ~attr_underline,
+                27 => g.cur_attrs &= ~attr_reverse,
+                29 => g.cur_attrs &= ~attr_strike,
                 30...37 => g.cur_fg = @intCast(v - 30),
-                38, 48 => {
-                    const is_fg = v == 38;
+                38, 48, 58 => {
+                    const target: u8 = if (v == 38) 0 else if (v == 48) 1 else 2;
                     if (i + 2 < n and ps[i + 1] == 5) {
-                        const idx: u16 = @intCast(@max(0, @min(255, ps[i + 2])));
-                        if (is_fg) g.cur_fg = idx else g.cur_bg = idx;
+                        const idx: u32 = @intCast(@max(0, @min(255, ps[i + 2])));
+                        g.setColor(target, idx);
                         i += 2;
                     } else if (i + 4 < n and ps[i + 1] == 2) {
                         const rv: u8 = @intCast(@max(0, @min(255, ps[i + 2])));
                         const gv: u8 = @intCast(@max(0, @min(255, ps[i + 3])));
                         const bv: u8 = @intCast(@max(0, @min(255, ps[i + 4])));
-                        const idx = rgbTo256(rv, gv, bv);
-                        if (is_fg) g.cur_fg = idx else g.cur_bg = idx;
+                        g.setColor(target, rgbColor(rv, gv, bv));
                         i += 4;
                     } else if (i + 1 < n) i += 1;
                 },
-                39 => g.cur_fg = 0xFFFF,
+                39 => g.cur_fg = default_color,
                 40...47 => g.cur_bg = @intCast(v - 40),
-                49 => g.cur_bg = 0xFFFF,
+                49 => g.cur_bg = default_color,
+                59 => g.cur_ul = default_color,
                 90...97 => g.cur_fg = @intCast(v - 90 + 8),
                 100...107 => g.cur_bg = @intCast(v - 100 + 8),
                 else => {},
             }
+        }
+    }
+    fn setColor(g: *Grid, target: u8, color: u32) void {
+        switch (target) {
+            0 => g.cur_fg = color,
+            1 => g.cur_bg = color,
+            else => g.cur_ul = color,
         }
     }
     fn applySgr(g: *Grid, params: []const i32) void { g.sgr(params); }
@@ -522,6 +557,7 @@ pub const Grid = struct {
                     1 => false, // DECCKM
                     6 => g.origin_mode,
                     7 => g.autowrap,
+                    12 => g.cursor_blink,
                     25 => g.cursor_visible,
                     47, 1047, 1049 => g.alt,
                     1004 => g.focus_events,
@@ -542,9 +578,35 @@ pub const Grid = struct {
                 const s = std.fmt.bufPrint(&tmp, "\x1b[?{d};{d}$y", .{ mode, @as(u8, if (set) 1 else 2) }) catch "";
                 try resp.appendSlice(alloc, s);
             },
+            'q' => if (!g.csi_private and g.csi_space and !g.csi_dollar) {
+                g.cursor_style = @intCast(@max(0, @min(6, paramOr(params, 0, 0))));
+            },
             else => {},
         }
         g.pending_wrap = false;
+    }
+
+    fn oscReply(g: *Grid, resp: *std.ArrayList(u8), alloc: std.mem.Allocator) !void {
+        const p = g.osc_buf[0..g.osc_len];
+        if (std.mem.eql(u8, p, "10;?")) return resp.appendSlice(alloc, "\x1b]10;rgb:eeee/eeee/eeee\x07");
+        if (std.mem.eql(u8, p, "11;?")) return resp.appendSlice(alloc, "\x1b]11;rgb:0000/0000/0000\x07");
+        if (p.len > 4 and std.mem.startsWith(u8, p, "4;") and std.mem.endsWith(u8, p, ";?")) {
+            const mid = p[2 .. p.len - 2];
+            const idx = std.fmt.parseInt(u16, mid, 10) catch return;
+            var tmp: [48]u8 = undefined;
+            const s = std.fmt.bufPrint(&tmp, "\x1b]4;{d};rgb:8080/8080/8080\x07", .{idx}) catch return;
+            try resp.appendSlice(alloc, s);
+        }
+    }
+
+    fn dcsReply(g: *Grid, resp: *std.ArrayList(u8), alloc: std.mem.Allocator) !void {
+        const p = g.dcs_buf[0..g.dcs_len];
+        // DECRQSS cursor style (DECSCUSR): payload "$q q"
+        if (std.mem.eql(u8, p, "$q q")) {
+            var tmp: [24]u8 = undefined;
+            const s = std.fmt.bufPrint(&tmp, "\x1bP1$r{d} q\x1b\\", .{g.cursor_style}) catch return;
+            try resp.appendSlice(alloc, s);
+        }
     }
 
     pub fn feed(g: *Grid, data: []const u8, resp: *std.ArrayList(u8)) !void {
@@ -580,9 +642,9 @@ pub const Grid = struct {
                 },
                 .esc => {
                     switch (b) {
-                        '[' => { g.state = .csi; g.csi_len = 0; g.csi_private = false; g.csi_special = false; g.csi_dollar = false; },
-                        ']' => g.state = .osc,
-                        'P', 'X', '^', '_' => g.state = .dcs,
+                        '[' => { g.state = .csi; g.csi_len = 0; g.csi_private = false; g.csi_special = false; g.csi_dollar = false; g.csi_space = false; },
+                        ']' => { g.state = .osc; g.osc_len = 0; },
+                        'P', 'X', '^', '_' => { g.state = .dcs; g.dcs_len = 0; },
                         '(', ')', '*', '+', '-', '.', '/', '#' => g.state = .esc_skip,
                         'c' => { g.resetAll(); g.state = .ground; },
                         'D' => { g.linefeed(); g.state = .ground; },
@@ -597,13 +659,30 @@ pub const Grid = struct {
                 .esc_skip => g.state = .ground,
                 .hash_skip => g.state = .ground,
                 .osc => {
-                    if (b == 0x07) g.state = .ground
-                    else if (b == 0x1B) g.state = .osc_esc;
+                    if (b == 0x07) {
+                        g.oscReply(resp, alloc) catch {};
+                        g.state = .ground;
+                    } else if (b == 0x1B) {
+                        g.state = .osc_esc;
+                    } else if (g.osc_len < g.osc_buf.len) {
+                        g.osc_buf[g.osc_len] = b;
+                        g.osc_len += 1;
+                    }
                 },
-                .osc_esc => g.state = .ground,
+                .osc_esc => {
+                    if (b == '\\') g.oscReply(resp, alloc) catch {};
+                    g.state = .ground;
+                },
                 .dcs => {
-                    if (b == 0x1B) g.state = .osc_esc;
-                }, // ST approx: ESC \ consumed as ground next byte ignored-ish
+                    if (b == 0x1B) g.state = .dcs_esc else if (g.dcs_len < g.dcs_buf.len) {
+                        g.dcs_buf[g.dcs_len] = b;
+                        g.dcs_len += 1;
+                    }
+                },
+                .dcs_esc => {
+                    if (b == '\\') g.dcsReply(resp, alloc) catch {};
+                    g.state = .ground;
+                },
                 .csi => {
                     if (b >= 0x40 and b <= 0x7E) {
                         try g.csiFinal(b, resp, alloc);
@@ -615,6 +694,7 @@ pub const Grid = struct {
                     } else if (g.csi_len < g.csi_buf.len) {
                         // private (< = >) and intermediate (0x20-0x2F, incl. '$') bytes
                         if (b == '$') g.csi_dollar = true;
+                        if (b == ' ') g.csi_space = true;
                         if (b < 0x30 or b >= 0x3C) g.csi_special = true;
                         g.csi_buf[g.csi_len] = b; g.csi_len += 1;
                     }
@@ -680,8 +760,8 @@ test "CUP, SGR 256, erase line/display" {
     try g.feed("\x1b[2;3Hhi\x1b[38;5;200mZ", &resp);
     try std.testing.expectEqual(@as(u21, 'h'), g.cellAt(2, 1).cp);
     try std.testing.expectEqual(@as(u21, 'Z'), g.cellAt(4, 1).cp);
-    try std.testing.expectEqual(@as(u16, 200), g.cellAt(4, 1).fg);
-    try std.testing.expectEqual(@as(u16, 0xFFFF), g.cellAt(2, 1).fg);
+    try std.testing.expectEqual(@as(u32, 200), g.cellAt(4, 1).fg);
+    try std.testing.expectEqual(default_color, g.cellAt(2, 1).fg);
     try g.feed("\x1b[2K", &resp); // erase whole line 2
     try std.testing.expectEqual(@as(u21, ' '), g.cellAt(2, 1).cp);
     try g.feed("Q\x1b[3J\x1b[2J!", &resp); // J clears all, then ! at cursor
@@ -947,6 +1027,58 @@ test "DA1 and DECRQM reply truthfully, DA2 stays silent" {
     resp.clearRetainingCapacity();
     try g.feed("\x1b[>c", &resp); // DA2: no xterm version, ever
     try std.testing.expectEqualStrings("", resp.items);
+}
+
+test "truecolor SGR and extra attrs" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 10, 2);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("\x1b[38;2;1;2;3;48;2;4;5;6;58;2;7;8;9;2;3;4;9mX", &resp);
+    const c0 = g.cellAt(0, 0);
+    try std.testing.expectEqual(rgbColor(1, 2, 3), c0.fg);
+    try std.testing.expectEqual(rgbColor(4, 5, 6), c0.bg);
+    try std.testing.expectEqual(rgbColor(7, 8, 9), c0.ul);
+    try std.testing.expect(c0.attrs & attr_dim != 0);
+    try std.testing.expect(c0.attrs & attr_italic != 0);
+    try std.testing.expect(c0.attrs & attr_underline != 0);
+    try std.testing.expect(c0.attrs & attr_strike != 0);
+    // 22 clears bold+dim only
+    try g.feed("\x1b[22mY", &resp);
+    const c1 = g.cellAt(1, 0);
+    try std.testing.expect(c1.attrs & attr_dim == 0);
+    try std.testing.expect(c1.attrs & attr_italic != 0);
+}
+
+test "OSC color queries and DECRQSS cursor style reply" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 10, 5);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("\x1b]10;?\x07", &resp);
+    try std.testing.expectEqualStrings("\x1b]10;rgb:eeee/eeee/eeee\x07", resp.items);
+    resp.clearRetainingCapacity();
+    try g.feed("\x1b]11;?\x1b\\", &resp); // ST terminator
+    try std.testing.expectEqualStrings("\x1b]11;rgb:0000/0000/0000\x07", resp.items);
+    resp.clearRetainingCapacity();
+    try g.feed("\x1b]4;1;?\x07", &resp);
+    try std.testing.expectEqualStrings("\x1b]4;1;rgb:8080/8080/8080\x07", resp.items);
+    resp.clearRetainingCapacity();
+    // DECRQSS cursor style (default 0)
+    try g.feed("\x1bP$q q\x1b\\", &resp);
+    try std.testing.expectEqualStrings("\x1bP1$r0 q\x1b\\", resp.items);
+    resp.clearRetainingCapacity();
+    // set cursor style then query
+    try g.feed("\x1b[2 q", &resp);
+    try std.testing.expectEqualStrings("", resp.items);
+    try g.feed("\x1bP$q q\x1b\\", &resp);
+    try std.testing.expectEqualStrings("\x1bP1$r2 q\x1b\\", resp.items);
+    resp.clearRetainingCapacity();
+    // DECRQM ?12 tracked
+    try g.feed("\x1b[?12$p", &resp);
+    try std.testing.expectEqualStrings("\x1b[?12;1$y", resp.items);
 }
 
 test "alt-screen cursor slot is independent of DECSC and CSI s/u" {

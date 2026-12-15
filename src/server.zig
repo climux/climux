@@ -1222,7 +1222,7 @@ pub const Server = struct {    alloc: std.mem.Allocator,
                         while (li < hh.len) : (li += 1) {
                             const line = hh.line(li);
                             for (line) |cell| {
-                                cells.append(s.alloc, .{ .cp = cell.cp, .fg = cell.fg, .bg = cell.bg, .attrs = cell.attrs }) catch {};
+                                cells.append(s.alloc, .{ .cp = cell.cp, .fg = cell.fg, .bg = cell.bg, .ul = cell.ul, .attrs = cell.attrs }) catch {};
                             }
                         }
                     }
@@ -1309,7 +1309,7 @@ pub const Server = struct {    alloc: std.mem.Allocator,
                                 // copy into a vt.Cell slice for push
                                 const tmp = s.alloc.alloc(vt.Cell, line.len) catch continue;
                                 for (line, 0..) |cell, ci| {
-                                    tmp[ci] = .{ .cp = @intCast(cell.cp), .fg = cell.fg, .bg = cell.bg, .attrs = cell.attrs };
+                                    tmp[ci] = .{ .cp = @intCast(cell.cp), .fg = cell.fg, .bg = cell.bg, .ul = cell.ul, .attrs = cell.attrs };
                                 }
                                 hh.push(tmp);
                             }

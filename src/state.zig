@@ -4,7 +4,7 @@ const std = @import("std");
 const vt = @import("vt.zig");
 
 pub const magic = "CLS1";
-pub const version: u8 = 2;
+pub const version: u8 = 3;
 
 const max_name: usize = 64;
 const max_dim: usize = 1000;
@@ -13,8 +13,9 @@ const max_file: usize = 32 * 1024 * 1024;
 
 pub const Cell = struct {
     cp: u32,
-    fg: u16,
-    bg: u16,
+    fg: u32,
+    bg: u32,
+    ul: u32 = vt.default_color,
     attrs: u8,
 };
 
@@ -118,8 +119,9 @@ pub fn encode(alloc: std.mem.Allocator, snap: Snapshot) ![]u8 {
                 try putU16(&out, alloc, @intCast(hist_len));
                 for (p.hist_cells) |cell| {
                     try putU32(&out, alloc, cell.cp);
-                    try putU16(&out, alloc, cell.fg);
-                    try putU16(&out, alloc, cell.bg);
+                    try putU32(&out, alloc, cell.fg);
+                    try putU32(&out, alloc, cell.bg);
+                    try putU32(&out, alloc, cell.ul);
                     try putU8(&out, alloc, cell.attrs);
                 }
             }
@@ -240,10 +242,11 @@ pub fn decode(alloc: std.mem.Allocator, bytes: []const u8) ?Snapshot {
                 var ok = true;
                 for (0..cell_count) |ci| {
                     const cp = r.u32v() orelse { ok = false; break; };
-                    const fg = r.u16v() orelse { ok = false; break; };
-                    const bg = r.u16v() orelse { ok = false; break; };
+                    const fg = r.u32v() orelse { ok = false; break; };
+                    const bg = r.u32v() orelse { ok = false; break; };
+                    const ul = r.u32v() orelse { ok = false; break; };
                     const attrs = r.u8v() orelse { ok = false; break; };
-                    cells[ci] = .{ .cp = cp, .fg = fg, .bg = bg, .attrs = attrs };
+                    cells[ci] = .{ .cp = cp, .fg = fg, .bg = bg, .ul = ul, .attrs = attrs };
                 }
                 if (!ok) {
                     if (cells.len > 0) alloc.free(cells);
@@ -349,7 +352,7 @@ test "state round-trip preserves sessions/windows/panes/history" {
     const a = std.testing.allocator;
     const cells = [_]Cell{
         .{ .cp = 'A', .fg = 1, .bg = 2, .attrs = 3 },
-        .{ .cp = 0x1F600, .fg = 0xFFFF, .bg = 0, .attrs = 0 },
+        .{ .cp = 0x1F600, .fg = vt.default_color, .bg = 0, .attrs = 0 },
     };
     const panes = [_]Pane{.{
         .id = 7,

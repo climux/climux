@@ -266,41 +266,38 @@ fn freeSnapshot(alloc: std.mem.Allocator, s: protocol.Snapshot) void {
 
 fn sgrFor(out: *std.ArrayList(u8), alloc: std.mem.Allocator, cell: vt.Cell, last: *?vt.Cell) !void {
     if (last.*) |l| {
-        if (l.fg == cell.fg and l.bg == cell.bg and l.attrs == cell.attrs) return;
+        if (l.fg == cell.fg and l.bg == cell.bg and l.ul == cell.ul and l.attrs == cell.attrs) return;
     }
     last.* = cell;
-    var codes: [80]u8 = undefined;
+    var codes: [160]u8 = undefined;
     var cl: usize = 0;
-    const add = struct {
-        fn f(buf: *[80]u8, n: *usize, s: []const u8) void {
-            @memcpy(buf[n.*..][0..s.len], s);
-            n.* += s.len;
+    const add = struct { fn f(buf: *[160]u8, n: *usize, s: []const u8) void { if (n.* + s.len <= buf.len) { @memcpy(buf[n.*..][0..s.len], s); n.* += s.len; } } }.f;
+    const addColor = struct {
+        fn f(buf: *[160]u8, n: *usize, base: u8, color: u32) void {
+            if (color == vt.default_color) return;
+            if (vt.isRgb(color)) {
+                if (std.fmt.bufPrint(buf[n.*..], ";{d};2;{d};{d};{d}", .{ base, vt.rgbR(color), vt.rgbG(color), vt.rgbB(color) })) |s| { n.* += s.len; } else |_| {}
+                return;
+            }
+            if (base != 58 and color < 8) {
+                if (std.fmt.bufPrint(buf[n.*..], ";{d}", .{@as(u32, base - 8) + color})) |s| { n.* += s.len; } else |_| {}
+            } else if (base != 58 and color < 16) {
+                if (std.fmt.bufPrint(buf[n.*..], ";{d}", .{@as(u32, base - 8 + 60) + (color - 8)})) |s| { n.* += s.len; } else |_| {}
+            } else {
+                if (std.fmt.bufPrint(buf[n.*..], ";{d};5;{d}", .{ base, color })) |s| { n.* += s.len; } else |_| {}
+            }
         }
     }.f;
     add(&codes, &cl, "\x1b[0");
     if (cell.attrs & vt.attr_bold != 0) add(&codes, &cl, ";1");
+    if (cell.attrs & vt.attr_dim != 0) add(&codes, &cl, ";2");
+    if (cell.attrs & vt.attr_italic != 0) add(&codes, &cl, ";3");
     if (cell.attrs & vt.attr_underline != 0) add(&codes, &cl, ";4");
     if (cell.attrs & vt.attr_reverse != 0) add(&codes, &cl, ";7");
-    if (cell.fg != 0xFFFF) {
-        const code: u32 = if (cell.fg < 8) 30 + cell.fg else if (cell.fg < 16) 90 + (cell.fg - 8) else 0;
-        if (code != 0) {
-            if (std.fmt.bufPrint(codes[cl..], ";{d}", .{code})) |s| {
-                cl += s.len;
-            } else |_| {}
-        } else if (std.fmt.bufPrint(codes[cl..], ";38;5;{d}", .{cell.fg})) |s| {
-            cl += s.len;
-        } else |_| {}
-    }
-    if (cell.bg != 0xFFFF) {
-        const code: u32 = if (cell.bg < 8) 40 + cell.bg else if (cell.bg < 16) 100 + (cell.bg - 8) else 0;
-        if (code != 0) {
-            if (std.fmt.bufPrint(codes[cl..], ";{d}", .{code})) |s| {
-                cl += s.len;
-            } else |_| {}
-        } else if (std.fmt.bufPrint(codes[cl..], ";48;5;{d}", .{cell.bg})) |s| {
-            cl += s.len;
-        } else |_| {}
-    }
+    if (cell.attrs & vt.attr_strike != 0) add(&codes, &cl, ";9");
+    addColor(&codes, &cl, 38, cell.fg);
+    addColor(&codes, &cl, 48, cell.bg);
+    addColor(&codes, &cl, 58, cell.ul);
     add(&codes, &cl, "m");
     try out.appendSlice(alloc, codes[0..cl]);
 }

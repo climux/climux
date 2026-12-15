@@ -184,7 +184,7 @@ pub const PaneSnap = struct {
     id: u32, x: u16, y: u16, w: u16, h: u16, active: bool, curx: u16, cury: u16,
     grid_cols: u16, grid_rows: u16, cells: []vt.Cell, copy_offset: u16 = 0,
     mouse_mode: u8 = 0, // vt.mouse_* bits: what the pane app asked for
-    cur_fg: u16 = 0xFFFF, cur_bg: u16 = 0xFFFF, cur_attrs: u8 = 0,
+    cur_fg: u32 = vt.default_color, cur_bg: u32 = vt.default_color, cur_attrs: u8 = 0,
     scroll_top: u16 = 0, scroll_bottom: u16 = 0, saved_cx: u16 = 0, saved_cy: u16 = 0,
     alt: bool = false, pending_wrap: bool = false, saved_main: ?[]vt.Cell = null,
     copy_view: ?CopyView = null,
@@ -227,7 +227,7 @@ pub fn snapshotPayload(alloc: std.mem.Allocator, s: Snapshot) ![]u8 {
         try b.append(alloc, @intFromBool(p.active));
         try w16(&b, alloc, p.curx); try w16(&b, alloc, p.cury);
         try w16(&b, alloc, p.grid_cols); try w16(&b, alloc, p.grid_rows);
-        try w16(&b, alloc, p.cur_fg); try w16(&b, alloc, p.cur_bg); try b.append(alloc, p.cur_attrs);
+        try w32(&b, alloc, p.cur_fg); try w32(&b, alloc, p.cur_bg); try b.append(alloc, p.cur_attrs);
         try w16(&b, alloc, p.scroll_top); try w16(&b, alloc, p.scroll_bottom);
         try w16(&b, alloc, p.saved_cx); try w16(&b, alloc, p.saved_cy);
         try b.append(alloc, @intFromBool(p.alt)); try b.append(alloc, @intFromBool(p.pending_wrap));
@@ -236,11 +236,11 @@ pub fn snapshotPayload(alloc: std.mem.Allocator, s: Snapshot) ![]u8 {
         try b.append(alloc, @intFromBool(p.saved_main != null));
         if (p.saved_main) |sm| for (sm) |c| {
             try w32(&b, alloc, @intCast(c.cp));
-            try w16(&b, alloc, c.fg); try w16(&b, alloc, c.bg); try b.append(alloc, c.attrs);
+            try w32(&b, alloc, c.fg); try w32(&b, alloc, c.bg); try w32(&b, alloc, c.ul); try b.append(alloc, c.attrs);
         };
         for (p.cells) |c| {
             try w32(&b, alloc, @intCast(c.cp));
-            try w16(&b, alloc, c.fg); try w16(&b, alloc, c.bg); try b.append(alloc, c.attrs);
+            try w32(&b, alloc, c.fg); try w32(&b, alloc, c.bg); try w32(&b, alloc, c.ul); try b.append(alloc, c.attrs);
         }
         try b.append(alloc, @intFromBool(p.copy_view != null));
         if (p.copy_view) |cv| {
@@ -283,7 +283,7 @@ pub fn parseSnapshot(alloc: std.mem.Allocator, p: []const u8) !Snapshot {
         fn f(a: std.mem.Allocator, rr: *Reader, n: usize) ![]vt.Cell {
             const cells = try a.alloc(vt.Cell, n);
             errdefer a.free(cells);
-            for (0..n) |j| cells[j] = .{ .cp = @intCast(try rr.rd32()), .fg = try rr.rd16(), .bg = try rr.rd16(), .attrs = try rr.rd8() };
+            for (0..n) |j| cells[j] = .{ .cp = @intCast(try rr.rd32()), .fg = try rr.rd32(), .bg = try rr.rd32(), .ul = try rr.rd32(), .attrs = try rr.rd8() };
             return cells;
         }
     }.f;
@@ -293,7 +293,7 @@ pub fn parseSnapshot(alloc: std.mem.Allocator, p: []const u8) !Snapshot {
         const active = (try r.rd8()) != 0;
         const curx = try r.rd16(); const cury = try r.rd16();
         const gc = try r.rd16(); const gr = try r.rd16();
-        const cur_fg = try r.rd16(); const cur_bg = try r.rd16(); const cur_attrs = try r.rd8();
+        const cur_fg = try r.rd32(); const cur_bg = try r.rd32(); const cur_attrs = try r.rd8();
         const scroll_top = try r.rd16(); const scroll_bottom = try r.rd16();
         const saved_cx = try r.rd16(); const saved_cy = try r.rd16();
         const alt = (try r.rd8()) != 0; const pending_wrap = (try r.rd8()) != 0;
@@ -384,7 +384,7 @@ test "hello round-trip flags" {
 
 test "snapshot round-trip" {
     const a = std.testing.allocator;
-    var cells = [_]vt.Cell{ .{ .cp = 'x', .fg = 9, .bg = 0xFFFF, .attrs = 1 }, .{} };
+    var cells = [_]vt.Cell{ .{ .cp = 'x', .fg = 9, .bg = vt.default_color, .attrs = 1 }, .{} };
     var saved = [_]vt.Cell{ .{ .cp = 'm' }, .{} };
     var panes = [_]PaneSnap{
         .{
@@ -410,13 +410,13 @@ test "snapshot round-trip" {
         a.free(back.panes);
         if (back.window_names.len > 0) a.free(back.window_names);
     }
-    try std.testing.expectEqual(@as(u16, 1), back.panes[0].cur_fg);
+    try std.testing.expectEqual(@as(u32, 1), back.panes[0].cur_fg);
     try std.testing.expectEqual(@as(u8, 3), back.panes[0].cur_attrs);
     try std.testing.expect(back.panes[0].alt and back.panes[0].pending_wrap);
     try std.testing.expectEqual(@as(u21, 'm'), back.panes[0].saved_main.?[0].cp);
     try std.testing.expectEqual(@as(u32, 7), back.panes[0].id);
     try std.testing.expectEqual(@as(u21, 'x'), back.panes[0].cells[0].cp);
-    try std.testing.expectEqual(@as(u16, 9), back.panes[0].cells[0].fg);
+    try std.testing.expectEqual(@as(u32, 9), back.panes[0].cells[0].fg);
     try std.testing.expectEqual(@as(u8, 1), back.panes[0].cells[0].attrs);
     try std.testing.expectEqual(@as(u16, 0), back.panes[0].copy_offset); // default preserved
     try std.testing.expectEqual(@as(u16, 5), back.panes[1].copy_offset); // nonzero preserved
