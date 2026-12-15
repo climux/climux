@@ -30,6 +30,7 @@ const Pane = struct {
     window: *Window,
     rect: layout.Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 }, // last laid-out screen box
     dead: bool = false,
+    pipe_fd: i32 = -1,
 };
 const Window = struct {
     tree: *layout.Node,
@@ -385,6 +386,7 @@ pub const Server = struct {    alloc: std.mem.Allocator,
 
     fn respawnPane(s: *Server, pane: *Pane) !void {
         const cwd = if (!pane.dead and pane.pid > 0) s.paneCwd(pane) else "";
+        if (pane.pipe_fd >= 0) { pty.closeFd(pane.pipe_fd); pane.pipe_fd = -1; }
         if (pane.fd >= 0) pty.closeFd(pane.fd);
         if (pane.pid > 0) pty.killPid(pane.pid, 9);
         const sp = try pty.spawnPane(s.alloc, s.shell, @max(pane.rect.w, 1), @max(pane.rect.h, 1), if (cwd.len > 0) cwd else null);
@@ -543,6 +545,7 @@ pub const Server = struct {    alloc: std.mem.Allocator,
             sess.copy = null; // never leave copy state pointing at a dead pane
         };
         if (sess.marked_pane) |mp| if (mp == pane.id) { sess.marked_pane = null; };
+        if (pane.pipe_fd >= 0) { pty.closeFd(pane.pipe_fd); pane.pipe_fd = -1; }
         if (pane.fd >= 0) pty.closeFd(pane.fd);
         if (kill_child and pane.pid > 0) pty.killPid(pane.pid, 9); // SIGKILL
         // remove from pane list
@@ -604,6 +607,7 @@ pub const Server = struct {    alloc: std.mem.Allocator,
         var doomed = std.ArrayList(*Pane).empty;
         for (s.panes.items) |p| if (p.session == sess) doomed.append(s.alloc, p) catch {};
         for (doomed.items) |p| {
+            if (p.pipe_fd >= 0) pty.closeFd(p.pipe_fd);
             pty.closeFd(p.fd);
             pty.killPid(p.pid, 9);
         }
@@ -855,6 +859,8 @@ pub const Server = struct {    alloc: std.mem.Allocator,
             .select_window => {}, // handled in handleFrame (needs payload)
             .rename_window => {}, // handled in handleFrame (needs payload)
             .rename_session => {}, // handled in handleFrame (needs payload)
+            .pipe_pane => {}, // handled in handleFrame (needs payload)
+            .move_window => {}, // handled in handleFrame (needs payload)
         }
     }
 
@@ -1183,6 +1189,39 @@ pub const Server = struct {    alloc: std.mem.Allocator,
                                     s.alloc.free(sess.name);
                                     sess.name = copy;
                                     s.sendSnapshot(sess) catch {};
+                                    s.saveState();
+                                }
+                            }
+                        } else if (act == .pipe_pane) {
+                            const path = payload[1..];
+                            if (s.activePane(sess)) |p| {
+                                if (p.pipe_fd >= 0) { pty.closeFd(p.pipe_fd); p.pipe_fd = -1; }
+                                if (path.len > 0 and !std.mem.eql(u8, path, "off")) {
+                                    const z = s.alloc.dupeZ(u8, path) catch return;
+                                    defer s.alloc.free(z);
+                                    const fd2 = pty.openAppend(z.ptr);
+                                    if (fd2 >= 0) p.pipe_fd = fd2;
+                                }
+                            }
+                        } else if (act == .move_window) {
+                            const target_name = payload[1..];
+                            if (target_name.len > 0 and target_name.len <= 64) {
+                                const win2 = activeWindow(sess) orelse return;
+                                const target = s.findSession(target_name) orelse return; // must exist
+                                if (target != sess) {
+                                    for (sess.windows.items, 0..) |w, i| {
+                                        if (w == win2) { _ = sess.windows.orderedRemove(i); break; }
+                                    }
+                                    for (s.panes.items) |pp| if (pp.window == win2) { pp.session = target; };
+                                    target.windows.append(s.alloc, win2) catch return;
+                                    target.active_win = target.windows.items.len - 1;
+                                    if (sess.windows.items.len == 0) { s.removeSession(sess); } else {
+                                        if (sess.active_win >= sess.windows.items.len) sess.active_win = sess.windows.items.len - 1;
+                                        s.relayout(sess) catch {};
+                                        s.sendSnapshot(sess) catch {};
+                                    }
+                                    s.relayout(target) catch {};
+                                    s.sendSnapshot(target) catch {};
                                     s.saveState();
                                 }
                             }
@@ -1570,6 +1609,12 @@ pub const Server = struct {    alloc: std.mem.Allocator,
                             }
                         }
                         if (resp.items.len > 0) pty.writeAllRaw(fd, resp.items) catch {};
+                        if (p.pipe_fd >= 0) {
+                            pty.writeAllRaw(p.pipe_fd, data) catch {
+                                pty.closeFd(p.pipe_fd);
+                                p.pipe_fd = -1;
+                            };
+                        }
                         // forward to every client attached to this pane's session
                         if (s.anyAttached(sess)) {
                             var payload = std.ArrayList(u8).empty;
@@ -1591,7 +1636,7 @@ pub const Server = struct {    alloc: std.mem.Allocator,
         }
         // cleanup: close everything, unlink socket
         s.saveState();
-        for (s.panes.items) |p| { pty.closeFd(p.fd); pty.killPid(p.pid, 9); }
+        for (s.panes.items) |p| { if (p.pipe_fd >= 0) pty.closeFd(p.pipe_fd); pty.closeFd(p.fd); pty.killPid(p.pid, 9); }
         for (s.clients.items) |cl| pty.closeFd(cl.fd);
         pty.closeFd(listener);
         pty.unlinkPath(sock_path);

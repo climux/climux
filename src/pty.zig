@@ -216,6 +216,15 @@ pub fn unlinkPath(path: []const u8) void {
     _ = c.unlink(@ptrCast(&buf));
 }
 pub fn closeFd(fd: i32) void { _ = c.close(fd); }
+
+pub fn openAppend(path_z: [*:0]const u8) i32 {
+    const at_fdcwd: std.posix.fd_t = switch (builtin.os.tag) {
+        .macos, .ios, .tvos, .watchos, .visionos => @bitCast(@as(i32, -2)),
+        else => @bitCast(@as(i32, -100)), // linux
+    };
+    const fd = std.posix.openatZ(at_fdcwd, path_z, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true }, @as(std.posix.mode_t, 0o644)) catch return -1;
+    return @intCast(fd);
+}
 pub fn selfExePath(buf: []u8) ?[]u8 {
     switch (builtin.os.tag) {
         .linux => {

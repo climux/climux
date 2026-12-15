@@ -101,6 +101,7 @@ Known config keys (`climux config set|get|list|unset`):
 
 - `mouse` = `on`|`off` (default `on`) — outer-terminal mouse reporting.
 - `copy-on-select` = `on`|`off` (default `off`) — auto-yank on mouse selection release.
+- `base-index` = `0`-`99` (default `1`) — first window number shown in the status row.
 
 Defaults: prefix `Ctrl-A`, session `default`, pane shell `$SHELL` (fallback `/bin/bash`).
 
@@ -160,8 +161,8 @@ Search: `Ctrl-A /` opens a prompt; Enter jumps to a match; in copy mode `n`/`N` 
 `Ctrl-A :` opens a `:` prompt on the status row. Type a climux command without
 the leading `climux` and press Enter; Esc cancels.
 
-Examples: `window close`, `window rename job-a`, `window sync`,
-`window remain-on-exit`, `pane respawn`, `pane mark`, `pane swap`, `pane break`, `pane rotate`, `pane resize left 20%`,
+Examples: `window close`, `window rename job-a`, `window move <session>`, `window sync`,
+`window remain-on-exit`, `pane respawn`, `pane mark`, `pane swap`, `pane break`, `pane rotate`, `pane pipe /tmp/out.log`, `pane pipe off`, `pane resize left 20%`,
 `layout tiled`, `session close`, `session rename work`, `config set shell /bin/bash`.
 
 ## Mouse

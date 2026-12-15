@@ -654,6 +654,15 @@ fn execCommandLine(alloc: std.mem.Allocator, cl: *Client, io: std.Io, fd: i32, s
                     sendFrame(alloc, fd, .action, p.items) catch {};
                 }
                 return .none;
+            } else if (std.mem.eql(u8, t[1], "move")) {
+                if (t.len >= 3) {
+                    var p = std.ArrayList(u8).empty;
+                    defer p.deinit(alloc);
+                    try p.append(alloc, @intFromEnum(protocol.Action.move_window));
+                    try p.appendSlice(alloc, t[2]);
+                    sendFrame(alloc, fd, .action, p.items) catch {};
+                }
+                return .none;
             } else if (std.mem.eql(u8, t[1], "sync")) {
                 const one = [_]u8{@intFromEnum(protocol.Action.toggle_sync)};
                 sendFrame(alloc, fd, .action, &one) catch {};
@@ -688,6 +697,13 @@ fn execCommandLine(alloc: std.mem.Allocator, cl: *Client, io: std.Io, fd: i32, s
             } else if (std.mem.eql(u8, t[1], "rotate")) {
                 const one = [_]u8{@intFromEnum(protocol.Action.rotate_panes)};
                 sendFrame(alloc, fd, .action, &one) catch {};
+                return .none;
+            } else if (std.mem.eql(u8, t[1], "pipe")) {
+                var p = std.ArrayList(u8).empty;
+                defer p.deinit(alloc);
+                try p.append(alloc, @intFromEnum(protocol.Action.pipe_pane));
+                if (t.len >= 3) try p.appendSlice(alloc, t[2]) else try p.appendSlice(alloc, "off");
+                sendFrame(alloc, fd, .action, p.items) catch {};
                 return .none;
             } else if (std.mem.eql(u8, t[1], "resize")) {
                 if (t.len >= 3) {
@@ -1057,6 +1073,7 @@ const Client = struct {
     win_flags: std.ArrayList(u8) = .empty,
     prefix: bool = false,
     prefix_byte: u8 = 0x01,
+    base_index: u16 = 1,
     copy_mode: bool = false,
     copy_input: CopyInput = .{},
     motion_on: bool = false, // outer terminal any-motion (1003) reporting state
@@ -1264,10 +1281,11 @@ const Client = struct {
                 "";
             const flag: u8 = if (widx < self.win_flags.items.len) self.win_flags.items[widx] else 0;
             const mark: []const u8 = if (flag & protocol.WindowFlags.bell != 0) "!" else if (flag & protocol.WindowFlags.activity != 0) "#" else if (flag & protocol.WindowFlags.silence != 0) "~" else "";
+            const wnum = @as(u16, widx) + self.base_index;
             const t = if (wname.len > 0)
                 (std.fmt.bufPrint(&tbuf, " {s}{s} ", .{ wname, mark }) catch " ? ")
             else
-                (std.fmt.bufPrint(&tbuf, " {d}{s} ", .{ widx + 1, mark }) catch " ? ");
+                (std.fmt.bufPrint(&tbuf, " {d}{s} ", .{ wnum, mark }) catch " ? ");
             if (widx == self.win) {
                 try out.appendSlice(self.alloc, "\x1b[0m");
                 try out.appendSlice(self.alloc, t);
@@ -1417,7 +1435,7 @@ fn termSize() struct { cols: u16, rows: u16 } {
     return .{ .cols = 80, .rows = 23 };
 }
 
-pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, name: []const u8, prefix: u8, mouse: bool, copy_on_select: bool, detach_others: bool, readonly: bool, switch_to: *?[]u8) !u8 {
+pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, name: []const u8, prefix: u8, mouse: bool, copy_on_select: bool, base_index: u16, detach_others: bool, readonly: bool, switch_to: *?[]u8) !u8 {
     switch_to.* = null;
     try ensureServer(alloc, sock_path);
     const fd = try pty.connectUnix(sock_path);
@@ -1438,7 +1456,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
     if (mouse) pty.writeAllRaw(1, "\x1b[?1000h\x1b[?1002h\x1b[?1006h") catch {};
     defer if (mouse) pty.writeAllRaw(1, "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l") catch {};
 
-    var cl = Client{ .alloc = alloc, .name = try alloc.dupe(u8, ""), .prefix_byte = prefix, .mouse = mouse };
+    var cl = Client{ .alloc = alloc, .name = try alloc.dupe(u8, ""), .prefix_byte = prefix, .mouse = mouse, .base_index = base_index };
     defer {
         for (cl.panes.items) |p| p.grid.deinit();
         cl.panes.deinit(alloc);

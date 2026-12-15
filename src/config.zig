@@ -7,6 +7,7 @@ pub const Config = struct {
     shell: []const u8 = "/bin/bash",
     mouse: bool = true,
     copy_on_select: bool = false,
+    base_index: u16 = 1,
 };
 
 const prefix_key = "prefix=";
@@ -69,6 +70,7 @@ const Raw = struct {
     shell: ?[]const u8 = null,
     mouse: ?[]const u8 = null,
     copy_on_select: ?[]const u8 = null,
+    base_index: ?[]const u8 = null,
 };
 
 fn parseRaw(out: []const u8) Raw {
@@ -88,6 +90,9 @@ fn parseRaw(out: []const u8) Raw {
         } else if (std.mem.startsWith(u8, line, "copy-on-select=")) {
             const v = line["copy-on-select=".len..];
             if (v.len > 0) raw.copy_on_select = v;
+        } else if (std.mem.startsWith(u8, line, "base-index=")) {
+            const v = line["base-index=".len..];
+            if (v.len > 0) raw.base_index = v;
         }
     }
     return raw;
@@ -115,6 +120,9 @@ pub fn parseOutput(out: []const u8) Config {
     if (raw.copy_on_select) |v| {
         if (parseBool(v)) |b| cfg.copy_on_select = b;
     }
+    if (raw.base_index) |v| {
+        cfg.base_index = std.fmt.parseInt(u16, v, 10) catch cfg.base_index;
+    }
     return cfg;
 }
 
@@ -141,6 +149,9 @@ pub fn load(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Enviro
         }
         if (raw.copy_on_select) |v| {
             if (parseBool(v)) |b| cfg.copy_on_select = b;
+        }
+        if (raw.base_index) |v| {
+            cfg.base_index = std.fmt.parseInt(u16, v, 10) catch cfg.base_index;
         }
     } else |_| {}
     var child_env = env.clone(alloc) catch return cfg;
@@ -214,17 +225,22 @@ fn knownKey(key: []const u8) bool {
     return std.mem.eql(u8, key, "prefix") or
         std.mem.eql(u8, key, "shell") or
         std.mem.eql(u8, key, "mouse") or
-        std.mem.eql(u8, key, "copy-on-select");
+        std.mem.eql(u8, key, "copy-on-select") or
+        std.mem.eql(u8, key, "base-index");
 }
 
 fn validValue(key: []const u8, v: []const u8) bool {
     if (std.mem.eql(u8, key, "prefix")) return parsePrefix(v) != null;
     if (std.mem.eql(u8, key, "mouse") or std.mem.eql(u8, key, "copy-on-select")) return parseBool(v) != null;
+    if (std.mem.eql(u8, key, "base-index")) {
+        const n = std.fmt.parseInt(u16, v, 10) catch return false;
+        return n <= 99;
+    }
     return validShell(v) and shellSafe(v);
 }
 
 fn unknownKey(key: []const u8) u8 {
-    std.debug.print("climux: config: unknown key '{s}' (known: prefix, shell, mouse, copy-on-select)\n", .{key});
+    std.debug.print("climux: config: unknown key '{s}' (known: prefix, shell, mouse, copy-on-select, base-index)\n", .{key});
     return 1;
 }
 
@@ -233,6 +249,8 @@ fn invalidValue(key: []const u8, v: []const u8) void {
         std.debug.print("climux: config: invalid 'prefix' value '{s}' (expected C-<letter>)\n", .{v});
     } else if (std.mem.eql(u8, key, "mouse") or std.mem.eql(u8, key, "copy-on-select")) {
         std.debug.print("climux: config: invalid '{s}' value '{s}' (expected on|off)\n", .{ key, v });
+    } else if (std.mem.eql(u8, key, "base-index")) {
+        std.debug.print("climux: config: invalid 'base-index' value '{s}' (expected 0-99)\n", .{v});
     } else {
         std.debug.print("climux: config: invalid 'shell' value '{s}' (absolute path, no whitespace or shell metacharacters)\n", .{v});
     }
@@ -298,6 +316,7 @@ fn show(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Ma
     if (key) |k| if (!knownKey(k)) return unknownKey(k);
     const cfg = load(alloc, io, env);
     var buf: [3]u8 = undefined;
+    var nbuf: [8]u8 = undefined;
     if (key) |k| {
         if (std.mem.eql(u8, k, "prefix")) {
             try out.writeStreamingAll(io, prefixName(&buf, cfg.prefix));
@@ -305,6 +324,8 @@ fn show(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Ma
             try out.writeStreamingAll(io, if (cfg.mouse) "on" else "off");
         } else if (std.mem.eql(u8, k, "copy-on-select")) {
             try out.writeStreamingAll(io, if (cfg.copy_on_select) "on" else "off");
+        } else if (std.mem.eql(u8, k, "base-index")) {
+            try out.writeStreamingAll(io, std.fmt.bufPrint(&nbuf, "{d}", .{cfg.base_index}) catch "1");
         } else {
             try out.writeStreamingAll(io, cfg.shell);
         }
@@ -318,6 +339,8 @@ fn show(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Ma
         try out.writeStreamingAll(io, if (cfg.mouse) "on" else "off");
         try out.writeStreamingAll(io, "\ncopy-on-select=");
         try out.writeStreamingAll(io, if (cfg.copy_on_select) "on" else "off");
+        try out.writeStreamingAll(io, "\nbase-index=");
+        try out.writeStreamingAll(io, std.fmt.bufPrint(&nbuf, "{d}", .{cfg.base_index}) catch "0");
         try out.writeStreamingAll(io, "\n");
     }
     return 0;
@@ -588,7 +611,7 @@ test "runCommand: set/unset edit file; get/list return defaults" {
     const got = try captureRun(a, io, &env, &tmp, &.{ "get", "prefix" });
     try std.testing.expectEqualStrings("C-a\n", got);
     const listed = try captureRun(a, io, &env, &tmp, &.{ "list" });
-    try std.testing.expectEqualStrings("prefix=C-a\nshell=/bin/bash\nmouse=on\ncopy-on-select=off\n", listed);
+    try std.testing.expectEqualStrings("prefix=C-a\nshell=/bin/bash\nmouse=on\ncopy-on-select=off\nbase-index=1\n", listed);
 
     // Unset removes the line; unset on a missing file is a no-op success.
     try std.testing.expectEqual(@as(u8, 0), try runCommand(a, io, &env, &.{ "unset", "prefix" }));
@@ -621,7 +644,7 @@ test "runCommand: get/list return defaults (hook, no file parsing)" {
     const prefix = try captureRun(a, io, &env, &tmp, &.{ "get", "prefix" });
     try std.testing.expectEqualStrings("C-a\n", prefix);
     const listed = try captureRun(a, io, &env, &tmp, &.{ "list" });
-    try std.testing.expectEqualStrings("prefix=C-a\nshell=/bin/bash\nmouse=on\ncopy-on-select=off\n", listed);
+    try std.testing.expectEqualStrings("prefix=C-a\nshell=/bin/bash\nmouse=on\ncopy-on-select=off\nbase-index=1\n", listed);
 }
 
 test "runCommand: invalid values, unknown keys and argument errors leave the file unchanged" {
@@ -725,5 +748,5 @@ test "runCommand: no path in env: set fails, get/list print defaults" {
     const shell = try captureRun(a, io, &env, &tmp, &.{ "get", "shell" });
     try std.testing.expectEqualStrings("/bin/bash\n", shell);
     const listed = try captureRun(a, io, &env, &tmp, &.{ "list" });
-    try std.testing.expectEqualStrings("prefix=C-a\nshell=/bin/bash\nmouse=on\ncopy-on-select=off\n", listed);
+    try std.testing.expectEqualStrings("prefix=C-a\nshell=/bin/bash\nmouse=on\ncopy-on-select=off\nbase-index=1\n", listed);
 }
