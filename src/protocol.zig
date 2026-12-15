@@ -61,6 +61,7 @@ pub const Action = enum(u8) {
     mark_pane = 35,
     swap_marked = 36,
     toggle_remain_on_exit = 37,
+    break_pane = 38,
 };
 
 pub const HelloMode = enum(u8) { attach = 0, command = 1 };pub const CmdKind = enum(u8) { none = 0, list_sessions = 1, kill_session = 2, kill_server = 3, new_session = 4 };

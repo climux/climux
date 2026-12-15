@@ -156,7 +156,7 @@ Search: `Ctrl-A /` opens a prompt; Enter jumps to a match; in copy mode `n`/`N` 
 the leading `climux` and press Enter; Esc cancels.
 
 Examples: `window close`, `window rename job-a`, `window sync`,
-`window remain-on-exit`, `pane respawn`, `pane mark`, `pane swap`,
+`window remain-on-exit`, `pane respawn`, `pane mark`, `pane swap`, `pane break`,
 `session close`, `session rename work`, `config set shell /bin/bash`.
 
 ## Mouse

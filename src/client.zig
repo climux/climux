@@ -683,6 +683,10 @@ fn execCommandLine(alloc: std.mem.Allocator, cl: *Client, io: std.Io, fd: i32, s
                 const one = [_]u8{@intFromEnum(protocol.Action.swap_marked)};
                 sendFrame(alloc, fd, .action, &one) catch {};
                 return .none;
+            } else if (std.mem.eql(u8, t[1], "break")) {
+                const one = [_]u8{@intFromEnum(protocol.Action.break_pane)};
+                sendFrame(alloc, fd, .action, &one) catch {};
+                return .none;
             }
         }
         return .none;

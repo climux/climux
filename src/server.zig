@@ -808,6 +808,23 @@ pub const Server = struct {    alloc: std.mem.Allocator,
                 }
                 if (found_m and found_a) s.relayout(sess) catch {};
             },
+            .break_pane => {
+                const active = s.activePane(sess) orelse return;
+                var ids = std.ArrayList(u32).empty;
+                layout.collectIds(win.tree, &ids, s.alloc) catch return;
+                if (ids.items.len <= 1) return;
+                const replacement = layout.removeLeaf(win.tree, active.id, win.tree) orelse return;
+                win.tree = replacement;
+                var ids2 = std.ArrayList(u32).empty;
+                layout.collectIds(win.tree, &ids2, s.alloc) catch {};
+                if (ids2.items.len > 0) win.active_pane = ids2.items[0];
+                const w = s.alloc.create(Window) catch return;
+                w.* = .{ .tree = layout.Node.leaf(s.alloc, active.id) catch return, .active_pane = active.id };
+                active.window = w;
+                sess.windows.append(s.alloc, w) catch return;
+                sess.active_win = sess.windows.items.len - 1;
+                s.relayout(sess) catch {};
+            },
             .select_window => {}, // handled in handleFrame (needs payload)
             .rename_window => {}, // handled in handleFrame (needs payload)
             .rename_session => {}, // handled in handleFrame (needs payload)
