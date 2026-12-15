@@ -77,6 +77,7 @@ const Client = struct {
     rows: u16 = 0,
     greeted: bool = false,
     close_after: bool = false,
+    copy_on_select: bool = false,
 };
 
 const SelRect = struct { x0: usize, x1: usize, y0: usize, y1: usize };
@@ -712,28 +713,7 @@ pub const Server = struct {    alloc: std.mem.Allocator,
                 s.sendSnapshot(sess) catch {};
             },
             .copy_yank => {
-                const cp = if (sess.copy) |*cp| cp else return;
-                if (cp.anchor == null or posEq(cp.anchor.?, cp.cursor)) {
-                    // no selection: exit copy mode without a clipboard frame
-                    sess.copy = null;
-                    s.sendSnapshot(sess) catch {};
-                    return;
-                }
-                const pane = s.findPane(cp.pane) orelse {
-                    sess.copy = null;
-                    return;
-                };
-                const g = pane.grid;
-                const off: usize = cp.offset;
-                const rect = selectionRect(g, cp.anchor.?, cp.cursor, off, cp.linewise);
-                const text = vt.selectionText(g, rect.x0, rect.x1, rect.y0, rect.y1, off) catch return;
-                for (s.clients.items) |cl| {
-                    if (!attachedTo(cl, sess)) continue;
-                    s.sendFrame(cl.fd, .clipboard, text);
-                }
-                cp.anchor = null;
-                sess.copy = null;
-                s.sendSnapshot(sess) catch {};
+                s.yankCopy(sess);
             },
             .copy_page_up, .copy_page_down, .copy_home, .copy_end => {
                 const cp = if (sess.copy) |*cp| cp else return;
@@ -870,7 +850,28 @@ pub const Server = struct {    alloc: std.mem.Allocator,
         return null;
     }
 
-    fn handleMouse(s: *Server, sess: *Session, ev: protocol.MouseEvent) !void {
+    fn yankCopy(s: *Server, sess: *Session) void {
+        const cp = if (sess.copy) |*cp| cp else return;
+        if (cp.anchor == null or posEq(cp.anchor.?, cp.cursor)) {
+            sess.copy = null;
+            s.sendSnapshot(sess) catch {};
+            return;
+        }
+        const pane = s.findPane(cp.pane) orelse { sess.copy = null; return; };
+        const g = pane.grid;
+        const off: usize = cp.offset;
+        const rect = selectionRect(g, cp.anchor.?, cp.cursor, off, cp.linewise);
+        const text = vt.selectionText(g, rect.x0, rect.x1, rect.y0, rect.y1, off) catch return;
+        for (s.clients.items) |cl| {
+            if (!attachedTo(cl, sess)) continue;
+            s.sendFrame(cl.fd, .clipboard, text);
+        }
+        cp.anchor = null;
+        sess.copy = null;
+        s.sendSnapshot(sess) catch {};
+    }
+
+    fn handleMouse(s: *Server, sess: *Session, ev: protocol.MouseEvent, copy_on_select: bool) !void {
         if (ev.kind == protocol.MouseKind.release) sess.border_drag = false;
         if (sess.border_drag and ev.kind == protocol.MouseKind.drag) {
             if (activeWindow(sess)) |win| {
@@ -907,6 +908,18 @@ pub const Server = struct {    alloc: std.mem.Allocator,
             try encodeMouse(&out, s.alloc, g, .{ .kind = ev.kind, .button = ev.button, .mods = ev.mods, .x = @intCast(vp.col), .y = @intCast(vp.row) });
             if (out.items.len > 0) pty.writeAllRaw(pane.fd, out.items) catch {};
             return;
+        }
+        if (copy_on_select and ev.kind == protocol.MouseKind.release) {
+            if (sess.copy) |cp| {
+                if (cp.pane == pane.id) {
+                    if (cp.anchor) |anch| {
+                        if (!posEq(anch, cp.cursor)) {
+                            s.yankCopy(sess);
+                            return;
+                        }
+                    }
+                }
+            }
         }
 
         if (win.active_pane != pane.id) win.active_pane = pane.id;
@@ -988,6 +1001,7 @@ pub const Server = struct {    alloc: std.mem.Allocator,
                 cl.session_name = sess.name;
                 cl.attached = true;
                 cl.readonly = h.readonly;
+                cl.copy_on_select = h.copy_on_select;
                 cl.cols = cols;
                 cl.rows = rows;
                 sess.copy = null; // a new attachment always starts live
@@ -1160,7 +1174,7 @@ pub const Server = struct {    alloc: std.mem.Allocator,
                     .y = std.mem.readInt(u16, payload[5..7], .little),
                 };
                 if (cl.session_name) |name| {
-                    if (s.findSession(name)) |sess| try s.handleMouse(sess, ev);
+                    if (s.findSession(name)) |sess| try s.handleMouse(sess, ev, cl.copy_on_select);
                 }
             },
             .search => {

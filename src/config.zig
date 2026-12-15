@@ -5,6 +5,8 @@ const std = @import("std");
 pub const Config = struct {
     prefix: u8 = 0x01,
     shell: []const u8 = "/bin/bash",
+    mouse: bool = true,
+    copy_on_select: bool = false,
 };
 
 const prefix_key = "prefix=";
@@ -65,6 +67,8 @@ pub fn prefixName(buf: *[3]u8, b: u8) []const u8 {
 const Raw = struct {
     prefix: ?[]const u8 = null,
     shell: ?[]const u8 = null,
+    mouse: ?[]const u8 = null,
+    copy_on_select: ?[]const u8 = null,
 };
 
 fn parseRaw(out: []const u8) Raw {
@@ -78,13 +82,24 @@ fn parseRaw(out: []const u8) Raw {
         } else if (std.mem.startsWith(u8, line, "shell=")) {
             const v = line["shell=".len..];
             if (v.len > 0) raw.shell = v;
+        } else if (std.mem.startsWith(u8, line, "mouse=")) {
+            const v = line["mouse=".len..];
+            if (v.len > 0) raw.mouse = v;
+        } else if (std.mem.startsWith(u8, line, "copy-on-select=")) {
+            const v = line["copy-on-select=".len..];
+            if (v.len > 0) raw.copy_on_select = v;
         }
     }
     return raw;
 }
 
-/// Reads only `prefix=` / `shell=` lines; last occurrence
-/// wins, unknown lines ignored. Invalid values keep the default.
+fn parseBool(v: []const u8) ?bool {
+    if (std.mem.eql(u8, v, "on")) return true;
+    if (std.mem.eql(u8, v, "off")) return false;
+    return null;
+}
+
+/// Reads known key=value lines; last occurrence wins, unknown ignored. Invalid values keep default.
 pub fn parseOutput(out: []const u8) Config {
     const raw = parseRaw(out);
     var cfg = Config{};
@@ -94,6 +109,12 @@ pub fn parseOutput(out: []const u8) Config {
     if (raw.shell) |v| {
         if (validShell(v)) cfg.shell = v;
     }
+    if (raw.mouse) |v| {
+        if (parseBool(v)) |b| cfg.mouse = b;
+    }
+    if (raw.copy_on_select) |v| {
+        if (parseBool(v)) |b| cfg.copy_on_select = b;
+    }
     return cfg;
 }
 
@@ -101,8 +122,8 @@ fn warn(comptime fmt: []const u8, args: anytype) void {
     std.debug.print("climux: config: " ++ fmt ++ "\n", args);
 }
 
-/// Run the config file as a side-effect hook once. No key/value parsing.
-/// Any failure warns once and keeps defaults; config is never fatal.
+/// Run the config file as a side-effect hook once, and read `mouse=` from it.
+/// Hook failure warns and keeps defaults; config is never fatal.
 pub fn load(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map) Config {
     const found = path(alloc, env) catch return .{};
     const cfg_path = found orelse return .{};
@@ -111,9 +132,20 @@ pub fn load(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Enviro
         error.FileNotFound => return .{}, // absent config is normal: silent
         else => {},
     };
-    var child_env = env.clone(alloc) catch return .{};
+    var cfg: Config = .{};
+    if (std.Io.Dir.cwd().readFileAlloc(io, cfg_path, alloc, .limited(1 << 20))) |content| {
+        defer alloc.free(content);
+        const raw = parseRaw(content);
+        if (raw.mouse) |v| {
+            if (parseBool(v)) |b| cfg.mouse = b;
+        }
+        if (raw.copy_on_select) |v| {
+            if (parseBool(v)) |b| cfg.copy_on_select = b;
+        }
+    } else |_| {}
+    var child_env = env.clone(alloc) catch return cfg;
     defer child_env.deinit();
-    child_env.put("CLIMUX_HOOK", "1") catch return .{};
+    child_env.put("CLIMUX_HOOK", "1") catch return cfg;
     const argv = [_][]const u8{ "/bin/sh", cfg_path };
     const res = std.process.run(alloc, io, .{
         .argv = &argv,
@@ -122,7 +154,7 @@ pub fn load(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Enviro
         .timeout = .{ .duration = .{ .raw = std.Io.Duration.fromSeconds(2), .clock = .awake } },
     }) catch |e| {
         warn("evaluation error: {s}", .{@errorName(e)});
-        return .{};
+        return cfg;
     };
     defer alloc.free(res.stdout);
     defer alloc.free(res.stderr);
@@ -131,7 +163,7 @@ pub fn load(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Enviro
         else => 255,
     };
     if (code != 0) warn("hook failed (exit {d})", .{code});
-    return .{};
+    return cfg;
 }
 
 /// Returns the new file content. `value == null` removes every `<key>=` line.
@@ -180,22 +212,27 @@ fn writeFileAtomic(io: std.Io, cfg_path: []const u8, content: []const u8) !void 
 
 fn knownKey(key: []const u8) bool {
     return std.mem.eql(u8, key, "prefix") or
-        std.mem.eql(u8, key, "shell");
+        std.mem.eql(u8, key, "shell") or
+        std.mem.eql(u8, key, "mouse") or
+        std.mem.eql(u8, key, "copy-on-select");
 }
 
 fn validValue(key: []const u8, v: []const u8) bool {
     if (std.mem.eql(u8, key, "prefix")) return parsePrefix(v) != null;
+    if (std.mem.eql(u8, key, "mouse") or std.mem.eql(u8, key, "copy-on-select")) return parseBool(v) != null;
     return validShell(v) and shellSafe(v);
 }
 
 fn unknownKey(key: []const u8) u8 {
-    std.debug.print("climux: config: unknown key '{s}' (known: prefix, shell)\n", .{key});
+    std.debug.print("climux: config: unknown key '{s}' (known: prefix, shell, mouse, copy-on-select)\n", .{key});
     return 1;
 }
 
 fn invalidValue(key: []const u8, v: []const u8) void {
     if (std.mem.eql(u8, key, "prefix")) {
         std.debug.print("climux: config: invalid 'prefix' value '{s}' (expected C-<letter>)\n", .{v});
+    } else if (std.mem.eql(u8, key, "mouse") or std.mem.eql(u8, key, "copy-on-select")) {
+        std.debug.print("climux: config: invalid '{s}' value '{s}' (expected on|off)\n", .{ key, v });
     } else {
         std.debug.print("climux: config: invalid 'shell' value '{s}' (absolute path, no whitespace or shell metacharacters)\n", .{v});
     }
@@ -264,6 +301,10 @@ fn show(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Ma
     if (key) |k| {
         if (std.mem.eql(u8, k, "prefix")) {
             try out.writeStreamingAll(io, prefixName(&buf, cfg.prefix));
+        } else if (std.mem.eql(u8, k, "mouse")) {
+            try out.writeStreamingAll(io, if (cfg.mouse) "on" else "off");
+        } else if (std.mem.eql(u8, k, "copy-on-select")) {
+            try out.writeStreamingAll(io, if (cfg.copy_on_select) "on" else "off");
         } else {
             try out.writeStreamingAll(io, cfg.shell);
         }
@@ -273,6 +314,10 @@ fn show(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Ma
         try out.writeStreamingAll(io, prefixName(&buf, cfg.prefix));
         try out.writeStreamingAll(io, "\nshell=");
         try out.writeStreamingAll(io, cfg.shell);
+        try out.writeStreamingAll(io, "\nmouse=");
+        try out.writeStreamingAll(io, if (cfg.mouse) "on" else "off");
+        try out.writeStreamingAll(io, "\ncopy-on-select=");
+        try out.writeStreamingAll(io, if (cfg.copy_on_select) "on" else "off");
         try out.writeStreamingAll(io, "\n");
     }
     return 0;
@@ -345,9 +390,26 @@ test "path precedence: CLIMUX_CONFIG > XDG > HOME, empty treated as unset" {
 test "parseOutput: known keys, last wins, unknown ignored, defaults" {
     const empty = parseOutput("");
     try std.testing.expectEqual(@as(u8, 0x01), empty.prefix);
+    try std.testing.expect(empty.mouse);
 
     const cfg = parseOutput("foo=bar\nprefix=C-a\nprefix=C-b\n");
     try std.testing.expectEqual(@as(u8, 0x02), cfg.prefix);
+}
+
+test "mouse config: parse and validate" {
+    try std.testing.expectEqual(@as(?bool, true), parseBool("on"));
+    try std.testing.expectEqual(@as(?bool, false), parseBool("off"));
+    try std.testing.expectEqual(@as(?bool, null), parseBool("yes"));
+
+    const off = parseOutput("mouse=off\n");
+    try std.testing.expect(!off.mouse);
+    const on = parseOutput("mouse=off\nmouse=on\n");
+    try std.testing.expect(on.mouse);
+
+    try std.testing.expect(knownKey("mouse"));
+    try std.testing.expect(validValue("mouse", "on"));
+    try std.testing.expect(validValue("mouse", "off"));
+    try std.testing.expect(!validValue("mouse", "1"));
 }
 
 test "prefix: C-<letter> case-insensitive, invalid rejected" {
@@ -526,7 +588,7 @@ test "runCommand: set/unset edit file; get/list return defaults" {
     const got = try captureRun(a, io, &env, &tmp, &.{ "get", "prefix" });
     try std.testing.expectEqualStrings("C-a\n", got);
     const listed = try captureRun(a, io, &env, &tmp, &.{ "list" });
-    try std.testing.expectEqualStrings("prefix=C-a\nshell=/bin/bash\n", listed);
+    try std.testing.expectEqualStrings("prefix=C-a\nshell=/bin/bash\nmouse=on\ncopy-on-select=off\n", listed);
 
     // Unset removes the line; unset on a missing file is a no-op success.
     try std.testing.expectEqual(@as(u8, 0), try runCommand(a, io, &env, &.{ "unset", "prefix" }));
@@ -559,7 +621,7 @@ test "runCommand: get/list return defaults (hook, no file parsing)" {
     const prefix = try captureRun(a, io, &env, &tmp, &.{ "get", "prefix" });
     try std.testing.expectEqualStrings("C-a\n", prefix);
     const listed = try captureRun(a, io, &env, &tmp, &.{ "list" });
-    try std.testing.expectEqualStrings("prefix=C-a\nshell=/bin/bash\n", listed);
+    try std.testing.expectEqualStrings("prefix=C-a\nshell=/bin/bash\nmouse=on\ncopy-on-select=off\n", listed);
 }
 
 test "runCommand: invalid values, unknown keys and argument errors leave the file unchanged" {
@@ -663,5 +725,5 @@ test "runCommand: no path in env: set fails, get/list print defaults" {
     const shell = try captureRun(a, io, &env, &tmp, &.{ "get", "shell" });
     try std.testing.expectEqualStrings("/bin/bash\n", shell);
     const listed = try captureRun(a, io, &env, &tmp, &.{ "list" });
-    try std.testing.expectEqualStrings("prefix=C-a\nshell=/bin/bash\n", listed);
+    try std.testing.expectEqualStrings("prefix=C-a\nshell=/bin/bash\nmouse=on\ncopy-on-select=off\n", listed);
 }

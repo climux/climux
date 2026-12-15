@@ -92,11 +92,13 @@ pub const Hello = struct {
     dir: []const u8 = "",
     detach_others: bool = false,
     readonly: bool = false,
+    copy_on_select: bool = false,
 };
 
 pub const HelloFlags = struct {
     pub const detach_others: u8 = 1;
     pub const readonly: u8 = 2;
+    pub const copy_on_select: u8 = 4;
 };
 
 pub fn appendFrame(alloc: std.mem.Allocator, buf: *std.ArrayList(u8), tag: Tag, payload: []const u8) !void {
@@ -136,6 +138,7 @@ pub fn helloPayload(alloc: std.mem.Allocator, h: Hello) ![]u8 {
     var flags: u8 = 0;
     if (h.detach_others) flags |= HelloFlags.detach_others;
     if (h.readonly) flags |= HelloFlags.readonly;
+    if (h.copy_on_select) flags |= HelloFlags.copy_on_select;
     try b.append(alloc, flags);
     return b.toOwnedSlice(alloc);
 }
@@ -168,6 +171,7 @@ pub fn parseHello(p: []const u8) !Hello {
         .dir = dir,
         .detach_others = flags & HelloFlags.detach_others != 0,
         .readonly = flags & HelloFlags.readonly != 0,
+        .copy_on_select = flags & HelloFlags.copy_on_select != 0,
     };
 }
 

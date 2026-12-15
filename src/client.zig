@@ -1030,6 +1030,7 @@ const Client = struct {
     copy_mode: bool = false,
     copy_input: CopyInput = .{},
     motion_on: bool = false, // outer terminal any-motion (1003) reporting state
+    mouse: bool = true,
     got_snapshot: bool = false,
     early_err: ?[]u8 = null,
     menu: ?Menu = null,
@@ -1350,8 +1351,10 @@ const Client = struct {
         // Any-motion reporting on the outer terminal only while some pane app
         // asked for it (1003 floods the socket otherwise).
         var want_motion = false;
-        for (self.panes.items) |p| {
-            if (p.mouse_mode & vt.mouse_motion != 0) want_motion = true;
+        if (self.mouse) {
+            for (self.panes.items) |p| {
+                if (p.mouse_mode & vt.mouse_motion != 0) want_motion = true;
+            }
         }
         if (want_motion != self.motion_on) {
             self.motion_on = want_motion;
@@ -1369,13 +1372,13 @@ fn termSize() struct { cols: u16, rows: u16 } {
     return .{ .cols = 80, .rows = 23 };
 }
 
-pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, name: []const u8, prefix: u8, detach_others: bool, readonly: bool, switch_to: *?[]u8) !u8 {
+pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, name: []const u8, prefix: u8, mouse: bool, copy_on_select: bool, detach_others: bool, readonly: bool, switch_to: *?[]u8) !u8 {
     switch_to.* = null;
     try ensureServer(alloc, sock_path);
     const fd = try pty.connectUnix(sock_path);
     defer pty.closeFd(fd);
     const sz = termSize();
-    try sendHello(alloc, fd, .{ .mode = .attach, .cmd = .none, .cols = sz.cols, .rows = sz.rows, .name = name, .detach_others = detach_others, .readonly = readonly });
+    try sendHello(alloc, fd, .{ .mode = .attach, .cmd = .none, .cols = sz.cols, .rows = sz.rows, .name = name, .detach_others = detach_others, .readonly = readonly, .copy_on_select = copy_on_select });
 
     var pipefds: [2]c_int = .{ -1, -1 };
     if (pipe(&pipefds) != 0) return error.PipeFailed;
@@ -1387,10 +1390,10 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
     const raw = makeRaw();
     defer if (raw) restoreTermios();
     // Mouse reporting from the outer terminal; restored on every exit path.
-    pty.writeAllRaw(1, "\x1b[?1000h\x1b[?1002h\x1b[?1006h") catch {};
-    defer pty.writeAllRaw(1, "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l") catch {};
+    if (mouse) pty.writeAllRaw(1, "\x1b[?1000h\x1b[?1002h\x1b[?1006h") catch {};
+    defer if (mouse) pty.writeAllRaw(1, "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l") catch {};
 
-    var cl = Client{ .alloc = alloc, .name = try alloc.dupe(u8, ""), .prefix_byte = prefix };
+    var cl = Client{ .alloc = alloc, .name = try alloc.dupe(u8, ""), .prefix_byte = prefix, .mouse = mouse };
     defer {
         for (cl.panes.items) |p| p.grid.deinit();
         cl.panes.deinit(alloc);
@@ -1444,6 +1447,12 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
             var kept: usize = 0;
             var mi: usize = 0;
             while (mi < n) {
+                if (!cl.mouse) {
+                    stdinbuf[kept] = stdinbuf[mi];
+                    kept += 1;
+                    mi += 1;
+                    continue;
+                }
                 if (parseMouseAt(stdinbuf[mi..n])) |m| {
                     if (cl.menu != null) {
                         // Menu owns all mouse input while open.

@@ -74,13 +74,14 @@ pub fn main(init: std.process.Init) void {
 
     const sock_path = if (wants_help) "" else pty.socketPath(alloc) catch |e| die(e);
     defer if (!wants_help) alloc.free(sock_path);
+    var cfg: config.Config = .{};
     if (!wants_help) {
         client.ensureServer(alloc, sock_path) catch |e| die(e);
         if (init.environ_map.get("CLIMUX_HOOK") == null) {
-            _ = config.load(init.arena.allocator(), init.io, init.environ_map); // hook: server is up
+            cfg = config.load(init.arena.allocator(), init.io, init.environ_map); // hook: server is up
         }
     }
-    var app: App = .{ .init = init, .alloc = alloc, .sock_path = if (wants_help) &.{} else sock_path, .cfg = .{} };
+    var app: App = .{ .init = init, .alloc = alloc, .sock_path = if (wants_help) &.{} else sock_path, .cfg = cfg };
     var diag: cli.Diag = .{};
 
     const code = root.executeOpts(alloc, items, .{ .userdata = @ptrCast(&app), .diag = &diag }) catch |e| {
@@ -139,7 +140,7 @@ fn runAttachLoop(a: *App, name: []const u8, detach_others: bool, readonly: bool)
     var target: []const u8 = name;
     while (true) {
         var switch_to: ?[]u8 = null;
-        const code = try client.runAttach(a.init.io, a.alloc, a.sock_path, target, a.cfg.prefix, detach_others, readonly, &switch_to);
+        const code = try client.runAttach(a.init.io, a.alloc, a.sock_path, target, a.cfg.prefix, a.cfg.mouse, a.cfg.copy_on_select, detach_others, readonly, &switch_to);
         if (switch_to) |s| {
             if (target_owned) |old| a.alloc.free(old);
             target_owned = s;

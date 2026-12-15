@@ -94,12 +94,15 @@ climux session new work
 climux session new dev
 ```
 
-The hook is for side effects (no key/value config parsing). It runs on
-climux client/argv invocations, has a 2 s timeout, and errors are warnings
-(never fatal).
+The hook is for side effects. It runs on climux client/argv invocations, has a 2 s
+timeout, and errors are warnings (never fatal).
 
-Defaults are not configurable: prefix is `Ctrl-A`, default session name is
-`default`, and pane shell follows `$SHELL` (fallback `/bin/bash`).
+Known config keys (`climux config set|get|list|unset`):
+
+- `mouse` = `on`|`off` (default `on`) — outer-terminal mouse reporting.
+- `copy-on-select` = `on`|`off` (default `off`) — auto-yank on mouse selection release.
+
+Defaults: prefix `Ctrl-A`, session `default`, pane shell `$SHELL` (fallback `/bin/bash`).
 
 ## Key bindings
 
@@ -161,12 +164,12 @@ Examples: `window close`, `window rename job-a`, `window sync`,
 
 ## Mouse
 
-Mouse reporting is enabled while attached (SGR encoding, restored on exit).
+Mouse reporting is enabled while attached when `config mouse=on` (default; SGR encoding, restored on exit).
 Click focuses a pane; the wheel scrolls copy mode, entering it when the pane
 app does not use the mouse; drag selects in copy mode, double-click selects a
-word, and `y` yanks. When the pane app enables mouse tracking (vim, htop, ...)
+word, and `y` yanks. `climux config set copy-on-select on` auto-yanks on mouse release after a selection. When the pane app enables mouse tracking (vim, htop, ...)
 events are forwarded to it in the encoding it asked for; hold `Shift` to select
-locally instead. Middle-click paste is not implemented.
+locally instead. Middle-click paste is not implemented. Set `climux config set mouse off` to disable.
 
 Status row (tabs): left-press the session name to switch sessions; left-press a
 window tab to activate it; middle-press a window tab to close it; right-press a
