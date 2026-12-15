@@ -9,6 +9,7 @@ pub const Cell = struct {
     bg: u32 = default_color,
     ul: u32 = default_color, // underline color
     attrs: u8 = 0, // bit0 bold bit1 reverse bit2 underline bit3 italic bit4 dim bit5 strike
+    link: u16 = 0, // index into Grid.links (0 = none)
 };
 pub const attr_bold: u8 = 1;
 pub const attr_reverse: u8 = 2;
@@ -150,6 +151,10 @@ pub const Grid = struct {
     sgr_stack_len: u8 = 0,
     clipboard: ?[]u8 = null, // OSC 52 set (decoded), drained by server
     history: ?History = null, // enabled only for server-side panes
+    links: std.ArrayList([]u8) = .empty, // 1-based ids stored in Cell.link (0 = none)
+    cur_link: u16 = 0,
+    // shortcut: ambiguous width treated as narrow unless configured wide; wcwidth-lite only.
+    ambiguous_wide: bool = false,
     state: State = .ground,
     csi_buf: [64]u8 = undefined,
     csi_len: usize = 0,
@@ -180,6 +185,8 @@ pub const Grid = struct {
         g.alloc.free(g.cells);
         if (g.saved_main) |s| g.alloc.free(s);
         if (g.clipboard) |c| g.alloc.free(c);
+        for (g.links.items) |s| g.alloc.free(s);
+        g.links.deinit(g.alloc);
         if (g.history) |*h| h.deinit();
         g.alloc.destroy(g);
     }
@@ -266,11 +273,24 @@ pub const Grid = struct {
         if (g.cy == g.scroll_top) g.scrollDown(g.scroll_top, g.scroll_bottom, 1)
         else if (g.cy > 0) g.cy -= 1;
     }
+    fn charWidth(g: *Grid, cp: u21) u2 {
+        if (cp < 0x20 or (cp >= 0x7f and cp < 0xa0)) return 0;
+        if (cp < 0x300) return 1; // fast path ASCII/Latin/common
+        // Combining marks (rough, small): zero width
+        if ((cp >= 0x0300 and cp <= 0x036F) or (cp >= 0x1AB0 and cp <= 0x1AFF) or (cp >= 0x1DC0 and cp <= 0x1DFF) or (cp >= 0x20D0 and cp <= 0x20FF) or (cp >= 0xFE20 and cp <= 0xFE2F)) return 0;
+        // CJK / wide ranges (common cases)
+        if ((cp >= 0x1100 and cp <= 0x115F) or (cp >= 0x2E80 and cp <= 0xA4CF) or (cp >= 0xAC00 and cp <= 0xD7A3) or (cp >= 0xF900 and cp <= 0xFAFF) or (cp >= 0xFE10 and cp <= 0xFE6F) or (cp >= 0xFF00 and cp <= 0xFF60) or (cp >= 0xFFE0 and cp <= 0xFFE6) or (cp >= 0x1F300 and cp <= 0x1FAFF) or (cp >= 0x20000 and cp <= 0x2FFFD)) return 2;
+        // Ambiguous width (EAW A): box drawing etc. default narrow unless configured
+        if (g.ambiguous_wide and ((cp >= 0x00A1 and cp <= 0x00A1) or (cp >= 0x00A4 and cp <= 0x00A4) or (cp >= 0x00A7 and cp <= 0x00A8) or (cp >= 0x00AA and cp <= 0x00AA) or (cp >= 0x00AD and cp <= 0x00AE) or (cp >= 0x00B0 and cp <= 0x00B4) or (cp >= 0x00B6 and cp <= 0x00BA) or (cp >= 0x00BC and cp <= 0x00BF) or (cp >= 0x00C6 and cp <= 0x00C6) or (cp >= 0x00D0 and cp <= 0x00D0) or (cp >= 0x00D7 and cp <= 0x00D8) or (cp >= 0x00DE and cp <= 0x01A1) or (cp >= 0x0300 and cp <= 0x03A3))) return 2;
+        return 1;
+    }
+
     fn putCp(g: *Grid, cp: u21) void {
+        const w = g.charWidth(cp);
+        if (w == 0) return; // shortcut: drop combining/control-width chars, no combining support
         if (g.pending_wrap) {
             if (!g.autowrap) {
                 g.pending_wrap = false;
-                // overwrite last column
             } else {
                 g.pending_wrap = false;
                 g.cx = 0;
@@ -278,8 +298,32 @@ pub const Grid = struct {
             }
         }
         if (g.cy >= g.rows) return;
-        g.cells[g.cy * g.cols + g.cx] = .{ .cp = cp, .fg = g.cur_fg, .bg = g.cur_bg, .ul = g.cur_ul, .attrs = g.cur_attrs };
+        // Wide char at last column: wrap/clear last col then place.
+        if (w == 2 and g.cx + 1 >= g.cols) {
+            if (g.autowrap) {
+                g.cells[g.cy * g.cols + g.cx] = .{ .fg = g.cur_fg, .bg = g.cur_bg, .ul = g.cur_ul, .attrs = g.cur_attrs };
+                g.cx = 0;
+                g.linefeed();
+                if (g.cy >= g.rows) return;
+            } else {
+                // no room for wide char in last col
+                g.cells[g.cy * g.cols + g.cx] = .{ .cp = ' ', .fg = g.cur_fg, .bg = g.cur_bg, .ul = g.cur_ul, .attrs = g.cur_attrs, .link = g.cur_link };
+                g.last_cp = cp;
+                return;
+            }
+        }
+        g.cells[g.cy * g.cols + g.cx] = .{ .cp = cp, .fg = g.cur_fg, .bg = g.cur_bg, .ul = g.cur_ul, .attrs = g.cur_attrs, .link = g.cur_link };
         g.last_cp = cp;
+        if (w == 2) {
+            g.cells[g.cy * g.cols + g.cx + 1] = .{ .cp = 0, .fg = g.cur_fg, .bg = g.cur_bg, .ul = g.cur_ul, .attrs = g.cur_attrs, .link = g.cur_link };
+            if (g.cx + 2 >= g.cols) {
+                g.cx = g.cols - 1;
+                g.pending_wrap = g.autowrap;
+            } else {
+                g.cx += 2;
+            }
+            return;
+        }
         if (g.cx + 1 >= g.cols) {
             g.cx = g.cols - 1;
             g.pending_wrap = g.autowrap;
@@ -325,12 +369,16 @@ pub const Grid = struct {
         g.cursor_style = 0; g.cursor_blink = true;
         g.saved_cx = 0; g.saved_cy = 0;
         g.sgr_stack_len = 0;
+        g.cur_link = 0;
     }
 
     fn resetAll(g: *Grid) void {
         @memset(g.cells, .{});
         if (g.saved_main) |s| { g.alloc.free(s); g.saved_main = null; }
         if (g.history) |*h| h.clear();
+        for (g.links.items) |s| g.alloc.free(s);
+        g.links.clearRetainingCapacity();
+        g.cur_link = 0;
         g.alt = false; g.cx = 0; g.cy = 0;
         g.cur_fg = default_color; g.cur_bg = default_color; g.cur_ul = default_color; g.cur_attrs = 0;
         g.scroll_top = 0; g.scroll_bottom = g.rows - 1;
@@ -533,7 +581,8 @@ pub const Grid = struct {
                             1004 => g.focus_events = on,
                             1 => {}, // DECCKM - cursor key mode; client forwards raw keys, no-op
                             2026 => g.sync_update = on, // tracked for DECRQM; rendering is snapshot-atomic
-                            12 => {}, // cursor blink
+                            12 => g.cursor_blink = on,
+                            4, 45, 69, 1007, 1034, 1042, 2006 => {}, // recognized (DEC parity), no-op behavior
                             // Mouse tracking: button/drag/motion and the
                             // encodings are each mutually exclusive.
                             9, 1000, 1002, 1003, 1005, 1006, 1015 => {
@@ -579,13 +628,20 @@ pub const Grid = struct {
                 const mode: i32 = if (n > 0) params[0] else 0;
                 const set: bool = switch (mode) {
                     1 => false, // DECCKM
+                    4 => false, // IRM (not implemented)
                     6 => g.origin_mode,
                     7 => g.autowrap,
                     12 => g.cursor_blink,
                     25 => g.cursor_visible,
+                    45 => false, // reverse video mode (not implemented)
+                    69 => false, // DECLRMM
                     47, 1047, 1049 => g.alt,
                     1004 => g.focus_events,
+                    1007 => false, // alternate scroll
+                    1034 => false,
+                    1042 => false,
                     2004 => g.bracketed_paste,
+                    2006 => false, // synchronized output not parsed
                     2026 => g.sync_update,
                     9 => (g.mouse_mode & mouse_x10) != 0,
                     1000 => (g.mouse_mode & mouse_button) != 0,
@@ -640,12 +696,42 @@ pub const Grid = struct {
             const s = std.fmt.bufPrint(&tmp, "\x1b]4;{d};rgb:8080/8080/8080\x07", .{idx}) catch return;
             try resp.appendSlice(alloc, s);
         }
-        // OSC 52 clipboard set (never answer queries).
+        // OSC 8 hyperlinks: 8;params;uri
+        if (p.len >= 2 and std.mem.startsWith(u8, p, "8;")) {
+            // format: 8;params;URI (URI empty => end link)
+            const rest = p[2..];
+            const sep = std.mem.indexOfScalar(u8, rest, ';') orelse return;
+            const uri = rest[sep + 1 ..];
+            if (uri.len == 0) { g.cur_link = 0; return; }
+            // reuse existing id if same URI
+            for (g.links.items, 0..) |s, i| {
+                if (std.mem.eql(u8, s, uri)) { g.cur_link = @intCast(i + 1); return; }
+            }
+            const copy = g.alloc.dupe(u8, uri) catch return;
+            g.links.append(g.alloc, copy) catch { g.alloc.free(copy); return; };
+            g.cur_link = @intCast(g.links.items.len);
+            return;
+        }
+        // OSC 52 clipboard set/query.
         if (p.len > 3 and std.mem.startsWith(u8, p, "52;")) {
             const rest = p[3..];
             const sep = std.mem.indexOfScalar(u8, rest, ';') orelse return;
             const payload = rest[sep + 1 ..];
-            if (payload.len == 0 or std.mem.eql(u8, payload, "?")) return;
+            if (payload.len == 0) return;
+            if (std.mem.eql(u8, payload, "?")) {
+                // clipboard query passthrough richness: answer from stored clipboard if known.
+                if (g.clipboard) |clip| {
+                    const enc = std.base64.standard.Encoder;
+                    var out = std.ArrayList(u8).empty;
+                    defer out.deinit(alloc);
+                    out.appendSlice(alloc, "\x1b]52;c;") catch return;
+                    const b64 = out.addManyAsSlice(alloc, enc.calcSize(clip.len)) catch return;
+                    _ = enc.encode(b64, clip);
+                    out.append(alloc, 0x07) catch return;
+                    resp.appendSlice(alloc, out.items) catch {};
+                }
+                return;
+            }
             const dec_len = std.base64.standard.Decoder.calcSizeForSlice(payload) catch return;
             const buf = g.alloc.alloc(u8, dec_len) catch return;
             std.base64.standard.Decoder.decode(buf, payload) catch { g.alloc.free(buf); return; };

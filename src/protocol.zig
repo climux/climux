@@ -99,12 +99,14 @@ pub const Hello = struct {
     detach_others: bool = false,
     readonly: bool = false,
     copy_on_select: bool = false,
+    ambiguous_wide: bool = false,
 };
 
 pub const HelloFlags = struct {
     pub const detach_others: u8 = 1;
     pub const readonly: u8 = 2;
     pub const copy_on_select: u8 = 4;
+    pub const ambiguous_wide: u8 = 8;
 };
 
 pub fn appendFrame(alloc: std.mem.Allocator, buf: *std.ArrayList(u8), tag: Tag, payload: []const u8) !void {
@@ -145,6 +147,7 @@ pub fn helloPayload(alloc: std.mem.Allocator, h: Hello) ![]u8 {
     if (h.detach_others) flags |= HelloFlags.detach_others;
     if (h.readonly) flags |= HelloFlags.readonly;
     if (h.copy_on_select) flags |= HelloFlags.copy_on_select;
+    if (h.ambiguous_wide) flags |= HelloFlags.ambiguous_wide;
     try b.append(alloc, flags);
     return b.toOwnedSlice(alloc);
 }
@@ -178,6 +181,7 @@ pub fn parseHello(p: []const u8) !Hello {
         .detach_others = flags & HelloFlags.detach_others != 0,
         .readonly = flags & HelloFlags.readonly != 0,
         .copy_on_select = flags & HelloFlags.copy_on_select != 0,
+        .ambiguous_wide = flags & HelloFlags.ambiguous_wide != 0,
     };
 }
 
@@ -198,6 +202,7 @@ pub const PaneSnap = struct {
     scroll_top: u16 = 0, scroll_bottom: u16 = 0, saved_cx: u16 = 0, saved_cy: u16 = 0,
     alt: bool = false, pending_wrap: bool = false, saved_main: ?[]vt.Cell = null,
     copy_view: ?CopyView = null,
+    links: []const []u8 = &.{},
 };
 
 /// Copy-mode selection view for the pane in copy mode: viewport coords.
@@ -223,6 +228,7 @@ pub const Snapshot = struct {
     cols: u16, rows: u16, active_win: u16, win_count: u16, name: []const u8, panes: []PaneSnap, cwd: []const u8 = "",
     window_names: []const []const u8 = &.{}, // len == win_count when present
     window_flags: []const u8 = &.{}, // len == win_count when present
+    links: []const []u8 = &.{}, // OSC 8 hyperlink table (global, unused when per-pane links present)
 };
 
 fn w16(b: *std.ArrayList(u8), a: std.mem.Allocator, v: u16) !void {
@@ -253,11 +259,11 @@ pub fn snapshotPayload(alloc: std.mem.Allocator, s: Snapshot) ![]u8 {
         try b.append(alloc, @intFromBool(p.saved_main != null));
         if (p.saved_main) |sm| for (sm) |c| {
             try w32(&b, alloc, @intCast(c.cp));
-            try w32(&b, alloc, c.fg); try w32(&b, alloc, c.bg); try w32(&b, alloc, c.ul); try b.append(alloc, c.attrs);
+            try w32(&b, alloc, c.fg); try w32(&b, alloc, c.bg); try w32(&b, alloc, c.ul); try b.append(alloc, c.attrs); try w16(&b, alloc, c.link);
         };
         for (p.cells) |c| {
             try w32(&b, alloc, @intCast(c.cp));
-            try w32(&b, alloc, c.fg); try w32(&b, alloc, c.bg); try w32(&b, alloc, c.ul); try b.append(alloc, c.attrs);
+            try w32(&b, alloc, c.fg); try w32(&b, alloc, c.bg); try w32(&b, alloc, c.ul); try b.append(alloc, c.attrs); try w16(&b, alloc, c.link);
         }
         try b.append(alloc, @intFromBool(p.copy_view != null));
         if (p.copy_view) |cv| {
@@ -265,13 +271,17 @@ pub fn snapshotPayload(alloc: std.mem.Allocator, s: Snapshot) ![]u8 {
             try w16(&b, alloc, cv.sel_row_start); try w16(&b, alloc, cv.sel_row_end);
             try w16(&b, alloc, cv.sel_col_start); try w16(&b, alloc, cv.sel_col_end);
         }
+        try w16(&b, alloc, @intCast(p.links.len));
+        for (p.links) |lnk| { try w16(&b, alloc, @intCast(lnk.len)); try b.appendSlice(alloc, lnk); }
     }
     try w16(&b, alloc, @intCast(s.cwd.len)); try b.appendSlice(alloc, s.cwd);
     for (s.window_names) |wn| {
         try w16(&b, alloc, @intCast(wn.len));
         try b.appendSlice(alloc, wn);
     }
-    for (s.window_flags) |f| try b.append(alloc, f);
+    for (0..@as(usize, s.win_count)) |i| try b.append(alloc, if (i < s.window_flags.len) s.window_flags[i] else 0);
+    try w16(&b, alloc, @intCast(s.links.len));
+    for (s.links) |lnk| { try w16(&b, alloc, @intCast(lnk.len)); try b.appendSlice(alloc, lnk); }
     return b.toOwnedSlice(alloc);
 }
 
@@ -294,6 +304,8 @@ pub fn parseSnapshot(alloc: std.mem.Allocator, p: []const u8) !Snapshot {
         for (panes) |pp| {
             if (pp.cells.len > 0) alloc.free(pp.cells);
             if (pp.saved_main) |sm| alloc.free(sm);
+            for (pp.links) |lnk| alloc.free(lnk);
+            if (pp.links.len > 0) alloc.free(pp.links);
         }
         alloc.free(panes);
     }
@@ -301,7 +313,7 @@ pub fn parseSnapshot(alloc: std.mem.Allocator, p: []const u8) !Snapshot {
         fn f(a: std.mem.Allocator, rr: *Reader, n: usize) ![]vt.Cell {
             const cells = try a.alloc(vt.Cell, n);
             errdefer a.free(cells);
-            for (0..n) |j| cells[j] = .{ .cp = @intCast(try rr.rd32()), .fg = try rr.rd32(), .bg = try rr.rd32(), .ul = try rr.rd32(), .attrs = try rr.rd8() };
+            for (0..n) |j| cells[j] = .{ .cp = @intCast(try rr.rd32()), .fg = try rr.rd32(), .bg = try rr.rd32(), .ul = try rr.rd32(), .attrs = try rr.rd8(), .link = try rr.rd16() };
             return cells;
         }
     }.f;
@@ -329,6 +341,20 @@ pub fn parseSnapshot(alloc: std.mem.Allocator, p: []const u8) !Snapshot {
                 .sel_col_start = try r.rd16(), .sel_col_end = try r.rd16(),
             };
         }
+        if (r.i + 2 <= r.p.len) {
+            const lc = try r.rd16();
+            const arr = try alloc.alloc([]u8, lc);
+            var ok: usize = 0;
+            errdefer { for (arr[0..ok]) |s| alloc.free(s); alloc.free(arr); }
+            for (0..lc) |li| {
+                if (r.i + 2 > r.p.len) { arr[li] = try alloc.dupe(u8, ""); ok = li + 1; continue; }
+                const ln = try r.rd16();
+                const bytes = try r.take(ln);
+                arr[li] = try alloc.dupe(u8, bytes);
+                ok = li + 1;
+            }
+            panes[i].links = arr;
+        }
     }
     var cwd: []const u8 = "";
     if (r.i + 2 <= r.p.len) {
@@ -354,7 +380,22 @@ pub fn parseSnapshot(alloc: std.mem.Allocator, p: []const u8) !Snapshot {
     if (wc > 0 and r.i + wc <= r.p.len) {
         window_flags = try alloc.dupe(u8, try r.take(wc));
     }
-    return .{ .cols = cols, .rows = rows, .active_win = aw, .win_count = wc, .name = name, .panes = panes, .cwd = cwd, .window_names = window_names, .window_flags = window_flags };
+    var links: []const []u8 = &.{};
+    if (r.i + 2 <= r.p.len) {
+        const lc = try r.rd16();
+        const arr = try alloc.alloc([]u8, lc);
+        var ok: usize = 0;
+        errdefer { for (arr[0..ok]) |s| alloc.free(s); alloc.free(arr); }
+        for (0..lc) |i| {
+            if (r.i + 2 > r.p.len) { arr[i] = try alloc.dupe(u8, ""); ok = i + 1; continue; }
+            const ln = try r.rd16();
+            const bytes = try r.take(ln);
+            arr[i] = try alloc.dupe(u8, bytes);
+            ok = i + 1;
+        }
+        links = arr;
+    }
+    return .{ .cols = cols, .rows = rows, .active_win = aw, .win_count = wc, .name = name, .panes = panes, .cwd = cwd, .window_names = window_names, .window_flags = window_flags, .links = links };
 }
 
 test "frame round-trip" {
@@ -420,7 +461,8 @@ test "snapshot round-trip" {
         },
     };
     const wnames = [_][]const u8{"main"};
-    const snap = Snapshot{ .cols = 80, .rows = 24, .active_win = 0, .win_count = 1, .name = "s", .panes = &panes, .cwd = "/tmp/x", .window_names = &wnames };
+    const wflags = [_]u8{0};
+    const snap = Snapshot{ .cols = 80, .rows = 24, .active_win = 0, .win_count = 1, .name = "s", .panes = &panes, .cwd = "/tmp/x", .window_names = &wnames, .window_flags = &wflags };
     const payload = try snapshotPayload(a, snap);
     defer a.free(payload);
     const back = try parseSnapshot(a, payload);
@@ -428,9 +470,14 @@ test "snapshot round-trip" {
         for (back.panes) |p| {
             a.free(p.cells);
             if (p.saved_main) |sm| a.free(sm);
+            for (p.links) |lnk| a.free(lnk);
+            if (p.links.len > 0) a.free(p.links);
         }
         a.free(back.panes);
         if (back.window_names.len > 0) a.free(back.window_names);
+        if (back.window_flags.len > 0) a.free(back.window_flags);
+        for (back.links) |lnk| a.free(lnk);
+        if (back.links.len > 0) a.free(back.links);
     }
     try std.testing.expectEqual(@as(u32, 1), back.panes[0].cur_fg);
     try std.testing.expectEqual(@as(u8, 3), back.panes[0].cur_attrs);

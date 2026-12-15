@@ -259,10 +259,14 @@ fn freeSnapshot(alloc: std.mem.Allocator, s: protocol.Snapshot) void {
     for (s.panes) |p| {
         alloc.free(p.cells);
         if (p.saved_main) |sm| alloc.free(sm);
+        for (p.links) |lnk| alloc.free(lnk);
+        if (p.links.len > 0) alloc.free(p.links);
     }
     alloc.free(s.panes);
     if (s.window_names.len > 0) alloc.free(s.window_names);
     if (s.window_flags.len > 0) alloc.free(s.window_flags);
+    for (s.links) |lnk| alloc.free(lnk);
+    if (s.links.len > 0) alloc.free(s.links);
 }
 
 fn sgrFor(out: *std.ArrayList(u8), alloc: std.mem.Allocator, cell: vt.Cell, last: *?vt.Cell) !void {
@@ -305,11 +309,13 @@ fn sgrFor(out: *std.ArrayList(u8), alloc: std.mem.Allocator, cell: vt.Cell, last
 
 fn drawPaneRows(out: *std.ArrayList(u8), alloc: std.mem.Allocator, p: PaneState) !void {
     var last: ?vt.Cell = null;
+    var last_link: u16 = 0;
     var cup: [32]u8 = undefined;
     for (0..p.h) |dy| {
         const s = std.fmt.bufPrint(&cup, "\x1b[{d};{d}H", .{ p.y + @as(u16, @intCast(dy)) + 1, p.x + 1 }) catch continue;
         try out.appendSlice(alloc, s);
         last = null;
+        if (last_link != 0) { try out.appendSlice(alloc, "\x1b]8;;\x07"); last_link = 0; }
         const gw: usize = @min(p.grid.cols, p.w);
         for (0..gw) |dx| {
             var cell = p.grid.cellAt(dx, dy);
@@ -317,6 +323,21 @@ fn drawPaneRows(out: *std.ArrayList(u8), alloc: std.mem.Allocator, p: PaneState)
                 if (dy >= sv.sel_row_start and dy <= sv.sel_row_end and dx >= sv.sel_col_start and dx <= sv.sel_col_end) {
                     cell.attrs |= vt.attr_reverse;
                 }
+            }
+            if (cell.link != last_link) {
+                if (cell.link == 0) {
+                    try out.appendSlice(alloc, "\x1b]8;;\x07");
+                } else {
+                    const lid: usize = cell.link - 1;
+                    if (lid < p.grid.links.items.len) {
+                        try out.appendSlice(alloc, "\x1b]8;;");
+                        try out.appendSlice(alloc, p.grid.links.items[lid]);
+                        try out.appendSlice(alloc, "\x07");
+                    } else {
+                        try out.appendSlice(alloc, "\x1b]8;;\x07");
+                    }
+                }
+                last_link = cell.link;
             }
             try sgrFor(out, alloc, cell, &last);
             var enc: [4]u8 = undefined;
@@ -332,6 +353,7 @@ fn drawPaneRows(out: *std.ArrayList(u8), alloc: std.mem.Allocator, p: PaneState)
             for (gw..p.w) |_| try out.append(alloc, ' ');
         }
     }
+    if (last_link != 0) try out.appendSlice(alloc, "\x1b]8;;\x07");
 }
 
 test "drawPaneRows: CUP origin, SGR dedupe, padding" {
@@ -1078,6 +1100,7 @@ const Client = struct {
     copy_input: CopyInput = .{},
     motion_on: bool = false, // outer terminal any-motion (1003) reporting state
     mouse: bool = true,
+    theme_light: bool = false,
     got_snapshot: bool = false,
     early_err: ?[]u8 = null,
     menu: ?Menu = null,
@@ -1265,7 +1288,8 @@ const Client = struct {
         }
         // status row
         const srow = self.rows + 1;
-        const s = std.fmt.bufPrint(&tmp, "\x1b[{d};1H\x1b[0;7m", .{srow}) catch "";
+        const st = if (self.theme_light) "\x1b[0;30;47m" else "\x1b[0;7m";
+        const s = std.fmt.bufPrint(&tmp, "\x1b[{d};1H{s}", .{ srow, st }) catch "";
         try out.appendSlice(self.alloc, s);
         var line: [512]u8 = undefined;
         // session name
@@ -1312,28 +1336,32 @@ const Client = struct {
         }
         try out.appendSlice(self.alloc, "\x1b[0m");
         if (self.search_mode) {
-            const sr = std.fmt.bufPrint(&tmp, "\x1b[{d};1H\x1b[0;7m/", .{srow}) catch "";
+            const stp = if (self.theme_light) "\x1b[0;30;47m" else "\x1b[0;7m";
+            const sr = std.fmt.bufPrint(&tmp, "\x1b[{d};1H{s}/", .{ srow, stp }) catch "";
             try out.appendSlice(self.alloc, sr);
             try out.appendSlice(self.alloc, self.search_query.items);
             const used: usize = 1 + self.search_query.items.len;
             if (used < self.cols) for (used..self.cols) |_| try out.append(self.alloc, ' ');
             try out.appendSlice(self.alloc, "\x1b[0m");
         } else if (self.rename_mode) {
-            const sr = std.fmt.bufPrint(&tmp, "\x1b[{d};1H\x1b[0;7mrename: ", .{srow}) catch "";
+            const stp = if (self.theme_light) "\x1b[0;30;47m" else "\x1b[0;7m";
+            const sr = std.fmt.bufPrint(&tmp, "\x1b[{d};1H{s}rename: ", .{ srow, stp }) catch "";
             try out.appendSlice(self.alloc, sr);
             try out.appendSlice(self.alloc, self.rename_query.items);
             const used: usize = 8 + self.rename_query.items.len;
             if (used < self.cols) for (used..self.cols) |_| try out.append(self.alloc, ' ');
             try out.appendSlice(self.alloc, "\x1b[0m");
         } else if (self.command_mode) {
-            const sr = std.fmt.bufPrint(&tmp, "\x1b[{d};1H\x1b[0;7m:", .{srow}) catch "";
+            const stp = if (self.theme_light) "\x1b[0;30;47m" else "\x1b[0;7m";
+            const sr = std.fmt.bufPrint(&tmp, "\x1b[{d};1H{s}:", .{ srow, stp }) catch "";
             try out.appendSlice(self.alloc, sr);
             try out.appendSlice(self.alloc, self.command_query.items);
             const used: usize = 1 + self.command_query.items.len;
             if (used < self.cols) for (used..self.cols) |_| try out.append(self.alloc, ' ');
             try out.appendSlice(self.alloc, "\x1b[0m");
         } else if (self.pane_pick_mode) {
-            const sr = std.fmt.bufPrint(&tmp, "\x1b[{d};1H\x1b[0;7mdisplay-panes (press pane id)", .{srow}) catch "";
+            const stp = if (self.theme_light) "\x1b[0;30;47m" else "\x1b[0;7m";
+            const sr = std.fmt.bufPrint(&tmp, "\x1b[{d};1H{s}display-panes (press pane id)", .{ srow, stp }) catch "";
             try out.appendSlice(self.alloc, sr);
             const used: usize = 30;
             if (used < self.cols) for (used..self.cols) |_| try out.append(self.alloc, ' ');
@@ -1416,6 +1444,11 @@ const Client = struct {
                 @memcpy(copy, sm);
                 g.saved_main = copy;
             }
+            for (sp.links) |lnk| {
+                const dup = try self.alloc.dupe(u8, lnk);
+                errdefer self.alloc.free(dup);
+                try g.links.append(self.alloc, dup);
+            }
             try self.panes.append(self.alloc, .{ .id = sp.id, .x = sp.x, .y = sp.y, .w = sp.w, .h = sp.h, .active = sp.active, .grid = g, .copy_offset = sp.copy_offset, .copy_view = sp.copy_view, .mouse_mode = sp.mouse_mode });
         }
         // Any-motion reporting on the outer terminal only while some pane app
@@ -1442,13 +1475,13 @@ fn termSize() struct { cols: u16, rows: u16 } {
     return .{ .cols = 80, .rows = 23 };
 }
 
-pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, name: []const u8, prefix: u8, mouse: bool, copy_on_select: bool, base_index: u16, detach_others: bool, readonly: bool, switch_to: *?[]u8) !u8 {
+pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, name: []const u8, prefix: u8, mouse: bool, copy_on_select: bool, base_index: u16, detach_others: bool, readonly: bool, ambiguous_wide: bool, theme: []const u8, switch_to: *?[]u8) !u8 {
     switch_to.* = null;
     try ensureServer(alloc, sock_path);
     const fd = try pty.connectUnix(sock_path);
     defer pty.closeFd(fd);
     const sz = termSize();
-    try sendHello(alloc, fd, .{ .mode = .attach, .cmd = .none, .cols = sz.cols, .rows = sz.rows, .name = name, .detach_others = detach_others, .readonly = readonly, .copy_on_select = copy_on_select });
+    try sendHello(alloc, fd, .{ .mode = .attach, .cmd = .none, .cols = sz.cols, .rows = sz.rows, .name = name, .detach_others = detach_others, .readonly = readonly, .copy_on_select = copy_on_select, .ambiguous_wide = ambiguous_wide });
 
     var pipefds: [2]c_int = .{ -1, -1 };
     if (pipe(&pipefds) != 0) return error.PipeFailed;
@@ -1463,7 +1496,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
     if (mouse) pty.writeAllRaw(1, "\x1b[?1000h\x1b[?1002h\x1b[?1006h") catch {};
     defer if (mouse) pty.writeAllRaw(1, "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l") catch {};
 
-    var cl = Client{ .alloc = alloc, .name = try alloc.dupe(u8, ""), .prefix_byte = prefix, .mouse = mouse, .base_index = base_index };
+    var cl = Client{ .alloc = alloc, .name = try alloc.dupe(u8, ""), .prefix_byte = prefix, .mouse = mouse, .base_index = base_index, .theme_light = std.mem.eql(u8, theme, "light") };
     defer {
         for (cl.panes.items) |p| p.grid.deinit();
         cl.panes.deinit(alloc);

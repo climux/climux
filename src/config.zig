@@ -8,6 +8,8 @@ pub const Config = struct {
     mouse: bool = true,
     copy_on_select: bool = false,
     base_index: u16 = 1,
+    ambiguous_wide: bool = false,
+    theme: []const u8 = "dark",
 };
 
 const prefix_key = "prefix=";
@@ -71,6 +73,8 @@ const Raw = struct {
     mouse: ?[]const u8 = null,
     copy_on_select: ?[]const u8 = null,
     base_index: ?[]const u8 = null,
+    ambiguous_width: ?[]const u8 = null,
+    theme: ?[]const u8 = null,
 };
 
 fn parseRaw(out: []const u8) Raw {
@@ -93,6 +97,12 @@ fn parseRaw(out: []const u8) Raw {
         } else if (std.mem.startsWith(u8, line, "base-index=")) {
             const v = line["base-index=".len..];
             if (v.len > 0) raw.base_index = v;
+        } else if (std.mem.startsWith(u8, line, "ambiguous-width=")) {
+            const v = line["ambiguous-width=".len..];
+            if (v.len > 0) raw.ambiguous_width = v;
+        } else if (std.mem.startsWith(u8, line, "theme=")) {
+            const v = line["theme=".len..];
+            if (v.len > 0) raw.theme = v;
         }
     }
     return raw;
@@ -123,6 +133,12 @@ pub fn parseOutput(out: []const u8) Config {
     if (raw.base_index) |v| {
         cfg.base_index = std.fmt.parseInt(u16, v, 10) catch cfg.base_index;
     }
+    if (raw.ambiguous_width) |v| {
+        if (std.mem.eql(u8, v, "wide")) cfg.ambiguous_wide = true else if (std.mem.eql(u8, v, "narrow")) cfg.ambiguous_wide = false;
+    }
+    if (raw.theme) |v| {
+        if (std.mem.eql(u8, v, "light") or std.mem.eql(u8, v, "dark")) cfg.theme = v;
+    }
     return cfg;
 }
 
@@ -152,6 +168,12 @@ pub fn load(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Enviro
         }
         if (raw.base_index) |v| {
             cfg.base_index = std.fmt.parseInt(u16, v, 10) catch cfg.base_index;
+        }
+        if (raw.ambiguous_width) |v| {
+            if (std.mem.eql(u8, v, "wide")) cfg.ambiguous_wide = true else if (std.mem.eql(u8, v, "narrow")) cfg.ambiguous_wide = false;
+        }
+        if (raw.theme) |v| {
+            if (std.mem.eql(u8, v, "light") or std.mem.eql(u8, v, "dark")) cfg.theme = v;
         }
     } else |_| {}
     var child_env = env.clone(alloc) catch return cfg;
@@ -226,7 +248,9 @@ fn knownKey(key: []const u8) bool {
         std.mem.eql(u8, key, "shell") or
         std.mem.eql(u8, key, "mouse") or
         std.mem.eql(u8, key, "copy-on-select") or
-        std.mem.eql(u8, key, "base-index");
+        std.mem.eql(u8, key, "base-index") or
+        std.mem.eql(u8, key, "ambiguous-width") or
+        std.mem.eql(u8, key, "theme");
 }
 
 fn validValue(key: []const u8, v: []const u8) bool {
@@ -236,11 +260,13 @@ fn validValue(key: []const u8, v: []const u8) bool {
         const n = std.fmt.parseInt(u16, v, 10) catch return false;
         return n <= 99;
     }
+    if (std.mem.eql(u8, key, "ambiguous-width")) return std.mem.eql(u8, v, "wide") or std.mem.eql(u8, v, "narrow");
+    if (std.mem.eql(u8, key, "theme")) return std.mem.eql(u8, v, "dark") or std.mem.eql(u8, v, "light");
     return validShell(v) and shellSafe(v);
 }
 
 fn unknownKey(key: []const u8) u8 {
-    std.debug.print("climux: config: unknown key '{s}' (known: prefix, shell, mouse, copy-on-select, base-index)\n", .{key});
+    std.debug.print("climux: config: unknown key '{s}' (known: prefix, shell, mouse, copy-on-select, base-index, ambiguous-width, theme)\n", .{key});
     return 1;
 }
 
@@ -251,6 +277,10 @@ fn invalidValue(key: []const u8, v: []const u8) void {
         std.debug.print("climux: config: invalid '{s}' value '{s}' (expected on|off)\n", .{ key, v });
     } else if (std.mem.eql(u8, key, "base-index")) {
         std.debug.print("climux: config: invalid 'base-index' value '{s}' (expected 0-99)\n", .{v});
+    } else if (std.mem.eql(u8, key, "ambiguous-width")) {
+        std.debug.print("climux: config: invalid 'ambiguous-width' value '{s}' (expected wide|narrow)\n", .{v});
+    } else if (std.mem.eql(u8, key, "theme")) {
+        std.debug.print("climux: config: invalid 'theme' value '{s}' (expected dark|light)\n", .{v});
     } else {
         std.debug.print("climux: config: invalid 'shell' value '{s}' (absolute path, no whitespace or shell metacharacters)\n", .{v});
     }
@@ -326,6 +356,10 @@ fn show(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Ma
             try out.writeStreamingAll(io, if (cfg.copy_on_select) "on" else "off");
         } else if (std.mem.eql(u8, k, "base-index")) {
             try out.writeStreamingAll(io, std.fmt.bufPrint(&nbuf, "{d}", .{cfg.base_index}) catch "1");
+        } else if (std.mem.eql(u8, k, "ambiguous-width")) {
+            try out.writeStreamingAll(io, if (cfg.ambiguous_wide) "wide" else "narrow");
+        } else if (std.mem.eql(u8, k, "theme")) {
+            try out.writeStreamingAll(io, cfg.theme);
         } else {
             try out.writeStreamingAll(io, cfg.shell);
         }
@@ -341,6 +375,10 @@ fn show(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Ma
         try out.writeStreamingAll(io, if (cfg.copy_on_select) "on" else "off");
         try out.writeStreamingAll(io, "\nbase-index=");
         try out.writeStreamingAll(io, std.fmt.bufPrint(&nbuf, "{d}", .{cfg.base_index}) catch "0");
+        try out.writeStreamingAll(io, "\nambiguous-width=");
+        try out.writeStreamingAll(io, if (cfg.ambiguous_wide) "wide" else "narrow");
+        try out.writeStreamingAll(io, "\ntheme=");
+        try out.writeStreamingAll(io, cfg.theme);
         try out.writeStreamingAll(io, "\n");
     }
     return 0;
@@ -611,7 +649,7 @@ test "runCommand: set/unset edit file; get/list return defaults" {
     const got = try captureRun(a, io, &env, &tmp, &.{ "get", "prefix" });
     try std.testing.expectEqualStrings("C-a\n", got);
     const listed = try captureRun(a, io, &env, &tmp, &.{ "list" });
-    try std.testing.expectEqualStrings("prefix=C-a\nshell=/bin/bash\nmouse=on\ncopy-on-select=off\nbase-index=1\n", listed);
+    try std.testing.expectEqualStrings("prefix=C-a\nshell=/bin/bash\nmouse=on\ncopy-on-select=off\nbase-index=1\nambiguous-width=narrow\ntheme=dark\n", listed);
 
     // Unset removes the line; unset on a missing file is a no-op success.
     try std.testing.expectEqual(@as(u8, 0), try runCommand(a, io, &env, &.{ "unset", "prefix" }));
@@ -644,7 +682,7 @@ test "runCommand: get/list return defaults (hook, no file parsing)" {
     const prefix = try captureRun(a, io, &env, &tmp, &.{ "get", "prefix" });
     try std.testing.expectEqualStrings("C-a\n", prefix);
     const listed = try captureRun(a, io, &env, &tmp, &.{ "list" });
-    try std.testing.expectEqualStrings("prefix=C-a\nshell=/bin/bash\nmouse=on\ncopy-on-select=off\nbase-index=1\n", listed);
+    try std.testing.expectEqualStrings("prefix=C-a\nshell=/bin/bash\nmouse=on\ncopy-on-select=off\nbase-index=1\nambiguous-width=narrow\ntheme=dark\n", listed);
 }
 
 test "runCommand: invalid values, unknown keys and argument errors leave the file unchanged" {
@@ -748,5 +786,5 @@ test "runCommand: no path in env: set fails, get/list print defaults" {
     const shell = try captureRun(a, io, &env, &tmp, &.{ "get", "shell" });
     try std.testing.expectEqualStrings("/bin/bash\n", shell);
     const listed = try captureRun(a, io, &env, &tmp, &.{ "list" });
-    try std.testing.expectEqualStrings("prefix=C-a\nshell=/bin/bash\nmouse=on\ncopy-on-select=off\nbase-index=1\n", listed);
+    try std.testing.expectEqualStrings("prefix=C-a\nshell=/bin/bash\nmouse=on\ncopy-on-select=off\nbase-index=1\nambiguous-width=narrow\ntheme=dark\n", listed);
 }

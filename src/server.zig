@@ -79,6 +79,7 @@ const Client = struct {
     greeted: bool = false,
     close_after: bool = false,
     copy_on_select: bool = false,
+    ambiguous_wide: bool = false,
 };
 
 const SelRect = struct { x0: usize, x1: usize, y0: usize, y1: usize };
@@ -378,6 +379,8 @@ pub const Server = struct {    alloc: std.mem.Allocator,
         s.next_pane += 1;
         const grid = try vt.Grid.init(s.alloc, @max(cols, 1), @max(rows, 1));
         try grid.enableHistory(); // scrollback lives only in server-side grids
+        // inherit ambiguous-width from any attached client (best-effort)
+        for (s.clients.items) |cl| if (cl.attached and cl.session_name != null and std.mem.eql(u8, cl.session_name.?, sess.name)) { grid.ambiguous_wide = cl.ambiguous_wide; break; };
         const p = try s.alloc.create(Pane);
         p.* = .{ .id = id, .pid = sp.pid, .fd = sp.fd, .grid = grid, .session = sess, .window = win };
         try s.panes.append(s.alloc, p);
@@ -395,6 +398,7 @@ pub const Server = struct {    alloc: std.mem.Allocator,
         pane.dead = false;
         pane.grid = try vt.Grid.init(s.alloc, @max(pane.rect.w, 1), @max(pane.rect.h, 1));
         try pane.grid.enableHistory();
+        for (s.clients.items) |cl| if (cl.attached and cl.session_name != null and std.mem.eql(u8, cl.session_name.?, pane.session.name)) { pane.grid.ambiguous_wide = cl.ambiguous_wide; break; };
     }
 
     fn newWindow(s: *Server, sess: *Session, cols: u16, rows: u16) !*Window {
@@ -500,6 +504,7 @@ pub const Server = struct {    alloc: std.mem.Allocator,
                     .saved_cx = @intCast(g.saved_cx), .saved_cy = @intCast(g.saved_cy),
                     .alt = g.alt, .pending_wrap = g.pending_wrap, .saved_main = g.saved_main,
                     .copy_view = copy_view,
+                    .links = g.links.items,
                 });
             }
         }
@@ -1040,6 +1045,7 @@ pub const Server = struct {    alloc: std.mem.Allocator,
                 cl.attached = true;
                 cl.readonly = h.readonly;
                 cl.copy_on_select = h.copy_on_select;
+                cl.ambiguous_wide = h.ambiguous_wide;
                 cl.cols = cols;
                 cl.rows = rows;
                 sess.copy = null; // a new attachment always starts live
@@ -1623,6 +1629,7 @@ pub const Server = struct {    alloc: std.mem.Allocator,
                         win.silence = false;
                         var resp = std.ArrayList(u8).empty;
                         const total_before: u64 = if (p.grid.history) |h| h.total else 0;
+                        const sync_before = p.grid.sync_update;
                         p.grid.feed(data, &resp) catch {};
                         if (p.grid.clipboard) |clip| {
                             p.grid.clipboard = null;
@@ -1645,15 +1652,22 @@ pub const Server = struct {    alloc: std.mem.Allocator,
                                 p.pipe_fd = -1;
                             };
                         }
-                        // forward to every client attached to this pane's session
+                        // Synchronized update (?2026): suppress incremental pane_output while
+                        // active; send a snapshot when sync ends so clients catch up atomically.
                         if (s.anyAttached(sess)) {
-                            var payload = std.ArrayList(u8).empty;
-                            var idb: [4]u8 = undefined;
-                            std.mem.writeInt(u32, &idb, p.id, .little);
-                            payload.appendSlice(s.alloc, &idb) catch {};
-                            payload.appendSlice(s.alloc, data) catch {};
-                            for (s.clients.items) |cl| {
-                                if (attachedTo(cl, sess)) s.sendFrame(cl.fd, .pane_output, payload.items);
+                            if (p.grid.sync_update) {
+                                // buffered; client will be refreshed on sync end
+                            } else if (sync_before) {
+                                s.sendSnapshot(sess) catch {};
+                            } else {
+                                var payload = std.ArrayList(u8).empty;
+                                var idb: [4]u8 = undefined;
+                                std.mem.writeInt(u32, &idb, p.id, .little);
+                                payload.appendSlice(s.alloc, &idb) catch {};
+                                payload.appendSlice(s.alloc, data) catch {};
+                                for (s.clients.items) |cl| {
+                                    if (attachedTo(cl, sess)) s.sendFrame(cl.fd, .pane_output, payload.items);
+                                }
                             }
                         }
                     },
