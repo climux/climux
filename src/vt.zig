@@ -604,6 +604,9 @@ pub const Grid = struct {
             },
             'q' => if (!g.csi_private and g.csi_space and !g.csi_dollar) {
                 g.cursor_style = @intCast(@max(0, @min(6, paramOr(params, 0, 0))));
+            } else if (!g.csi_private and !g.csi_dollar and g.csi_len > 0 and g.csi_buf[0] == '>') {
+                // XTVERSION
+                try resp.appendSlice(alloc, "\x1bP>|climux\x1b\\");
             },
             '{' => if (!g.csi_private and !g.csi_dollar and g.csi_len > 0 and g.csi_buf[0] == '#') {
                 if (g.sgr_stack_len < g.sgr_stack.len) {
@@ -1026,6 +1029,16 @@ test "XTPUSHSGR/XTPOPSGR restores attrs" {
     try g.feed("\x1b[1;38;5;42m\x1b[#{\x1b[0m\x1b[3m\x1b[#}", &resp);
     try std.testing.expectEqual(attr_bold, g.cur_attrs);
     try std.testing.expectEqual(@as(u32, 42), g.cur_fg);
+}
+
+test "XTVERSION reports climux" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 10, 3);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("\x1b[>q", &resp);
+    try std.testing.expectEqualStrings("\x1bP>|climux\x1b\\", resp.items);
 }
 
 test "1048 saves/restores cursor without alt screen" {
