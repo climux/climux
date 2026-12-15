@@ -62,6 +62,9 @@ pub const Action = enum(u8) {
     swap_marked = 36,
     toggle_remain_on_exit = 37,
     break_pane = 38,
+    layout_tiled = 39,
+    rotate_panes = 40,
+    resize_pane = 41, // payload: [dir u8][percent u8]
 };
 
 pub const HelloMode = enum(u8) { attach = 0, command = 1 };pub const CmdKind = enum(u8) { none = 0, list_sessions = 1, kill_session = 2, kill_server = 3, new_session = 4 };

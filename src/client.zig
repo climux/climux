@@ -685,6 +685,28 @@ fn execCommandLine(alloc: std.mem.Allocator, cl: *Client, io: std.Io, fd: i32, s
                 const one = [_]u8{@intFromEnum(protocol.Action.break_pane)};
                 sendFrame(alloc, fd, .action, &one) catch {};
                 return .none;
+            } else if (std.mem.eql(u8, t[1], "rotate")) {
+                const one = [_]u8{@intFromEnum(protocol.Action.rotate_panes)};
+                sendFrame(alloc, fd, .action, &one) catch {};
+                return .none;
+            } else if (std.mem.eql(u8, t[1], "resize")) {
+                if (t.len >= 3) {
+                    const dir: u8 = if (std.mem.eql(u8, t[2], "left")) 0 else if (std.mem.eql(u8, t[2], "down")) 1 else if (std.mem.eql(u8, t[2], "up")) 2 else if (std.mem.eql(u8, t[2], "right")) 3 else 255;
+                    if (dir != 255) {
+                        var pct: u8 = 10;
+                        if (t.len >= 4) {
+                            var sv = t[3];
+                            if (sv.len > 0 and sv[sv.len - 1] == '%') sv = sv[0 .. sv.len - 1];
+                            pct = std.fmt.parseInt(u8, sv, 10) catch 10;
+                        }
+                        var p: [3]u8 = undefined;
+                        p[0] = @intFromEnum(protocol.Action.resize_pane);
+                        p[1] = dir;
+                        p[2] = pct;
+                        sendFrame(alloc, fd, .action, &p) catch {};
+                    }
+                }
+                return .none;
             }
         }
         return .none;
@@ -721,6 +743,14 @@ fn execCommandLine(alloc: std.mem.Allocator, cl: *Client, io: std.Io, fd: i32, s
         }
         // session new/list etc: run as climux command
         runSelf(alloc, io, t);
+        return .none;
+    }
+
+    if (std.mem.eql(u8, t[0], "layout")) {
+        if (t.len >= 2 and std.mem.eql(u8, t[1], "tiled")) {
+            const one = [_]u8{@intFromEnum(protocol.Action.layout_tiled)};
+            sendFrame(alloc, fd, .action, &one) catch {};
+        }
         return .none;
     }
 
@@ -1198,6 +1228,21 @@ const Client = struct {
                 try out.appendSlice(self.alloc, s);
                 try out.appendSlice(self.alloc, if (self.adjacentToActive(x, y)) "\x1b[0;7m" else "\x1b[0;90m");
                 try out.appendSlice(self.alloc, ch.?);
+            }
+        }
+        // pane titles on top border gap
+        for (self.panes.items) |p| {
+            if (p.y == 0) continue;
+            const by = p.y - 1;
+            if (self.covered(p.x, by)) continue;
+            var tbuf: [32]u8 = undefined;
+            const label = std.fmt.bufPrint(&tbuf, " {d}{s} ", .{ p.id, if (p.active) "*" else "" }) catch continue;
+            var i: usize = 0;
+            while (i < label.len and i < p.w) : (i += 1) {
+                const sx = std.fmt.bufPrint(&tmp, "\x1b[{d};{d}H", .{ by + 1, p.x + 1 + @as(u16, @intCast(i)) }) catch break;
+                try out.appendSlice(self.alloc, sx);
+                try out.appendSlice(self.alloc, if (p.active) "\x1b[0;7m" else "\x1b[0;90m");
+                try out.append(self.alloc, label[i]);
             }
         }
         // status row
@@ -1813,6 +1858,8 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                         'p' => try actions.append(alloc, @intFromEnum(protocol.Action.prev_window)),
                         'x' => try actions.append(alloc, @intFromEnum(protocol.Action.kill_pane)),
                         'z' => try actions.append(alloc, @intFromEnum(protocol.Action.zoom_toggle)),
+                        ' ' => try actions.append(alloc, @intFromEnum(protocol.Action.layout_tiled)),
+                        'o' => try actions.append(alloc, @intFromEnum(protocol.Action.rotate_panes)),
                         '[' => {
                             try actions.append(alloc, @intFromEnum(protocol.Action.copy_mode));
                             cl.copy_mode = true;

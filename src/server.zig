@@ -833,6 +833,25 @@ pub const Server = struct {    alloc: std.mem.Allocator,
                 sess.active_win = sess.windows.items.len - 1;
                 s.relayout(sess) catch {};
             },
+            .layout_tiled => {
+                var ids = std.ArrayList(u32).empty;
+                layout.collectIds(win.tree, &ids, s.alloc) catch return;
+                if (ids.items.len <= 1) return;
+                win.tree = layout.buildTiled(s.alloc, ids.items) catch return;
+                s.relayout(sess) catch {};
+            },
+            .rotate_panes => {
+                var ids = std.ArrayList(u32).empty;
+                layout.collectIds(win.tree, &ids, s.alloc) catch return;
+                if (ids.items.len <= 1) return;
+                const first = ids.items[0];
+                std.mem.copyForwards(u32, ids.items[0 .. ids.items.len - 1], ids.items[1..]);
+                ids.items[ids.items.len - 1] = first;
+                var idx: usize = 0;
+                layout.rewriteIds(win.tree, ids.items, &idx);
+                s.relayout(sess) catch {};
+            },
+            .resize_pane => {}, // handled in handleFrame (needs payload)
             .select_window => {}, // handled in handleFrame (needs payload)
             .rename_window => {}, // handled in handleFrame (needs payload)
             .rename_session => {}, // handled in handleFrame (needs payload)
@@ -1121,6 +1140,15 @@ pub const Server = struct {    alloc: std.mem.Allocator,
                                     aw.activity = false; aw.bell = false; aw.silence = false;
                                     s.relayout(sess) catch {};
                                 }
+                            }
+                        } else if (act == .resize_pane) {
+                            if (payload.len >= 3) {
+                                const dir = payload[1];
+                                const pct: u16 = @min(@as(u16, payload[2]), 100);
+                                const d: u16 = @max(10, pct * 10);
+                                const win = activeWindow(sess) orelse return;
+                                win.zoomed = false;
+                                if (layout.grow(win.tree, win.active_pane, dir, d)) s.relayout(sess) catch {};
                             }
                         } else if (act == .rename_window) {
                             if (payload.len >= 3) {

@@ -120,6 +120,8 @@ Prefix key: `Ctrl-A`.
 | `Ctrl-A s` | session selector |
 | `Ctrl-A x` | kill pane |
 | `Ctrl-A z` | zoom active pane (toggle full window) |
+| `Ctrl-A Space` | tiled layout |
+| `Ctrl-A o` | rotate panes |
 | `Ctrl-A [` | enter copy mode (scrollback; `q`/Esc exits) |
 | `Ctrl-A /` | search (prompt; Enter finds, `n`/`N` next/prev in copy mode) |
 | `Ctrl-A :` | command mode (run a climux command without the `climux` prefix) |
@@ -159,8 +161,8 @@ Search: `Ctrl-A /` opens a prompt; Enter jumps to a match; in copy mode `n`/`N` 
 the leading `climux` and press Enter; Esc cancels.
 
 Examples: `window close`, `window rename job-a`, `window sync`,
-`window remain-on-exit`, `pane respawn`, `pane mark`, `pane swap`, `pane break`,
-`session close`, `session rename work`, `config set shell /bin/bash`.
+`window remain-on-exit`, `pane respawn`, `pane mark`, `pane swap`, `pane break`, `pane rotate`, `pane resize left 20%`,
+`layout tiled`, `session close`, `session rename work`, `config set shell /bin/bash`.
 
 ## Mouse
 
@@ -174,7 +176,7 @@ locally instead. Middle-click paste is not implemented. Set `climux config set m
 Status row (tabs): left-press the session name to switch sessions; left-press a
 window tab to activate it; middle-press a window tab to close it; right-press a
 window tab for a Rename/Close menu (Rename opens a status-row prompt); left-press `+`
-to create a window. The active pane's cwd is shown on the right side.
+to create a window. The active pane's cwd is shown on the right side. Pane borders show pane id on the top gap (`*` = active).
 
 ## Pane shell
 

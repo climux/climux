@@ -482,6 +482,37 @@ fn decodeNode(r: *DecodeReader, alloc: std.mem.Allocator) !*Node {
     }
 }
 
+/// Build a balanced tiled-ish tree for ids (>=1), alternating split direction.
+pub fn buildTiled(alloc: std.mem.Allocator, ids: []const u32) error{OutOfMemory}!*Node {
+    if (ids.len == 0) return Node.leaf(alloc, 0);
+    return buildTiledRec(alloc, ids, true);
+}
+fn buildTiledRec(alloc: std.mem.Allocator, ids: []const u32, vertical: bool) error{OutOfMemory}!*Node {
+    if (ids.len == 1) return Node.leaf(alloc, ids[0]);
+    const mid = (ids.len + 1) / 2;
+    const left = try buildTiledRec(alloc, ids[0..mid], !vertical);
+    const right = try buildTiledRec(alloc, ids[mid..], !vertical);
+    const n = try alloc.create(Node);
+    n.* = .{ .kind = .{ .split = .{ .vertical = vertical, .left = left, .right = right } } };
+    return n;
+}
+
+/// Rewrite leaf ids in pre-order from `ids`.
+pub fn rewriteIds(node: *Node, ids: []const u32, idx: *usize) void {
+    switch (node.kind) {
+        .leaf => {
+            if (idx.* < ids.len) {
+                node.kind.leaf = ids[idx.*];
+                idx.* += 1;
+            }
+        },
+        .split => |s| {
+            rewriteIds(s.left, ids, idx);
+            rewriteIds(s.right, ids, idx);
+        },
+    }
+}
+
 /// Decode a pre-order encoded tree. Caller owns the returned nodes (allocated from `alloc`).
 pub fn decode(bytes: []const u8, alloc: std.mem.Allocator) !*Node {
     var r = DecodeReader{ .buf = bytes };
