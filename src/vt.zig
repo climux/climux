@@ -148,6 +148,7 @@ pub const Grid = struct {
     last_cp: u21 = ' ', // for REP (CSI b)
     sgr_stack: [16]SgrState = [_]SgrState{.{ .fg = default_color, .bg = default_color, .ul = default_color, .attrs = 0 }} ** 16,
     sgr_stack_len: u8 = 0,
+    clipboard: ?[]u8 = null, // OSC 52 set (decoded), drained by server
     history: ?History = null, // enabled only for server-side panes
     state: State = .ground,
     csi_buf: [64]u8 = undefined,
@@ -162,7 +163,7 @@ pub const Grid = struct {
     utf8_need: usize = 0,
     cursor_style: u8 = 0, // DECSCUSR Ps
     cursor_blink: bool = true, // ?12
-    osc_buf: [64]u8 = undefined,
+    osc_buf: [1024]u8 = undefined,
     osc_len: usize = 0,
     dcs_buf: [16]u8 = undefined,
     dcs_len: usize = 0,
@@ -178,6 +179,7 @@ pub const Grid = struct {
     pub fn deinit(g: *Grid) void {
         g.alloc.free(g.cells);
         if (g.saved_main) |s| g.alloc.free(s);
+        if (g.clipboard) |c| g.alloc.free(c);
         if (g.history) |*h| h.deinit();
         g.alloc.destroy(g);
     }
@@ -338,6 +340,7 @@ pub const Grid = struct {
         g.mouse_mode = 0;
         g.cursor_style = 0; g.cursor_blink = true;
         g.sgr_stack_len = 0;
+        if (g.clipboard) |c| { g.alloc.free(c); g.clipboard = null; }
         g.osc_len = 0; g.dcs_len = 0;
     }
 
@@ -636,6 +639,19 @@ pub const Grid = struct {
             var tmp: [48]u8 = undefined;
             const s = std.fmt.bufPrint(&tmp, "\x1b]4;{d};rgb:8080/8080/8080\x07", .{idx}) catch return;
             try resp.appendSlice(alloc, s);
+        }
+        // OSC 52 clipboard set (never answer queries).
+        if (p.len > 3 and std.mem.startsWith(u8, p, "52;")) {
+            const rest = p[3..];
+            const sep = std.mem.indexOfScalar(u8, rest, ';') orelse return;
+            const payload = rest[sep + 1 ..];
+            if (payload.len == 0 or std.mem.eql(u8, payload, "?")) return;
+            const dec_len = std.base64.standard.Decoder.calcSizeForSlice(payload) catch return;
+            const buf = g.alloc.alloc(u8, dec_len) catch return;
+            std.base64.standard.Decoder.decode(buf, payload) catch { g.alloc.free(buf); return; };
+            if (g.clipboard) |old| g.alloc.free(old);
+            g.clipboard = buf;
+            return;
         }
     }
 

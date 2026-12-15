@@ -1624,6 +1624,11 @@ pub const Server = struct {    alloc: std.mem.Allocator,
                         var resp = std.ArrayList(u8).empty;
                         const total_before: u64 = if (p.grid.history) |h| h.total else 0;
                         p.grid.feed(data, &resp) catch {};
+                        if (p.grid.clipboard) |clip| {
+                            p.grid.clipboard = null;
+                            defer p.grid.alloc.free(clip);
+                            for (s.clients.items) |cl| if (attachedTo(cl, sess)) s.sendFrame(cl.fd, .clipboard, clip);
+                        }
                         // While scrolled back, keep the viewport anchored: new lines
                         // push the offset up with them. At offset 0 live following.
                         if (p.session.copy) |*cp| {
