@@ -105,6 +105,12 @@ pub fn build(b: *std.Build) void {
     options.addOption([]const u8, "version", version);
     exe.root_module.addOptions("build_options", options);
 
+    const args_dep = b.dependency("args", .{
+        .target = target,
+        .optimize = optimize,
+    });
+    exe.root_module.addImport("args", args_dep.module("args"));
+
     linkPlatformLibs(exe, target);
 
     // This declares intent for the executable to be installed into the
