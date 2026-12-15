@@ -68,6 +68,11 @@ fn run(init: std.process.Init) !u8 {
         return config.runCommand(init.arena.allocator(), init.io, init.environ_map, items[1..]);
     }
 
+    const shell = blk: {
+        const v = init.environ_map.get("SHELL") orelse "/bin/bash";
+        break :blk if (v.len > 0) v else "/bin/bash";
+    };
+
     // `server start`: foreground daemon in-process.
     if (items.len > 0 and std.mem.eql(u8, items[0], "server") and
         items.len > 1 and std.mem.eql(u8, items[1], "start"))
@@ -77,7 +82,7 @@ fn run(init: std.process.Init) !u8 {
         const sock = try pty.socketPath(arena_alloc);
         const state_path = (try state_mod.path(arena_alloc, init.environ_map)) orelse "";
         _ = config.load(init.arena.allocator(), init.io, init.environ_map); // hook (runs before listen)
-        var srv = server_mod.Server{ .alloc = arena_alloc, .shell = (config.Config{}).shell, .state_path = state_path, .io = init.io };
+        var srv = server_mod.Server{ .alloc = arena_alloc, .shell = shell, .state_path = state_path, .io = init.io };
         try srv.runSocket(sock);
         return 0;
     }
@@ -91,7 +96,7 @@ fn run(init: std.process.Init) !u8 {
     if (items.len == 0) {
         var target_owned: ?[]u8 = null;
         defer if (target_owned) |s| alloc.free(s);
-        var target: []const u8 = cfg.default_session;
+        var target: []const u8 = "default";
         while (true) {
             var switch_to: ?[]u8 = null;
             const code = try client.runAttach(init.io, alloc, sock_path, target, cfg.prefix, &switch_to);
@@ -114,7 +119,7 @@ fn run(init: std.process.Init) !u8 {
         if (std.mem.eql(u8, verb, "new")) {
             if (r2.len > 0 and dashName(r2[0])) return unknownArg(r2[0]);
             if (r2.len > 1) return unknownArg(r2[1]);
-            const n = if (r2.len == 1) r2[0] else cfg.default_session;
+            const n = if (r2.len == 1) r2[0] else "default";
             if (!validName(n)) {
                 std.debug.print("climux: bad session name\n", .{});
                 return 1;
@@ -165,7 +170,7 @@ fn run(init: std.process.Init) !u8 {
     if (std.mem.eql(u8, cmd, "attach")) {
         if (rest.len > 0 and dashName(rest[0])) return unknownArg(rest[0]);
         if (rest.len > 1) return unknownArg(rest[1]);
-        const n = if (rest.len == 1) rest[0] else cfg.default_session;
+        const n = if (rest.len == 1) rest[0] else "default";
         if (!validName(n)) {
             std.debug.print("climux: bad session name\n", .{});
             return 1;

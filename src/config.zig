@@ -4,14 +4,10 @@ const std = @import("std");
 
 pub const Config = struct {
     prefix: u8 = 0x01,
-    default_session: []const u8 = "default",
     shell: []const u8 = "/bin/bash",
 };
 
 const prefix_key = "prefix=";
-const session_key = "default_session=";
-const shell_key = "shell=";
-const known_keys = "prefix, default_session, shell";
 
 /// Path precedence: CLIMUX_CONFIG -> $XDG_CONFIG_HOME/climux/config ->
 /// $HOME/.config/climux/config; empty values count as unset. Pure given `env`.
@@ -68,7 +64,6 @@ pub fn prefixName(buf: *[3]u8, b: u8) []const u8 {
 
 const Raw = struct {
     prefix: ?[]const u8 = null,
-    default_session: ?[]const u8 = null,
     shell: ?[]const u8 = null,
 };
 
@@ -80,27 +75,21 @@ fn parseRaw(out: []const u8) Raw {
         if (std.mem.startsWith(u8, line, prefix_key)) {
             const v = line[prefix_key.len..];
             if (v.len > 0) raw.prefix = v;
-        } else if (std.mem.startsWith(u8, line, session_key)) {
-            const v = line[session_key.len..];
-            if (v.len > 0) raw.default_session = v;
-        } else if (std.mem.startsWith(u8, line, shell_key)) {
-            const v = line[shell_key.len..];
+        } else if (std.mem.startsWith(u8, line, "shell=")) {
+            const v = line["shell=".len..];
             if (v.len > 0) raw.shell = v;
         }
     }
     return raw;
 }
 
-/// Reads only `prefix=` / `default_session=` / `shell=` lines; last occurrence
+/// Reads only `prefix=` / `shell=` lines; last occurrence
 /// wins, unknown lines ignored. Invalid values keep the default.
 pub fn parseOutput(out: []const u8) Config {
     const raw = parseRaw(out);
     var cfg = Config{};
     if (raw.prefix) |v| {
         if (parsePrefix(v)) |b| cfg.prefix = b;
-    }
-    if (raw.default_session) |v| {
-        if (validName(v)) cfg.default_session = v;
     }
     if (raw.shell) |v| {
         if (validShell(v)) cfg.shell = v;
@@ -187,26 +176,22 @@ fn writeFileAtomic(io: std.Io, cfg_path: []const u8, content: []const u8) !void 
 
 fn knownKey(key: []const u8) bool {
     return std.mem.eql(u8, key, "prefix") or
-        std.mem.eql(u8, key, "default_session") or
         std.mem.eql(u8, key, "shell");
 }
 
 fn validValue(key: []const u8, v: []const u8) bool {
     if (std.mem.eql(u8, key, "prefix")) return parsePrefix(v) != null;
-    if (std.mem.eql(u8, key, "default_session")) return validName(v) and shellSafe(v);
     return validShell(v) and shellSafe(v);
 }
 
 fn unknownKey(key: []const u8) u8 {
-    std.debug.print("climux: config: unknown key '{s}' (known: {s})\n", .{ key, known_keys });
+    std.debug.print("climux: config: unknown key '{s}' (known: prefix, shell)\n", .{key});
     return 1;
 }
 
 fn invalidValue(key: []const u8, v: []const u8) void {
     if (std.mem.eql(u8, key, "prefix")) {
         std.debug.print("climux: config: invalid 'prefix' value '{s}' (expected C-<letter>)\n", .{v});
-    } else if (std.mem.eql(u8, key, "default_session")) {
-        std.debug.print("climux: config: invalid 'default_session' value '{s}' (1-64 printable non-space bytes, no shell metacharacters)\n", .{v});
     } else {
         std.debug.print("climux: config: invalid 'shell' value '{s}' (absolute path, no whitespace or shell metacharacters)\n", .{v});
     }
@@ -275,8 +260,6 @@ fn show(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Ma
     if (key) |k| {
         if (std.mem.eql(u8, k, "prefix")) {
             try out.writeStreamingAll(io, prefixName(&buf, cfg.prefix));
-        } else if (std.mem.eql(u8, k, "default_session")) {
-            try out.writeStreamingAll(io, cfg.default_session);
         } else {
             try out.writeStreamingAll(io, cfg.shell);
         }
@@ -284,8 +267,6 @@ fn show(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Ma
     } else {
         try out.writeStreamingAll(io, "prefix=");
         try out.writeStreamingAll(io, prefixName(&buf, cfg.prefix));
-        try out.writeStreamingAll(io, "\ndefault_session=");
-        try out.writeStreamingAll(io, cfg.default_session);
         try out.writeStreamingAll(io, "\nshell=");
         try out.writeStreamingAll(io, cfg.shell);
         try out.writeStreamingAll(io, "\n");
@@ -360,11 +341,9 @@ test "path precedence: CLIMUX_CONFIG > XDG > HOME, empty treated as unset" {
 test "parseOutput: known keys, last wins, unknown ignored, defaults" {
     const empty = parseOutput("");
     try std.testing.expectEqual(@as(u8, 0x01), empty.prefix);
-    try std.testing.expectEqualStrings("default", empty.default_session);
 
-    const cfg = parseOutput("foo=bar\nprefix=C-a\ndefault_session=work\nprefix=C-b\n");
+    const cfg = parseOutput("foo=bar\nprefix=C-a\nprefix=C-b\n");
     try std.testing.expectEqual(@as(u8, 0x02), cfg.prefix);
-    try std.testing.expectEqualStrings("work", cfg.default_session);
 }
 
 test "prefix: C-<letter> case-insensitive, invalid rejected" {
@@ -396,12 +375,11 @@ test "load: runs config as side-effect hook, returns defaults" {
     // Hook executes (side effect) but does not configure vars.
     const cfg_path = try std.fmt.allocPrint(a, "{s}/config", .{pbuf[0..plen]});
     const marker = try std.fmt.allocPrint(a, "{s}/config.ran", .{pbuf[0..plen]});
-    const script = try std.fmt.allocPrint(a, "#!/bin/sh\n: > \"{s}\"\nprefix=C-b\ndefault_session=work\n", .{marker});
+    const script = try std.fmt.allocPrint(a, "#!/bin/sh\n: > \"{s}\"\nprefix=C-b\n", .{marker});
     try tmp.dir.writeFile(io, .{ .sub_path = "config", .data = script });
     try env.put("CLIMUX_CONFIG", cfg_path);
     const cfg = load(a, io, &env);
     try std.testing.expectEqual(@as(u8, 0x01), cfg.prefix);
-    try std.testing.expectEqualStrings("default", cfg.default_session);
     try std.testing.expectEqualStrings("/bin/bash", cfg.shell);
     _ = try tmp.dir.statFile(io, "config.ran", .{});
 
@@ -409,12 +387,10 @@ test "load: runs config as side-effect hook, returns defaults" {
     try env.put("CLIMUX_CONFIG", try std.fmt.allocPrint(a, "{s}/bad", .{pbuf[0..plen]}));
     const bad = load(a, io, &env);
     try std.testing.expectEqual(@as(u8, 0x01), bad.prefix);
-    try std.testing.expectEqualStrings("default", bad.default_session);
 
     try env.put("CLIMUX_CONFIG", try std.fmt.allocPrint(a, "{s}/nope", .{pbuf[0..plen]}));
     const missing = load(a, io, &env);
     try std.testing.expectEqual(@as(u8, 0x01), missing.prefix);
-    try std.testing.expectEqualStrings("default", missing.default_session);
 
     // Timeout (2 s) kills the hook: defaults + one warning, never fatal. Adding ~2 s.
     try tmp.dir.writeFile(io, .{ .sub_path = "slow", .data =
@@ -424,7 +400,6 @@ test "load: runs config as side-effect hook, returns defaults" {
     try env.put("CLIMUX_CONFIG", try std.fmt.allocPrint(a, "{s}/slow", .{pbuf[0..plen]}));
     const slow = load(a, io, &env);
     try std.testing.expectEqual(@as(u8, 0x01), slow.prefix);
-    try std.testing.expectEqualStrings("default", slow.default_session);
 }
 
 fn captureRun(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, tmp: *std.testing.TmpDir, args: []const []const u8) ![]u8 {
@@ -438,11 +413,11 @@ fn captureRun(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Envi
 test "editValue: drops every key line, keeps unrelated lines, appends last" {
     const a = std.testing.allocator;
     const out = try editValue(a,
-        "#!/bin/sh\nprefix=C-a\n# keep me\nexport prefix=old\n  prefix=indented\n[ -n \"$x\" ] && prefix=C-z\ndefault_session=work\n",
+        "#!/bin/sh\nprefix=C-a\n# keep me\nexport prefix=old\n  prefix=indented\n[ -n \"$x\" ] && prefix=C-z\n",
         "prefix", "C-b");
     defer a.free(out);
     try std.testing.expectEqualStrings(
-        "#!/bin/sh\n# keep me\nexport prefix=old\n  prefix=indented\n[ -n \"$x\" ] && prefix=C-z\ndefault_session=work\nprefix=C-b\n",
+        "#!/bin/sh\n# keep me\nexport prefix=old\n  prefix=indented\n[ -n \"$x\" ] && prefix=C-z\nprefix=C-b\n",
         out,
     );
 }
@@ -488,7 +463,6 @@ test "editValue output is written; load runs hook and returns defaults" {
 
     const cases = [_]struct { key: []const u8, value: []const u8 }{
         .{ .key = "prefix", .value = "C-b" },
-        .{ .key = "default_session", .value = "work" },
         .{ .key = "shell", .value = "/bin/sh" },
     };
     var content: []const u8 = "#!/bin/sh\n";
@@ -498,7 +472,6 @@ test "editValue output is written; load runs hook and returns defaults" {
 
     const cfg = load(a, io, &env);
     try std.testing.expectEqual(@as(u8, 0x01), cfg.prefix);
-    try std.testing.expectEqualStrings("default", cfg.default_session);
     try std.testing.expectEqualStrings("/bin/bash", cfg.shell);
 }
 
@@ -549,7 +522,7 @@ test "runCommand: set/unset edit file; get/list return defaults" {
     const got = try captureRun(a, io, &env, &tmp, &.{ "get", "prefix" });
     try std.testing.expectEqualStrings("C-a\n", got);
     const listed = try captureRun(a, io, &env, &tmp, &.{ "list" });
-    try std.testing.expectEqualStrings("prefix=C-a\ndefault_session=default\nshell=/bin/bash\n", listed);
+    try std.testing.expectEqualStrings("prefix=C-a\nshell=/bin/bash\n", listed);
 
     // Unset removes the line; unset on a missing file is a no-op success.
     try std.testing.expectEqual(@as(u8, 0), try runCommand(a, io, &env, &.{ "unset", "prefix" }));
@@ -577,15 +550,12 @@ test "runCommand: get/list return defaults (hook, no file parsing)" {
     try tmp.dir.writeFile(io, .{ .sub_path = "config", .data =
         \\#!/bin/sh
         \\prefix=C-z
-        \\default_session=cond
     });
 
     const prefix = try captureRun(a, io, &env, &tmp, &.{ "get", "prefix" });
     try std.testing.expectEqualStrings("C-a\n", prefix);
-    const session = try captureRun(a, io, &env, &tmp, &.{ "get", "default_session" });
-    try std.testing.expectEqualStrings("default\n", session);
     const listed = try captureRun(a, io, &env, &tmp, &.{ "list" });
-    try std.testing.expectEqualStrings("prefix=C-a\ndefault_session=default\nshell=/bin/bash\n", listed);
+    try std.testing.expectEqualStrings("prefix=C-a\nshell=/bin/bash\n", listed);
 }
 
 test "runCommand: invalid values, unknown keys and argument errors leave the file unchanged" {
@@ -607,8 +577,6 @@ test "runCommand: invalid values, unknown keys and argument errors leave the fil
 
     const bad_args = [_][]const []const u8{
         &.{ "set", "prefix", "xyz" },
-        &.{ "set", "default_session", "a b" },
-        &.{ "set", "default_session", "a$(touch /tmp/x)" },
         &.{ "set", "shell", "bash" },
         &.{ "set", "foo", "x" },
         &.{ "get", "foo" },
@@ -688,10 +656,8 @@ test "runCommand: no path in env: set fails, get/list print defaults" {
 
     const got = try captureRun(a, io, &env, &tmp, &.{ "get", "prefix" });
     try std.testing.expectEqualStrings("C-a\n", got);
-    const session = try captureRun(a, io, &env, &tmp, &.{ "get", "default_session" });
-    try std.testing.expectEqualStrings("default\n", session);
     const shell = try captureRun(a, io, &env, &tmp, &.{ "get", "shell" });
     try std.testing.expectEqualStrings("/bin/bash\n", shell);
     const listed = try captureRun(a, io, &env, &tmp, &.{ "list" });
-    try std.testing.expectEqualStrings("prefix=C-a\ndefault_session=default\nshell=/bin/bash\n", listed);
+    try std.testing.expectEqualStrings("prefix=C-a\nshell=/bin/bash\n", listed);
 }
