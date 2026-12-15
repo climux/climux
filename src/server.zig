@@ -305,13 +305,15 @@ fn encodeMouse(out: *std.ArrayList(u8), alloc: std.mem.Allocator, g: *vt.Grid, e
     }
 }
 
-pub const Server = struct {    alloc: std.mem.Allocator,
+pub const Server = struct {
+    alloc: std.mem.Allocator,
     sessions: std.ArrayList(*Session) = .empty,
     panes: std.ArrayList(*Pane) = .empty,
     clients: std.ArrayList(*Client) = .empty,
     next_pane: u32 = 1,
     served: bool = false,
     shell: []const u8,
+    extra_env: []const pty.EnvEntry = &.{},
     exit: bool = false,
     view_scratch: std.ArrayList(vt.Cell) = .empty, // reuse per snapshot viewport
     state_path: []const u8 = "", // empty = disabled (tests/default)
@@ -383,7 +385,7 @@ pub const Server = struct {    alloc: std.mem.Allocator,
     }
 
     fn newPaneWithCwd(s: *Server, sess: *Session, win: *Window, cols: u16, rows: u16, cwd: ?[]const u8) !*Pane {
-        const sp = try pty.spawnPane(s.alloc, s.shell, @max(cols, 1), @max(rows, 1), cwd);
+        const sp = try pty.spawnPane(s.alloc, s.shell, @max(cols, 1), @max(rows, 1), cwd, s.extra_env);
         const id = s.next_pane;
         s.next_pane += 1;
         const grid = try vt.Grid.init(s.alloc, @max(cols, 1), @max(rows, 1));
@@ -401,7 +403,7 @@ pub const Server = struct {    alloc: std.mem.Allocator,
         if (pane.pipe_fd >= 0) { pty.closeFd(pane.pipe_fd); pane.pipe_fd = -1; }
         if (pane.fd >= 0) pty.closeFd(pane.fd);
         if (pane.pid > 0) pty.killPid(pane.pid, 9);
-        const sp = try pty.spawnPane(s.alloc, s.shell, @max(pane.rect.w, 1), @max(pane.rect.h, 1), if (cwd.len > 0) cwd else null);
+        const sp = try pty.spawnPane(s.alloc, s.shell, @max(pane.rect.w, 1), @max(pane.rect.h, 1), if (cwd.len > 0) cwd else null, s.extra_env);
         pane.pid = sp.pid;
         pane.fd = sp.fd;
         pane.dead = false;

@@ -52,9 +52,11 @@ pub fn getWinsize(fd: i32) ?std.posix.winsize {
 
 pub const Spawned = struct { pid: i32, fd: i32 };
 
+pub const EnvEntry = struct { name: []const u8, value: []const u8 };
+
 /// forkpty + exec shell. argv/envp/cwd built BEFORE fork; child touches only
 /// async-signal-safe calls between fork and exec (plan §Pane spawn).
-pub fn spawnPane(alloc: std.mem.Allocator, shell: []const u8, cols: u16, rows: u16, cwd: ?[]const u8) !Spawned {
+pub fn spawnPane(alloc: std.mem.Allocator, shell: []const u8, cols: u16, rows: u16, cwd: ?[]const u8, extra_env: []const EnvEntry) !Spawned {
     const shell_z = try alloc.dupeZ(u8, shell);
     const cwd_z: ?[:0]u8 = if (cwd) |d| (if (d.len > 0) try alloc.dupeZ(u8, d) else null) else null;
     // argv: [shell, "-i"? no: interactive shells detect tty; plain argv0 fine]
@@ -76,6 +78,20 @@ pub fn spawnPane(alloc: std.mem.Allocator, shell: []const u8, cols: u16, rows: u
     }
     if (!has_term) try env_list.append(alloc, "TERM=xterm-256color");
     if (!has_climux) try env_list.append(alloc, "CLIMUX=1");
+    for (extra_env) |e| {
+        const entry = try std.fmt.allocPrintSentinel(alloc, "{s}={s}", .{ e.name, e.value }, 0);
+        const prefix = try std.fmt.allocPrint(alloc, "{s}=", .{e.name});
+        var replaced = false;
+        for (env_list.items) |*itv| {
+            const s: [*:0]const u8 = @ptrCast(itv.* orelse continue);
+            if (std.mem.startsWith(u8, std.mem.span(s), prefix)) {
+                itv.* = entry.ptr;
+                replaced = true;
+                break;
+            }
+        }
+        if (!replaced) try env_list.append(alloc, entry.ptr);
+    }
     try env_list.append(alloc, null);
     const envp = env_list.items;
 
@@ -296,7 +312,7 @@ test "phase0 probe: poll listener+pty master, marker, winsize round-trip" {
     defer closeFd(listener);
     defer unlinkPath(path);
 
-    const sp = try spawnPane(a, "/bin/sh", 97, 31, null);
+    const sp = try spawnPane(a, "/bin/sh", 97, 31, null, &.{});
     defer closeFd(sp.fd);
     defer {
         killPid(sp.pid, 9);

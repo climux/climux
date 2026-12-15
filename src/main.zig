@@ -63,7 +63,9 @@ pub fn main(init: std.process.Init) void {
         const shell = if (!std.mem.eql(u8, file_cfg.shell, "/bin/bash")) file_cfg.shell else shellFromEnv(init.environ_map);
         const sock = pty.socketPath(arena_alloc) catch |e| die(e);
         const state_path = (state_mod.path(arena_alloc, init.environ_map) catch |e| die(e)) orelse "";
-        var srv = server_mod.Server{ .alloc = arena_alloc, .shell = shell, .state_path = state_path, .io = init.io };
+        var extra_env = std.ArrayList(pty.EnvEntry).empty;
+        for (file_cfg.env) |e| extra_env.append(arena_alloc, .{ .name = e.name, .value = e.value }) catch oom();
+        var srv = server_mod.Server{ .alloc = arena_alloc, .shell = shell, .extra_env = extra_env.items, .state_path = state_path, .io = init.io };
         srv.runSocket(sock) catch |e| die(e);
         return;
     }

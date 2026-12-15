@@ -12,6 +12,8 @@ pub const BindAction = union(enum) {
     pane_pick,
 };
 
+pub const EnvEntry = struct { name: []const u8, value: []const u8 };
+
 pub const Config = struct {
     prefix: u8 = 0x01,
     shell: []const u8 = "/bin/bash",
@@ -21,6 +23,7 @@ pub const Config = struct {
     ambiguous_wide: bool = false,
     theme: []const u8 = "dark",
     binds: [256]?BindAction = [_]?BindAction{null} ** 256,
+    env: []const EnvEntry = &.{},
 };
 
 const prefix_key = "prefix=";
@@ -173,6 +176,10 @@ fn parseActionName(name: []const u8) ?BindAction {
     return null;
 }
 
+fn isNoneAction(name: []const u8) bool {
+    return std.mem.eql(u8, name, "none") or std.mem.eql(u8, name, "unbind");
+}
+
 /// Reads known key=value lines; last occurrence wins, unknown ignored. Invalid values keep default.
 pub fn parseOutput(out: []const u8) Config {
     const raw = parseRaw(out);
@@ -203,7 +210,12 @@ pub fn parseOutput(out: []const u8) Config {
         const is_bind = (std.mem.startsWith(u8, line, "bind_") or std.mem.startsWith(u8, line, "bind-"));
         if (is_bind and line.len >= 7 and line[6] == '=') {
             const key = line[5];
-            if (parseActionName(line[7..])) |act| cfg.binds[key] = act;
+            const v = line[7..];
+            if (isNoneAction(v)) {
+                cfg.binds[key] = null;
+            } else if (parseActionName(v)) |act| {
+                cfg.binds[key] = act;
+            }
         }
     }
     return cfg;
@@ -213,6 +225,70 @@ fn warn(comptime fmt: []const u8, args: anytype) void {
     std.debug.print("climux: config: " ++ fmt ++ "\n", args);
 }
 
+fn parseEnvEntries(alloc: std.mem.Allocator, content: []const u8) []const EnvEntry {
+    var list = std.ArrayList(EnvEntry).empty;
+    var lines = std.mem.splitScalar(u8, content, '\n');
+    while (lines.next()) |line| {
+        if (!std.mem.startsWith(u8, line, "env_")) continue;
+        const eq = std.mem.indexOfScalar(u8, line, '=') orelse continue;
+        const key = line[0..eq];
+        if (!isEnvKey(key)) continue;
+        const name = alloc.dupe(u8, key[4..]) catch continue;
+        const val = alloc.dupe(u8, line[eq + 1 ..]) catch {
+            alloc.free(name);
+            continue;
+        };
+        // last wins: replace existing
+        var replaced = false;
+        for (list.items) |*e| {
+            if (std.mem.eql(u8, e.name, name)) {
+                alloc.free(e.name);
+                alloc.free(e.value);
+                e.* = .{ .name = name, .value = val };
+                replaced = true;
+                break;
+            }
+        }
+        if (!replaced) list.append(alloc, .{ .name = name, .value = val }) catch {
+            alloc.free(name);
+            alloc.free(val);
+        };
+    }
+    return list.toOwnedSlice(alloc) catch &.{};
+}
+
+fn readFileIfExists(alloc: std.mem.Allocator, io: std.Io, path: []const u8) ?[]u8 {
+    return std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(1 << 20)) catch null;
+}
+
+fn mergedContent(alloc: std.mem.Allocator, io: std.Io, content: []const u8, depth: u8) []u8 {
+    if (depth == 0) return alloc.dupe(u8, content) catch return alloc.dupe(u8, "") catch unreachable;
+    var out = std.ArrayList(u8).empty;
+    var lines = std.mem.splitScalar(u8, content, '\n');
+    while (lines.next()) |line| {
+        const src_path = if (std.mem.startsWith(u8, line, "source-file=")) line["source-file=".len..]
+        else if (std.mem.startsWith(u8, line, "source=")) line["source=".len..]
+        else null;
+        if (src_path) |p| {
+            if (p.len > 0) {
+                if (readFileIfExists(alloc, io, p)) |src| {
+                    defer alloc.free(src);
+                    const merged = mergedContent(alloc, io, src, depth - 1);
+                    defer alloc.free(merged);
+                    if (out.items.len > 0) out.append(alloc, '\n') catch {};
+                    out.appendSlice(alloc, merged) catch {};
+                } else {
+                    warn("source-file not found: {s}", .{p});
+                }
+            }
+            continue;
+        }
+        if (out.items.len > 0) out.append(alloc, '\n') catch {};
+        out.appendSlice(alloc, line) catch {};
+    }
+    return out.toOwnedSlice(alloc) catch alloc.dupe(u8, content) catch unreachable;
+}
+
 /// Read known key=value lines from the config file. No hook execution.
 pub fn read(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map) Config {
     const found = configPath(alloc, env) catch return .{};
@@ -220,10 +296,13 @@ pub fn read(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Enviro
     defer alloc.free(cfg_path);
     const content = std.Io.Dir.cwd().readFileAlloc(io, cfg_path, alloc, .limited(1 << 20)) catch return .{};
     defer alloc.free(content);
-    var cfg = parseOutput(content);
+    const merged = mergedContent(alloc, io, content, 4);
+    defer alloc.free(merged);
+    var cfg = parseOutput(merged);
     const def = Config{};
     if (cfg.shell.ptr != def.shell.ptr) cfg.shell = alloc.dupe(u8, cfg.shell) catch def.shell;
     if (cfg.theme.ptr != def.theme.ptr) cfg.theme = alloc.dupe(u8, cfg.theme) catch def.theme;
+    cfg.env = parseEnvEntries(alloc, merged);
     return cfg;
 }
 
@@ -305,6 +384,15 @@ fn writeFileAtomic(io: std.Io, cfg_path: []const u8, content: []const u8) !void 
     try atomic.replace(io);
 }
 
+fn isEnvKey(key: []const u8) bool {
+    if (!std.mem.startsWith(u8, key, "env_") or key.len <= 4) return false;
+    const name = key[4..];
+    if (name.len == 0) return false;
+    if (!std.ascii.isAlphabetic(name[0]) and name[0] != '_') return false;
+    for (name[1..]) |c| if (!std.ascii.isAlphanumeric(c) and c != '_') return false;
+    return true;
+}
+
 fn knownKey(key: []const u8) bool {
     return std.mem.eql(u8, key, "prefix") or
         std.mem.eql(u8, key, "shell") or
@@ -313,7 +401,8 @@ fn knownKey(key: []const u8) bool {
         std.mem.eql(u8, key, "base-index") or
         std.mem.eql(u8, key, "ambiguous-width") or
         std.mem.eql(u8, key, "theme") or
-        ((std.mem.startsWith(u8, key, "bind_") or std.mem.startsWith(u8, key, "bind-")) and key.len == 6);
+        ((std.mem.startsWith(u8, key, "bind_") or std.mem.startsWith(u8, key, "bind-")) and key.len == 6) or
+        isEnvKey(key);
 }
 
 fn validValue(key: []const u8, v: []const u8) bool {
@@ -325,12 +414,16 @@ fn validValue(key: []const u8, v: []const u8) bool {
     }
     if (std.mem.eql(u8, key, "ambiguous-width")) return std.mem.eql(u8, v, "wide") or std.mem.eql(u8, v, "narrow");
     if (std.mem.eql(u8, key, "theme")) return std.mem.eql(u8, v, "dark") or std.mem.eql(u8, v, "light");
-    if ((std.mem.startsWith(u8, key, "bind_") or std.mem.startsWith(u8, key, "bind-")) and key.len == 6) return parseActionName(v) != null;
+    if ((std.mem.startsWith(u8, key, "bind_") or std.mem.startsWith(u8, key, "bind-")) and key.len == 6) return parseActionName(v) != null or isNoneAction(v);
+    if (isEnvKey(key)) {
+        for (v) |b| if (b == 0 or b == '\n' or b == '\r') return false;
+        return true;
+    }
     return validShell(v) and shellSafe(v);
 }
 
 fn unknownKey(key: []const u8) u8 {
-    std.debug.print("climux: config: unknown key '{s}' (known: prefix, shell, mouse, copy-on-select, base-index, ambiguous-width, theme)\n", .{key});
+    std.debug.print("climux: config: unknown key '{s}' (known: prefix, shell, mouse, copy-on-select, base-index, ambiguous-width, theme, bind_<key>, env_<NAME>)\n", .{key});
     return 1;
 }
 
@@ -346,13 +439,15 @@ fn invalidValue(key: []const u8, v: []const u8) void {
     } else if (std.mem.eql(u8, key, "theme")) {
         std.debug.print("climux: config: invalid 'theme' value '{s}' (expected dark|light)\n", .{v});
     } else if (std.mem.startsWith(u8, key, "bind_") or std.mem.startsWith(u8, key, "bind-")) {
-        std.debug.print("climux: config: invalid bind action '{s}' for '{s}'\n", .{ v, key });
+        std.debug.print("climux: config: invalid bind action '{s}' for '{s}' (or 'none')\n", .{ v, key });
+    } else if (isEnvKey(key)) {
+        std.debug.print("climux: config: invalid env value for '{s}'\n", .{key});
     } else {
         std.debug.print("climux: config: invalid 'shell' value '{s}' (absolute path, no whitespace or shell metacharacters)\n", .{v});
     }
 }
 
-const config_usage = "usage: climux config set <key> <value> | unset <key> | get <key> | list\n";
+const config_usage = "usage: climux config set <key> <value> | unset <key> | get <key> | list | source-file <path> | bind <key> <action> | unbind <key>\n";
 
 fn usageErr(comptime tail: []const u8) u8 {
     if (tail.len == 0) {
@@ -433,6 +528,17 @@ fn show(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Ma
             } else {
                 try out.writeStreamingAll(io, "(none)");
             }
+        } else if (isEnvKey(k)) {
+            const name = k[4..];
+            var found_env = false;
+            for (cfg.env) |e| {
+                if (std.mem.eql(u8, e.name, name)) {
+                    try out.writeStreamingAll(io, e.value);
+                    found_env = true;
+                    break;
+                }
+            }
+            if (!found_env) try out.writeStreamingAll(io, "");
         } else {
             try out.writeStreamingAll(io, cfg.shell);
         }
@@ -452,6 +558,12 @@ fn show(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Ma
         try out.writeStreamingAll(io, if (cfg.ambiguous_wide) "wide" else "narrow");
         try out.writeStreamingAll(io, "\ntheme=");
         try out.writeStreamingAll(io, cfg.theme);
+        for (cfg.env) |e| {
+            try out.writeStreamingAll(io, "\nenv_");
+            try out.writeStreamingAll(io, e.name);
+            try out.writeStreamingAll(io, "=");
+            try out.writeStreamingAll(io, e.value);
+        }
         try out.writeStreamingAll(io, "\n");
     }
     return 0;
@@ -460,6 +572,33 @@ fn show(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Ma
 /// `climux config` CLI. Returns the exit code; never touches the socket.
 pub fn runCommand(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, args: []const []const u8) !u8 {
     return runCommandTo(alloc, io, env, args, std.Io.File.stdout());
+}
+
+fn sourceFile(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, path: []const u8) !u8 {
+    const content = std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(1 << 20)) catch |e| {
+        std.debug.print("climux: config: source-file: {s}: {s}\n", .{ path, @errorName(e) });
+        return 1;
+    };
+    defer alloc.free(content);
+    var lines = std.mem.splitScalar(u8, content, '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0 or line[0] == '#') continue;
+        const eq = std.mem.indexOfScalar(u8, line, '=') orelse continue;
+        const key = line[0..eq];
+        const val = line[eq + 1 ..];
+        if (!knownKey(key)) continue; // ignore unknown/source lines
+        if (std.mem.eql(u8, key, "shell") and val.len == 0) continue;
+        if (val.len == 0) {
+            _ = try editKey(alloc, io, env, key, null);
+        } else {
+            if (!validValue(key, val)) {
+                invalidValue(key, val);
+                return 1;
+            }
+            _ = try editKey(alloc, io, env, key, val);
+        }
+    }
+    return 0;
 }
 
 fn runCommandTo(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, args: []const []const u8, out: std.Io.File) !u8 {
@@ -480,6 +619,28 @@ fn runCommandTo(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.En
     if (std.mem.eql(u8, verb, "list")) {
         if (args.len != 1) return usageErr("list");
         return show(alloc, io, env, out, null);
+    }
+    if (std.mem.eql(u8, verb, "source") or std.mem.eql(u8, verb, "source-file")) {
+        if (args.len != 2) return usageErr("source-file <path>");
+        return sourceFile(alloc, io, env, args[1]);
+    }
+    if (std.mem.eql(u8, verb, "bind")) {
+        if (args.len != 3) return usageErr("bind <key> <action>");
+        if (args[1].len != 1) {
+            std.debug.print("climux: config: bind expects a single key\n", .{});
+            return 1;
+        }
+        const key = [_]u8{ 'b', 'i', 'n', 'd', '_', args[1][0] };
+        return editKey(alloc, io, env, &key, args[2]);
+    }
+    if (std.mem.eql(u8, verb, "unbind")) {
+        if (args.len != 2) return usageErr("unbind <key>");
+        if (args[1].len != 1) {
+            std.debug.print("climux: config: unbind expects a single key\n", .{});
+            return 1;
+        }
+        const key = [_]u8{ 'b', 'i', 'n', 'd', '_', args[1][0] };
+        return editKey(alloc, io, env, &key, null);
     }
     std.debug.print("climux: config: unknown command '{s}'\n", .{verb});
     return usageErr("");

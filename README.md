@@ -81,7 +81,7 @@ The client and server rendezvous on a Unix socket:
 
 Two files under `~/.config/climux/` (or `$XDG_CONFIG_HOME/climux/`):
 
-1. **`config`** — initial configuration (key=value), managed with `climux config set|get|list|unset`.
+1. **`config`** — initial configuration (key=value), managed with `climux config set|get|list|unset|source-file|bind|unbind`.
    - `prefix` = `C-<letter>` (default `C-a`)
    - `shell` = absolute path (default `/bin/bash`; overrides `$SHELL` when set)
    - `mouse` = `on`|`off` (default `on`)
@@ -89,7 +89,10 @@ Two files under `~/.config/climux/` (or `$XDG_CONFIG_HOME/climux/`):
    - `base-index` = `0`-`99` (default `1`)
    - `ambiguous-width` = `wide`|`narrow` (default `narrow`)
    - `theme` = `dark`|`light` (default `dark`)
-   - `bind_<key>` = `<action>` (e.g. `climux config set bind_x kill-pane`)
+   - `bind_<key>` = `<action>|none` (e.g. `climux config bind x kill-pane`, `climux config unbind x`)
+   - `env_<NAME>` = value (set for newly spawned panes, e.g. `climux config set env_EDITOR nvim`)
+
+   `climux config source-file <path>` merges known key=value lines from a file. Config files may also include `source=` / `source-file=` lines.
 
 2. **`autostart`** — hook script (POSIX sh), run for side effects on climux
    client/argv invocations (2 s timeout, errors are warnings, never fatal;
@@ -103,6 +106,7 @@ Example:
 # ~/.config/climux/config
 prefix=C-b
 bind_x=kill-pane
+env_EDITOR=nvim
 ```
 
 ```sh
