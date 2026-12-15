@@ -111,9 +111,13 @@ pub fn load(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Enviro
         error.FileNotFound => return .{}, // absent config is normal: silent
         else => {},
     };
+    var child_env = env.clone(alloc) catch return .{};
+    defer child_env.deinit();
+    child_env.put("CLIMUX_HOOK", "1") catch return .{};
     const argv = [_][]const u8{ "/bin/sh", cfg_path };
     const res = std.process.run(alloc, io, .{
         .argv = &argv,
+        .environ_map = &child_env,
         .stdout_limit = .limited(64 * 1024),
         .timeout = .{ .duration = .{ .raw = std.Io.Duration.fromSeconds(2), .clock = .awake } },
     }) catch |e| {

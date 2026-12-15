@@ -90,7 +90,6 @@ fn run(init: std.process.Init) !u8 {
         const arena_alloc = init.arena.allocator();
         const sock = try pty.socketPath(arena_alloc);
         const state_path = (try state_mod.path(arena_alloc, init.environ_map)) orelse "";
-        _ = config.load(init.arena.allocator(), init.io, init.environ_map); // hook (runs before listen)
         var srv = server_mod.Server{ .alloc = arena_alloc, .shell = shell, .state_path = state_path, .io = init.io };
         try srv.runSocket(sock);
         return 0;
@@ -99,7 +98,9 @@ fn run(init: std.process.Init) !u8 {
     const sock_path = try pty.socketPath(alloc);
     defer alloc.free(sock_path);
     try client.ensureServer(alloc, sock_path);
-    _ = config.load(init.arena.allocator(), init.io, init.environ_map); // hook: server is up
+    if (init.environ_map.get("CLIMUX_HOOK") == null) {
+        _ = config.load(init.arena.allocator(), init.io, init.environ_map); // hook: server is up
+    }
     const cfg = config.Config{};
 
     if (items.len == 0) {
