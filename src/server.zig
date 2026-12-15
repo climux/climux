@@ -38,6 +38,11 @@ const Window = struct {
     sync: bool = false,
     remain_on_exit: bool = false,
     name: []u8 = &.{},
+    manual_name: bool = false,
+    activity: bool = false,
+    bell: bool = false,
+    silence: bool = false,
+    last_output: i64 = 0,
 };
 // Copy-mode state (server-owned). cursor/anchor use absolute line ids:
 // ids < hlen are history lines, ids in [hlen, hlen+g.rows-1] are live grid rows.
@@ -216,6 +221,13 @@ fn cellPos(g: *vt.Grid, off: usize, row: usize, col: usize) Pos {
     const hlen: usize = if (g.history) |h| h.len else 0;
     const top_id: usize = hlen - @min(off, hlen);
     return .{ .line = top_id + @min(row, g.rows - 1), .col = @min(col, g.cols - 1) };
+}
+
+fn baseName(path: []const u8) []const u8 {
+    if (path.len == 0) return path;
+    const end = if (path.len > 1 and path[path.len - 1] == '/') path[0 .. path.len - 1] else path;
+    if (std.mem.lastIndexOfScalar(u8, end, '/')) |i| return end[i + 1 ..];
+    return end;
 }
 
 fn isWordCell(cell: vt.Cell) bool {
@@ -494,12 +506,28 @@ pub const Server = struct {    alloc: std.mem.Allocator,
             if (s.findPane(win.active_pane)) |ap| active_cwd = s.paneCwd(ap);
         }
         var wnames = std.ArrayList([]const u8).empty;
-        for (sess.windows.items) |w| try wnames.append(s.alloc, w.name);
+        var wflags = std.ArrayList(u8).empty;
+        for (sess.windows.items) |w| {
+            if (!w.manual_name) {
+                if (s.findPane(w.active_pane)) |ap| {
+                    const cwd = s.paneCwd(ap);
+                    const bn = baseName(@constCast(cwd));
+                    if (bn.len > 0) w.name = @constCast(bn); // arena-owned from paneCwd slice
+                }
+            }
+            try wnames.append(s.alloc, w.name);
+            var f: u8 = 0;
+            if (w.activity) f |= protocol.WindowFlags.activity;
+            if (w.bell) f |= protocol.WindowFlags.bell;
+            if (w.silence) f |= protocol.WindowFlags.silence;
+            try wflags.append(s.alloc, f);
+        }
         const payload = try protocol.snapshotPayload(s.alloc, .{
             .cols = sess.cols, .rows = sess.rows,
             .active_win = @intCast(sess.active_win), .win_count = @intCast(sess.windows.items.len),
             .name = sess.name, .panes = snaps.items, .cwd = active_cwd,
             .window_names = wnames.items,
+            .window_flags = wflags.items,
         });
         for (s.clients.items) |cl| {
             if (attachedTo(cl, sess)) s.sendFrame(cl.fd, .snapshot, payload);
@@ -761,11 +789,11 @@ pub const Server = struct {    alloc: std.mem.Allocator,
                 s.relayout(sess) catch {};
             },
             .next_window => {
-                if (sess.windows.items.len > 0) sess.active_win = (sess.active_win + 1) % sess.windows.items.len;
+                if (sess.windows.items.len > 0) { sess.active_win = (sess.active_win + 1) % sess.windows.items.len; const aw = sess.windows.items[sess.active_win]; aw.activity = false; aw.bell = false; aw.silence = false; }
                 s.relayout(sess) catch {};
             },
             .prev_window => {
-                if (sess.windows.items.len > 0) sess.active_win = (sess.active_win + sess.windows.items.len - 1) % sess.windows.items.len;
+                if (sess.windows.items.len > 0) { sess.active_win = (sess.active_win + sess.windows.items.len - 1) % sess.windows.items.len; const aw = sess.windows.items[sess.active_win]; aw.activity = false; aw.bell = false; aw.silence = false; }
                 s.relayout(sess) catch {};
             },
             .toggle_sync => {
@@ -1075,6 +1103,8 @@ pub const Server = struct {    alloc: std.mem.Allocator,
                                 const idx = std.mem.readInt(u16, payload[1..3], .little);
                                 if (idx < sess.windows.items.len) {
                                     sess.active_win = idx;
+                                    const aw = sess.windows.items[sess.active_win];
+                                    aw.activity = false; aw.bell = false; aw.silence = false;
                                     s.relayout(sess) catch {};
                                 }
                             }
@@ -1086,6 +1116,7 @@ pub const Server = struct {    alloc: std.mem.Allocator,
                                     if (new_name.len <= 64) {
                                         const copy = s.alloc.dupe(u8, new_name) catch return;
                                         sess.windows.items[idx].name = copy;
+                                        sess.windows.items[idx].manual_name = new_name.len > 0;
                                         s.sendSnapshot(sess) catch {};
                                     }
                                 }
@@ -1478,6 +1509,12 @@ pub const Server = struct {    alloc: std.mem.Allocator,
                         };
                         if (nr == 0) { s.destroyPane(p, false); continue; }
                         const data = readbuf[0..nr];
+                        const sess = p.session;
+                        const win = p.window;
+                        const is_active_win = (sess.windows.items.len > 0 and sess.windows.items[@min(sess.active_win, sess.windows.items.len - 1)] == win);
+                        if (!is_active_win) win.activity = true;
+                        if (std.mem.indexOfScalar(u8, data, 0x07) != null) win.bell = true;
+                        win.silence = false;
                         var resp = std.ArrayList(u8).empty;
                         const total_before: u64 = if (p.grid.history) |h| h.total else 0;
                         p.grid.feed(data, &resp) catch {};
@@ -1492,7 +1529,6 @@ pub const Server = struct {    alloc: std.mem.Allocator,
                         }
                         if (resp.items.len > 0) pty.writeAllRaw(fd, resp.items) catch {};
                         // forward to every client attached to this pane's session
-                        const sess = p.session;
                         if (s.anyAttached(sess)) {
                             var payload = std.ArrayList(u8).empty;
                             var idb: [4]u8 = undefined;
@@ -1553,6 +1589,7 @@ fn freeSnapshot(alloc: std.mem.Allocator, snap: protocol.Snapshot) void {
     if (snap.cwd.len > 0) alloc.free(snap.cwd);
     for (snap.window_names) |wn| if (wn.len > 0) alloc.free(wn);
     if (snap.window_names.len > 0) alloc.free(snap.window_names);
+    if (snap.window_flags.len > 0) alloc.free(snap.window_flags);
 }
 
 fn sendTag(alloc: std.mem.Allocator, fd: i32, tag: Tag, payload: []const u8) !void {
@@ -1693,9 +1730,11 @@ fn waitSnapshot(alloc: std.mem.Allocator, fd: i32, buf: *std.ArrayList(u8), pane
                 for (snap.window_names, 0..) |wn, wi| owned[wi] = try alloc.dupe(u8, wn);
                 wnames = owned;
             }
+            const wflags: []const u8 = if (snap.window_flags.len > 0) try alloc.dupe(u8, snap.window_flags) else &.{};
             if (snap.window_names.len > 0) alloc.free(snap.window_names);
+            if (snap.window_flags.len > 0) alloc.free(snap.window_flags);
             alloc.free(f.payload);
-            return .{ .cols = snap.cols, .rows = snap.rows, .active_win = snap.active_win, .win_count = snap.win_count, .name = name, .panes = snap.panes, .cwd = cwd, .window_names = wnames };
+            return .{ .cols = snap.cols, .rows = snap.rows, .active_win = snap.active_win, .win_count = snap.win_count, .name = name, .panes = snap.panes, .cwd = cwd, .window_names = wnames, .window_flags = wflags };
         }
         // snap.name/cwd/window name strings point into f.payload (not allocated).
         for (snap.panes) |p| {
@@ -1704,6 +1743,7 @@ fn waitSnapshot(alloc: std.mem.Allocator, fd: i32, buf: *std.ArrayList(u8), pane
         }
         alloc.free(snap.panes);
         if (snap.window_names.len > 0) alloc.free(snap.window_names);
+        if (snap.window_flags.len > 0) alloc.free(snap.window_flags);
         alloc.free(f.payload);
     }
     return null;
@@ -1734,9 +1774,11 @@ fn waitSnapshotAcc(alloc: std.mem.Allocator, fd: i32, buf: *std.ArrayList(u8), p
                 for (snap.window_names, 0..) |wn, wi| owned[wi] = try alloc.dupe(u8, wn);
                 wnames = owned;
             }
+            const wflags: []const u8 = if (snap.window_flags.len > 0) try alloc.dupe(u8, snap.window_flags) else &.{};
             if (snap.window_names.len > 0) alloc.free(snap.window_names);
+            if (snap.window_flags.len > 0) alloc.free(snap.window_flags);
             alloc.free(f.payload);
-            return .{ .cols = snap.cols, .rows = snap.rows, .active_win = snap.active_win, .win_count = snap.win_count, .name = name, .panes = snap.panes, .cwd = cwd, .window_names = wnames };
+            return .{ .cols = snap.cols, .rows = snap.rows, .active_win = snap.active_win, .win_count = snap.win_count, .name = name, .panes = snap.panes, .cwd = cwd, .window_names = wnames, .window_flags = wflags };
         }
         // snap.name/cwd/window name strings point into f.payload (not allocated).
         for (snap.panes) |p| {
@@ -1745,6 +1787,7 @@ fn waitSnapshotAcc(alloc: std.mem.Allocator, fd: i32, buf: *std.ArrayList(u8), p
         }
         alloc.free(snap.panes);
         if (snap.window_names.len > 0) alloc.free(snap.window_names);
+        if (snap.window_flags.len > 0) alloc.free(snap.window_flags);
         alloc.free(f.payload);
     }
     return null;
@@ -1940,6 +1983,7 @@ test "integration: attach, echo arithmetic in shell, detach/reattach, server kil
                 }
                 alloc.free(snap.panes);
                 if (snap.window_names.len > 0) alloc.free(snap.window_names);
+                if (snap.window_flags.len > 0) alloc.free(snap.window_flags);
             }
             // precise check: find '4' followed by '2'
             outer: for (snap.panes) |p| {

@@ -203,9 +203,16 @@ pub const CopyView = struct {
     sel_col_end: u16,
 };
 
+pub const WindowFlags = struct {
+    pub const activity: u8 = 1;
+    pub const bell: u8 = 2;
+    pub const silence: u8 = 4;
+};
+
 pub const Snapshot = struct {
     cols: u16, rows: u16, active_win: u16, win_count: u16, name: []const u8, panes: []PaneSnap, cwd: []const u8 = "",
     window_names: []const []const u8 = &.{}, // len == win_count when present
+    window_flags: []const u8 = &.{}, // len == win_count when present
 };
 
 fn w16(b: *std.ArrayList(u8), a: std.mem.Allocator, v: u16) !void {
@@ -254,6 +261,7 @@ pub fn snapshotPayload(alloc: std.mem.Allocator, s: Snapshot) ![]u8 {
         try w16(&b, alloc, @intCast(wn.len));
         try b.appendSlice(alloc, wn);
     }
+    for (s.window_flags) |f| try b.append(alloc, f);
     return b.toOwnedSlice(alloc);
 }
 
@@ -332,7 +340,11 @@ pub fn parseSnapshot(alloc: std.mem.Allocator, p: []const u8) !Snapshot {
         for (ok..wc) |wi| names[wi] = "";
         window_names = names;
     }
-    return .{ .cols = cols, .rows = rows, .active_win = aw, .win_count = wc, .name = name, .panes = panes, .cwd = cwd, .window_names = window_names };
+    var window_flags: []const u8 = &.{};
+    if (wc > 0 and r.i + wc <= r.p.len) {
+        window_flags = try alloc.dupe(u8, try r.take(wc));
+    }
+    return .{ .cols = cols, .rows = rows, .active_win = aw, .win_count = wc, .name = name, .panes = panes, .cwd = cwd, .window_names = window_names, .window_flags = window_flags };
 }
 
 test "frame round-trip" {

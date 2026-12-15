@@ -262,6 +262,7 @@ fn freeSnapshot(alloc: std.mem.Allocator, s: protocol.Snapshot) void {
     }
     alloc.free(s.panes);
     if (s.window_names.len > 0) alloc.free(s.window_names);
+    if (s.window_flags.len > 0) alloc.free(s.window_flags);
 }
 
 fn sgrFor(out: *std.ArrayList(u8), alloc: std.mem.Allocator, cell: vt.Cell, last: *?vt.Cell) !void {
@@ -1023,6 +1024,7 @@ const Client = struct {
     win: u16 = 0,
     win_count: u16 = 0,
     win_names: std.ArrayList([]u8) = .empty,
+    win_flags: std.ArrayList(u8) = .empty,
     prefix: bool = false,
     prefix_byte: u8 = 0x01,
     copy_mode: bool = false,
@@ -1110,8 +1112,14 @@ const Client = struct {
         var tab_x: u16 = @intCast(@min(self.name.len + 3, @as(usize, std.math.maxInt(u16))));
         var wi: u16 = 0;
         while (wi < self.win_count) : (wi += 1) {
-            var tbuf: [16]u8 = undefined;
-            const t = std.fmt.bufPrint(&tbuf, " {d} ", .{wi + 1}) catch " ? ";
+            var tbuf: [96]u8 = undefined;
+            const wname: []const u8 = if (wi < self.win_names.items.len and self.win_names.items[wi].len > 0) self.win_names.items[wi] else "";
+            const flag: u8 = if (wi < self.win_flags.items.len) self.win_flags.items[wi] else 0;
+            const mark: []const u8 = if (flag & protocol.WindowFlags.bell != 0) "!" else if (flag & protocol.WindowFlags.activity != 0) "#" else if (flag & protocol.WindowFlags.silence != 0) "~" else "";
+            const t = if (wname.len > 0)
+                (std.fmt.bufPrint(&tbuf, " {s}{s} ", .{ wname, mark }) catch " ? ")
+            else
+                (std.fmt.bufPrint(&tbuf, " {d}{s} ", .{ wi + 1, mark }) catch " ? ");
             const w: u16 = @intCast(@min(t.len, @as(usize, std.math.maxInt(u16))));
             if (x >= tab_x and x < tab_x + w) return wi;
             tab_x +|= w;
@@ -1203,15 +1211,17 @@ const Client = struct {
         // window tabs: active is normal video, others inverse
         var widx: u16 = 0;
         while (widx < self.win_count) : (widx += 1) {
-            var tbuf: [80]u8 = undefined;
+            var tbuf: [96]u8 = undefined;
             const wname: []const u8 = if (widx < self.win_names.items.len and self.win_names.items[widx].len > 0)
                 self.win_names.items[widx]
             else
                 "";
+            const flag: u8 = if (widx < self.win_flags.items.len) self.win_flags.items[widx] else 0;
+            const mark: []const u8 = if (flag & protocol.WindowFlags.bell != 0) "!" else if (flag & protocol.WindowFlags.activity != 0) "#" else if (flag & protocol.WindowFlags.silence != 0) "~" else "";
             const t = if (wname.len > 0)
-                (std.fmt.bufPrint(&tbuf, " {s} ", .{wname}) catch " ? ")
+                (std.fmt.bufPrint(&tbuf, " {s}{s} ", .{ wname, mark }) catch " ? ")
             else
-                (std.fmt.bufPrint(&tbuf, " {d} ", .{widx + 1}) catch " ? ");
+                (std.fmt.bufPrint(&tbuf, " {d}{s} ", .{ widx + 1, mark }) catch " ? ");
             if (widx == self.win) {
                 try out.appendSlice(self.alloc, "\x1b[0m");
                 try out.appendSlice(self.alloc, t);
@@ -1304,6 +1314,8 @@ const Client = struct {
             errdefer self.alloc.free(dup);
             try self.win_names.append(self.alloc, dup);
         }
+        self.win_flags.clearRetainingCapacity();
+        try self.win_flags.appendSlice(self.alloc, snap.window_flags);
         const new_name = try self.alloc.dupe(u8, snap.name);
         if (self.name.len > 0) self.alloc.free(self.name);
         self.name = new_name;
@@ -1384,6 +1396,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
         cl.panes.deinit(alloc);
         for (cl.win_names.items) |n| alloc.free(n);
         cl.win_names.deinit(alloc);
+        cl.win_flags.deinit(alloc);
         if (cl.name.len > 0) alloc.free(cl.name);
         if (cl.cwd.len > 0) alloc.free(cl.cwd);
         if (cl.early_err) |e| alloc.free(e);
@@ -1515,8 +1528,14 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                         var plus_x: u16 = @intCast(@min(cl.name.len + 3, @as(usize, std.math.maxInt(u16))));
                         var wi: u16 = 0;
                         while (wi < cl.win_count) : (wi += 1) {
-                            var tbuf: [16]u8 = undefined;
-                            const t = std.fmt.bufPrint(&tbuf, " {d} ", .{wi + 1}) catch " ? ";
+                            var tbuf: [96]u8 = undefined;
+                            const wname: []const u8 = if (wi < cl.win_names.items.len and cl.win_names.items[wi].len > 0) cl.win_names.items[wi] else "";
+                            const flag: u8 = if (wi < cl.win_flags.items.len) cl.win_flags.items[wi] else 0;
+                            const mark: []const u8 = if (flag & protocol.WindowFlags.bell != 0) "!" else if (flag & protocol.WindowFlags.activity != 0) "#" else if (flag & protocol.WindowFlags.silence != 0) "~" else "";
+                            const t = if (wname.len > 0)
+                                (std.fmt.bufPrint(&tbuf, " {s}{s} ", .{ wname, mark }) catch " ? ")
+                            else
+                                (std.fmt.bufPrint(&tbuf, " {d}{s} ", .{ wi + 1, mark }) catch " ? ");
                             plus_x +|= @intCast(@min(t.len, @as(usize, std.math.maxInt(u16))));
                         }
                         const on_status = m.ev.y == cl.rows;
