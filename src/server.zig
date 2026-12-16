@@ -96,7 +96,6 @@ const Session = struct {
     border_style: u8 = 1,
     last_search: ?[]u8 = null,
     last_search_dir: u8 = 0,
-    last_search_wrap: bool = true,
 };
 const Client = struct {
     fd: i32,
@@ -109,7 +108,6 @@ const Client = struct {
     greeted: bool = false,
     close_after: bool = false,
     copy_on_select: bool = false,
-    ambiguous_wide: bool = false,
 };
 
 const SelRect = struct { x0: usize, x1: usize, y0: usize, y1: usize };
@@ -139,7 +137,7 @@ fn matchAt(g: *vt.Grid, abs_line: usize, col: usize, q: []const u21) bool {
     return true;
 }
 
-fn searchPane(g: *vt.Grid, query: []const u8, start: Pos, forward: bool, wrap: bool) ?Pos {
+fn searchPane(g: *vt.Grid, query: []const u8, start: Pos, forward: bool) ?Pos {
     var qbuf: [256]u21 = undefined;
     var qlen: usize = 0;
     var it: std.unicode.Utf8Iterator = .{ .bytes = query, .i = 0 };
@@ -161,21 +159,14 @@ fn searchPane(g: *vt.Grid, query: []const u8, start: Pos, forward: bool, wrap: b
             pos.col += 1;
             if (pos.col + qlen > g.cols) {
                 pos.col = 0;
-                if (pos.line + 1 >= total) {
-                    if (!wrap) return null;
-                    pos.line = 0;
-                } else pos.line += 1;
+                if (pos.line + 1 >= total) return null;
+                pos.line += 1;
             }
         } else {
             if (pos.col == 0) {
-                if (pos.line == 0) {
-                    if (!wrap) return null;
-                    pos.line = total - 1;
-                    pos.col = g.cols - qlen;
-                } else {
-                    pos.col = g.cols - qlen;
-                    pos.line -= 1;
-                }
+                if (pos.line == 0) return null;
+                pos.col = g.cols - qlen;
+                pos.line -= 1;
             } else {
                 pos.col -= 1;
             }
@@ -492,8 +483,6 @@ pub const Server = struct {
         s.next_pane += 1;
         const grid = try vt.Grid.init(s.alloc, @max(cols, 1), @max(rows, 1));
         try grid.enableHistory(); // scrollback lives only in server-side grids
-        // inherit ambiguous-width from any attached client (best-effort)
-        for (s.clients.items) |cl| if (cl.attached and cl.session_name != null and std.mem.eql(u8, cl.session_name.?, sess.name)) { grid.ambiguous_wide = cl.ambiguous_wide; break; };
         const p = try s.alloc.create(Pane);
         p.* = .{ .id = id, .pid = sp.pid, .fd = sp.fd, .grid = grid, .session = sess, .window = win };
         try s.panes.append(s.alloc, p);
@@ -512,7 +501,6 @@ pub const Server = struct {
         pane.window.last_output = time(null);
         pane.grid = try vt.Grid.init(s.alloc, @max(pane.rect.w, 1), @max(pane.rect.h, 1));
         try pane.grid.enableHistory();
-        for (s.clients.items) |cl| if (cl.attached and cl.session_name != null and std.mem.eql(u8, cl.session_name.?, pane.session.name)) { pane.grid.ambiguous_wide = cl.ambiguous_wide; break; };
     }
 
     fn newWindow(s: *Server, sess: *Session, cols: u16, rows: u16, cwd: ?[]const u8) !*Window {
@@ -829,7 +817,7 @@ pub const Server = struct {
         s.alloc.free(sess.name);
     }
 
-    fn applySearch(s: *Server, sess: *Session, query: []const u8, forward: bool, wrap: bool) bool {
+    fn applySearch(s: *Server, sess: *Session, query: []const u8, forward: bool) bool {
         const pane = if (sess.copy) |cp| s.findPane(cp.pane) else s.activePane(sess);
         const p = pane orelse return false;
         const g = p.grid;
@@ -840,7 +828,7 @@ pub const Server = struct {
         }
         if (sess.copy) |*cp| {
             const start = if (forward) cp.cursor else (cp.anchor orelse cp.cursor);
-            if (searchPane(g, query, start, forward, wrap)) |found| {
+            if (searchPane(g, query, start, forward)) |found| {
                 var qlen: usize = 0;
                 var it2: std.unicode.Utf8Iterator = .{ .bytes = query, .i = 0 };
                 while (it2.nextCodepoint()) |_| qlen += 1;
@@ -1086,7 +1074,7 @@ pub const Server = struct {
             .copy_search_next, .copy_search_prev => {
                 const q = sess.last_search orelse return;
                 const forward = (act == .copy_search_next) == (sess.last_search_dir == 0);
-                _ = s.applySearch(sess, q, forward, sess.last_search_wrap);
+                _ = s.applySearch(sess, q, forward);
             },
             .copy_page_up, .copy_page_down, .copy_home, .copy_end => {
                 const cp = if (sess.copy) |*cp| cp else return;
@@ -1701,7 +1689,6 @@ pub const Server = struct {
                 cl.attached = true;
                 cl.readonly = h.readonly;
                 cl.copy_on_select = h.copy_on_select;
-                cl.ambiguous_wide = h.ambiguous_wide;
                 cl.cols = cols;
                 cl.rows = rows;
                 sess.border_style = h.border_style;
@@ -2022,11 +2009,6 @@ pub const Server = struct {
                             const msg = std.fmt.bufPrint(&tmp, "{s}:{s}", .{ t.sess.name, wname }) catch t.sess.name;
                             s.sendText(cl.fd, .result, msg);
                         }
-                        cl.close_after = true;
-                    },
-                    .switch_client => {
-                        // no-op for one-shot command; real switch happens in attach client
-                        s.sendText(cl.fd, .err, "switch-client: use attach -t or session picker");
                         cl.close_after = true;
                     },
                     .do_action => {
@@ -2463,7 +2445,6 @@ pub const Server = struct {
                 if (payload.len < 2) return;
                 const dir = payload[0];
                 const forward = (dir & 1) == 0;
-                const wrap = (dir & 2) != 0;
                 const query = payload[1..];
                 if (query.len == 0) return;
                 if (cl.session_name) |name| {
@@ -2471,8 +2452,7 @@ pub const Server = struct {
                         if (sess.last_search) |b| s.alloc.free(b);
                         sess.last_search = s.alloc.dupe(u8, query) catch null;
                         sess.last_search_dir = dir & 1;
-                        sess.last_search_wrap = wrap;
-                        _ = s.applySearch(sess, query, forward, wrap);
+                        _ = s.applySearch(sess, query, forward);
                     }
                 }
             },

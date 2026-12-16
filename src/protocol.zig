@@ -127,7 +127,6 @@ pub const CmdKind = enum(u8) {
     display_message = 17,
     next_window = 18,
     prev_window = 19,
-    switch_client = 20,
     do_action = 21, // name=target session, dir=action payload bytes
     list_clients = 22,
     show_buffer = 23,
@@ -163,7 +162,6 @@ pub const Hello = struct {
     detach_others: bool = false,
     readonly: bool = false,
     copy_on_select: bool = false,
-    ambiguous_wide: bool = false,
     border_style: u8 = 1,
 };
 
@@ -171,7 +169,6 @@ pub const HelloFlags = struct {
     pub const detach_others: u8 = 1;
     pub const readonly: u8 = 2;
     pub const copy_on_select: u8 = 4;
-    pub const ambiguous_wide: u8 = 8;
 };
 
 pub fn appendFrame(alloc: std.mem.Allocator, buf: *std.ArrayList(u8), tag: Tag, payload: []const u8) !void {
@@ -212,7 +209,6 @@ pub fn helloPayload(alloc: std.mem.Allocator, h: Hello) ![]u8 {
     if (h.detach_others) flags |= HelloFlags.detach_others;
     if (h.readonly) flags |= HelloFlags.readonly;
     if (h.copy_on_select) flags |= HelloFlags.copy_on_select;
-    if (h.ambiguous_wide) flags |= HelloFlags.ambiguous_wide;
     try b.append(alloc, flags);
     try b.append(alloc, h.border_style);
     return b.toOwnedSlice(alloc);
@@ -249,7 +245,6 @@ pub fn parseHello(p: []const u8) !Hello {
         .detach_others = flags & HelloFlags.detach_others != 0,
         .readonly = flags & HelloFlags.readonly != 0,
         .copy_on_select = flags & HelloFlags.copy_on_select != 0,
-        .ambiguous_wide = flags & HelloFlags.ambiguous_wide != 0,
         .border_style = border_style,
     };
 }

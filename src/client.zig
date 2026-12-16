@@ -330,19 +330,7 @@ fn freeSnapshot(alloc: std.mem.Allocator, s: protocol.Snapshot) void {
     if (s.links.len > 0) alloc.free(s.links);
 }
 
-extern "c" fn time(t: ?*i64) i64;
 extern "c" fn gethostname(name: [*]u8, len: usize) c_int;
-
-fn utcTime(buf: *[5]u8) []const u8 {
-    const t = time(null);
-    if (t < 0) return "--:--";
-    const total: u64 = @intCast(t);
-    const mins = (total / 60) % (24 * 60);
-    const h = mins / 60;
-    const m = mins % 60;
-    buf.* = .{ @as(u8, @intCast('0' + h / 10)), @as(u8, @intCast('0' + h % 10)), ':', @as(u8, @intCast('0' + m / 10)), @as(u8, @intCast('0' + m % 10)) };
-    return buf[0..5];
-}
 
 fn hostName(buf: []u8) []const u8 {
     if (buf.len == 0) return "";
@@ -354,19 +342,11 @@ fn hostName(buf: []u8) []const u8 {
 
 fn statusSgr(theme: []const u8) []const u8 {
     if (std.mem.eql(u8, theme, "light")) return "\x1b[0;30;47m";
-    if (std.mem.eql(u8, theme, "blue")) return "\x1b[0;97;44m";
-    if (std.mem.eql(u8, theme, "green")) return "\x1b[0;30;42m";
-    if (std.mem.eql(u8, theme, "amber")) return "\x1b[0;30;43m";
-    if (std.mem.eql(u8, theme, "cyan")) return "\x1b[0;30;46m";
-    return "\x1b[0;7m"; // dark/mono/default
+    return "\x1b[0;7m"; // dark/default
 }
 fn borderAccent(theme: []const u8, active: bool) []const u8 {
     if (!active) return "\x1b[0;90m";
-    if (std.mem.eql(u8, theme, "blue")) return "\x1b[0;34m";
-    if (std.mem.eql(u8, theme, "green")) return "\x1b[0;32m";
-    if (std.mem.eql(u8, theme, "amber")) return "\x1b[0;33m";
-    if (std.mem.eql(u8, theme, "cyan")) return "\x1b[0;36m";
-    if (std.mem.eql(u8, theme, "mono")) return "\x1b[0;37m";
+    if (std.mem.eql(u8, theme, "light")) return "\x1b[0;35m";
     return "\x1b[0;35m";
 }
 
@@ -715,10 +695,10 @@ fn mouseEvent(raw: u32, x: u32, y: u32, sgr_release: bool) MouseEvent {
     };
 }
 
-fn sendSearch(alloc: std.mem.Allocator, fd: i32, dir: u8, wrap: bool, query: []const u8) !void {
+fn sendSearch(alloc: std.mem.Allocator, fd: i32, dir: u8, query: []const u8) !void {
     var p = std.ArrayList(u8).empty;
     defer p.deinit(alloc);
-    try p.append(alloc, (dir & 1) | (if (wrap) @as(u8, 2) else 0));
+    try p.append(alloc, dir & 1);
     try p.appendSlice(alloc, query);
     try sendFrame(alloc, fd, .search, p.items);
 }
@@ -1334,12 +1314,10 @@ const Client = struct {
     mouse: bool = true,
     theme: []const u8 = "dark",
     pane_border_status: u8 = 1,
-    pane_border_indicators: bool = true,
     status_top: bool = false,
     status_left: []const u8 = "",
     status_right: []const u8 = "",
     status_interval: u16 = 15,
-    search_wrap: bool = false,
     scrollbar: bool = true,
     copy_command: []const u8 = "",
     readonly: bool = false,
@@ -1560,9 +1538,9 @@ const Client = struct {
                 if (self.covered(p.x, by)) continue;
                 var tbuf: [96]u8 = undefined;
                 const title = if (p.title.len > 0) p.title else "";
-                const indicator: []const u8 = if (!self.pane_border_indicators) "" else if (p.active) "*" else "-";
+                const indicator: []const u8 = if (p.active) "*" else "-";
                 const zoomed = p.active and self.win < self.win_flags.items.len and (self.win_flags.items[self.win] & protocol.WindowFlags.zoomed != 0);
-                const z: []const u8 = if (self.pane_border_indicators and zoomed) "Z" else "";
+                const z: []const u8 = if (zoomed) "Z" else "";
                 const label = if (title.len > 0)
                     (std.fmt.bufPrint(&tbuf, " {d}:{s}{s}{s} ", .{ p.id, indicator, z, title }) catch continue)
                 else
@@ -1664,13 +1642,6 @@ const Client = struct {
                         col_used += is.len;
                         i += 2;
                         continue;
-                    } else if (tok == 'T') {
-                        var tbuf2: [5]u8 = undefined;
-                        const ts = utcTime(&tbuf2);
-                        try out.appendSlice(self.alloc, ts);
-                        col_used += ts.len;
-                        i += 2;
-                        continue;
                     } else if (tok == 'P') {
                         var pbuf: [8]u8 = undefined;
                         const pid: u32 = if (self.activePane()) |ap| ap.id else 0;
@@ -1770,14 +1741,6 @@ const Client = struct {
                         const is = std.fmt.bufPrint(&ibuf, "{d}", .{self.win + self.base_index}) catch "0";
                         const n = @min(is.len, rbuf.len - rlen);
                         @memcpy(rbuf[rlen..][0..n], is[0..n]);
-                        rlen += n;
-                        i += 2;
-                        continue;
-                    } else if (tok == 'T') {
-                        var tbuf2: [5]u8 = undefined;
-                        const ts = utcTime(&tbuf2);
-                        const n = @min(ts.len, rbuf.len - rlen);
-                        @memcpy(rbuf[rlen..][0..n], ts[0..n]);
                         rlen += n;
                         i += 2;
                         continue;
@@ -1990,7 +1953,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
     const fd = try pty.connectUnix(sock_path);
     defer pty.closeFd(fd);
     const sz = termSize();
-    try sendHello(alloc, fd, .{ .mode = .attach, .cmd = .none, .cols = sz.cols, .rows = sz.rows, .name = name, .detach_others = detach_others, .readonly = readonly, .copy_on_select = cfg.copy_on_select, .ambiguous_wide = cfg.ambiguous_wide, .border_style = cfg.border_style });
+    try sendHello(alloc, fd, .{ .mode = .attach, .cmd = .none, .cols = sz.cols, .rows = sz.rows, .name = name, .detach_others = detach_others, .readonly = readonly, .copy_on_select = cfg.copy_on_select, .border_style = cfg.border_style });
 
     var pipefds: [2]c_int = .{ -1, -1 };
     if (pipe(&pipefds) != 0) return error.PipeFailed;
@@ -2005,8 +1968,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
     if (cfg.mouse) pty.writeAllRaw(1, "\x1b[?1000h\x1b[?1002h\x1b[?1006h") catch {};
     defer if (cfg.mouse) pty.writeAllRaw(1, "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l") catch {};
 
-    var cl = Client{ .alloc = alloc, .name = try alloc.dupe(u8, ""), .prefix_byte = cfg.prefix, .mouse = cfg.mouse, .base_index = cfg.base_index, .theme = cfg.theme, .pane_border_status = cfg.pane_border_status, .pane_border_indicators = cfg.pane_border_indicators, .status_top = cfg.status_position == 1, .status_left = cfg.status_left, .status_right = cfg.status_right, .status_interval = cfg.status_interval, .binds = cfg.binds, .root_binds = cfg.root_binds, .copy_binds = cfg.copy_binds };
-    cl.search_wrap = cfg.search_wrap;
+    var cl = Client{ .alloc = alloc, .name = try alloc.dupe(u8, ""), .prefix_byte = cfg.prefix, .mouse = cfg.mouse, .base_index = cfg.base_index, .theme = cfg.theme, .pane_border_status = cfg.pane_border_status, .status_top = cfg.status_position == 1, .status_left = cfg.status_left, .status_right = cfg.status_right, .status_interval = cfg.status_interval, .binds = cfg.binds, .root_binds = cfg.root_binds, .copy_binds = cfg.copy_binds };
     cl.scrollbar = cfg.scrollbar;
     cl.copy_command = cfg.copy_command;
     cl.readonly = readonly;
@@ -2324,7 +2286,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                         },
                         '\r', '\n' => {
                             if (cl.search_query.items.len > 0) {
-                                sendSearch(alloc, fd, 0, cl.search_wrap, cl.search_query.items) catch {};
+                                sendSearch(alloc, fd, 0, cl.search_query.items) catch {};
                                 cl.copy_mode = true;
                                 cl.copy_input = .{};
                             }
@@ -2438,7 +2400,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                 }
                 if (cl.copy_mode) {
                     if ((byte == 'n' or byte == 'N') and cl.search_query.items.len > 0) {
-                        sendSearch(alloc, fd, if (byte == 'n') 0 else 1, cl.search_wrap, cl.search_query.items) catch {};
+                        sendSearch(alloc, fd, if (byte == 'n') 0 else 1, cl.search_query.items) catch {};
                         continue;
                     }
                     if (cl.copy_binds[byte]) |ba| {

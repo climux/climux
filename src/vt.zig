@@ -159,8 +159,6 @@ pub const Grid = struct {
     kitty_kbd_flags: u16 = 0,
     kitty_kbd_stack: [16]u16 = [_]u16{0} ** 16,
     kitty_kbd_stack_len: u8 = 0,
-    // shortcut: ambiguous width treated as narrow unless configured wide; wcwidth-lite only.
-    ambiguous_wide: bool = false,
     state: State = .ground,
     csi_buf: [64]u8 = undefined,
     csi_len: usize = 0,
@@ -281,15 +279,13 @@ pub const Grid = struct {
         if (g.cy == g.scroll_top) g.scrollDown(g.scroll_top, g.scroll_bottom, 1)
         else if (g.cy > 0) g.cy -= 1;
     }
-    fn charWidth(g: *Grid, cp: u21) u2 {
+    fn charWidth(_: *Grid, cp: u21) u2 {
         if (cp < 0x20 or (cp >= 0x7f and cp < 0xa0)) return 0;
         if (cp < 0x300) return 1; // fast path ASCII/Latin/common
         // Combining marks (rough, small): zero width
         if ((cp >= 0x0300 and cp <= 0x036F) or (cp >= 0x1AB0 and cp <= 0x1AFF) or (cp >= 0x1DC0 and cp <= 0x1DFF) or (cp >= 0x20D0 and cp <= 0x20FF) or (cp >= 0xFE20 and cp <= 0xFE2F)) return 0;
         // CJK / wide ranges (common cases)
         if ((cp >= 0x1100 and cp <= 0x115F) or (cp >= 0x2E80 and cp <= 0xA4CF) or (cp >= 0xAC00 and cp <= 0xD7A3) or (cp >= 0xF900 and cp <= 0xFAFF) or (cp >= 0xFE10 and cp <= 0xFE6F) or (cp >= 0xFF00 and cp <= 0xFF60) or (cp >= 0xFFE0 and cp <= 0xFFE6) or (cp >= 0x1F300 and cp <= 0x1FAFF) or (cp >= 0x20000 and cp <= 0x2FFFD)) return 2;
-        // Ambiguous width (EAW A): box drawing etc. default narrow unless configured
-        if (g.ambiguous_wide and ((cp >= 0x00A1 and cp <= 0x00A1) or (cp >= 0x00A4 and cp <= 0x00A4) or (cp >= 0x00A7 and cp <= 0x00A8) or (cp >= 0x00AA and cp <= 0x00AA) or (cp >= 0x00AD and cp <= 0x00AE) or (cp >= 0x00B0 and cp <= 0x00B4) or (cp >= 0x00B6 and cp <= 0x00BA) or (cp >= 0x00BC and cp <= 0x00BF) or (cp >= 0x00C6 and cp <= 0x00C6) or (cp >= 0x00D0 and cp <= 0x00D0) or (cp >= 0x00D7 and cp <= 0x00D8) or (cp >= 0x00DE and cp <= 0x01A1) or (cp >= 0x0300 and cp <= 0x03A3))) return 2;
         return 1;
     }
 
