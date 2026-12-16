@@ -16,6 +16,8 @@ case "${os}-${arch}" in
   Linux-aarch64|Linux-arm64) target="aarch64-linux-musl" ;;
   Darwin-x86_64)  target="x86_64-macos" ;;
   Darwin-arm64)   target="aarch64-macos" ;;
+  FreeBSD-amd64)  target="x86_64-freebsd" ;;
+  FreeBSD-arm64|FreeBSD-aarch64) target="aarch64-freebsd" ;;
   *) echo "climux install: unsupported platform ${os}-${arch}" >&2; exit 1 ;;
 esac
 

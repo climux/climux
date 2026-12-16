@@ -1,12 +1,12 @@
 # climux
 
-A terminal multiplexer written in Zig, running on Linux today (the
-macOS/BSD port is in progress, see `docs/plans/non-linux-platforms.md`). It
-ships as a single binary with three roles: attached client, one-shot command
-client, and the foreground `server start` daemon. The server owns sessions,
-windows and panes (each pane is a PTY); clients attach to a session over a
-Unix socket. Sessions survive client detach — they live in the server process
-until the server exits.
+A terminal multiplexer written in Zig. It ships as a single binary with three
+roles: attached client, one-shot command client, and the foreground `server
+start` daemon. The server owns sessions, windows and panes (each pane is a
+PTY); clients attach to a session over a Unix socket. Sessions survive client
+detach — they live in the server process until the server exits.
+
+Supported platforms: Linux, macOS, FreeBSD (Windows not supported).
 
 Several clients may attach to one session at once: they share the same view and
 pane output, any client's input drives the shared active pane, and the session
@@ -20,7 +20,8 @@ curl -fsSL https://raw.githubusercontent.com/climux/climux/master/install.sh | s
 
 Installs the latest release binary to `$HOME/.local/bin` (`INSTALL_DIR`
 overrides). Supported release targets: `x86_64-linux-musl`,
-`aarch64-linux-musl`.
+`aarch64-linux-musl`, `x86_64-macos`, `aarch64-macos`,
+`x86_64-freebsd`, `aarch64-freebsd`.
 
 ## Build & test
 
