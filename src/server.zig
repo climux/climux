@@ -72,6 +72,7 @@ const Copy = struct {
     pane: u32,
     offset: usize, // lines back from live (0 = live)
     cursor: Pos,
+    want_col: usize = 0,
     anchor: ?Pos = null,
     linewise: bool = false,
     wordwise: bool = false,
@@ -87,6 +88,7 @@ const Session = struct {
     cols: u16 = 80,
     rows: u16 = 24,
     copy: ?Copy = null,
+    paste_buf: ?[]u8 = null,
     border_drag: bool = false,
     marked_pane: ?u32 = null,
     border_style: u8 = 1,
@@ -132,7 +134,7 @@ fn matchAt(g: *vt.Grid, abs_line: usize, col: usize, q: []const u21) bool {
     return true;
 }
 
-fn searchPane(g: *vt.Grid, query: []const u8, start: Pos, forward: bool) ?Pos {
+fn searchPane(g: *vt.Grid, query: []const u8, start: Pos, forward: bool, wrap: bool) ?Pos {
     var qbuf: [256]u21 = undefined;
     var qlen: usize = 0;
     var it: std.unicode.Utf8Iterator = .{ .bytes = query, .i = 0 };
@@ -154,12 +156,21 @@ fn searchPane(g: *vt.Grid, query: []const u8, start: Pos, forward: bool) ?Pos {
             pos.col += 1;
             if (pos.col + qlen > g.cols) {
                 pos.col = 0;
-                pos.line = (pos.line + 1) % total;
+                if (pos.line + 1 >= total) {
+                    if (!wrap) return null;
+                    pos.line = 0;
+                } else pos.line += 1;
             }
         } else {
             if (pos.col == 0) {
-                pos.col = g.cols - qlen;
-                pos.line = (pos.line + total - 1) % total;
+                if (pos.line == 0) {
+                    if (!wrap) return null;
+                    pos.line = total - 1;
+                    pos.col = g.cols - qlen;
+                } else {
+                    pos.col = g.cols - qlen;
+                    pos.line -= 1;
+                }
             } else {
                 pos.col -= 1;
             }
@@ -194,6 +205,7 @@ fn moveCopyCursor(cp: *Copy, g: *vt.Grid, up: bool) void {
     } else {
         if (cp.cursor.line < total - 1) cp.cursor.line += 1;
     }
+    cp.cursor.col = @min(cp.want_col, if (g.cols > 0) g.cols - 1 else 0);
     const top_id = hlen - @min(cp.offset, hlen);
     if (cp.cursor.line < top_id) {
         cp.offset = @min(cp.offset + (top_id - cp.cursor.line), hlen);
@@ -768,6 +780,7 @@ pub const Server = struct {
             s.sendText(cl.fd, .exit, "session closed");
             cl.attached = false;
         }
+        if (sess.paste_buf) |b| s.alloc.free(b);
         for (s.sessions.items, 0..) |ss, i| {
             if (ss == sess) { _ = s.sessions.swapRemove(i); break; }
         }
@@ -788,6 +801,7 @@ pub const Server = struct {
         for (s.sessions.items, 0..) |ss, idx| {
             if (ss == sess) { _ = s.sessions.swapRemove(idx); break; }
         }
+        if (sess.paste_buf) |b| s.alloc.free(b);
         for (s.clients.items) |cl| {
             if (!attachedTo(cl, sess)) continue;
             s.sendText(cl.fd, .exit, "session killed");
@@ -849,7 +863,8 @@ pub const Server = struct {
             .copy_mode => {
                 if (s.activePane(sess)) |p| {
                     // cursor starts at the pane grid cursor; line ids are absolute
-                    sess.copy = .{ .pane = p.id, .offset = 0, .cursor = initialCopyCursor(p.grid), .anchor = null };
+                    const c0 = initialCopyCursor(p.grid);
+                    sess.copy = .{ .pane = p.id, .offset = 0, .cursor = c0, .want_col = c0.col, .anchor = null };
                     s.sendSnapshot(sess) catch {};
                 }
             },
@@ -869,6 +884,7 @@ pub const Server = struct {
                 } else {
                     cp.cursor.col = @min(g.cols - 1, cp.cursor.col + 1);
                 }
+                cp.want_col = cp.cursor.col;
                 s.sendSnapshot(sess) catch {};
             },
             .copy_up, .copy_down => {
@@ -910,13 +926,14 @@ pub const Server = struct {
                 const hlen: usize = if (g.history) |h| h.len else 0;
                 const top_id = hlen - @min(cp.offset, hlen);
                 switch (act) {
-                    .copy_line_start => cp.cursor.col = 0,
+                    .copy_line_start => { cp.cursor.col = 0; cp.want_col = 0; },
                     .copy_line_end => {
                         cp.cursor.col = 0;
                         var x: usize = 0;
                         while (x < g.cols) : (x += 1) {
                             if (isWordCell(absCell(g, cp.cursor.line, x))) cp.cursor.col = x;
                         }
+                        cp.want_col = cp.cursor.col;
                     },
                     .copy_word_next, .copy_word_prev, .copy_word_end => {
                         const total = totalLines(g);
@@ -961,12 +978,38 @@ pub const Server = struct {
                         if (cp.cursor.line < top_id) cp.offset = @min(cp.offset + (top_id - cp.cursor.line), hlen)
                         else if (cp.cursor.line > top_id + g.rows - 1) cp.offset -|= cp.cursor.line - (top_id + g.rows - 1);
                     },
-                    .copy_top => { cp.cursor.line = top_id; },
-                    .copy_middle => { cp.cursor.line = top_id + g.rows / 2; },
-                    .copy_bottom => { cp.cursor.line = top_id + g.rows - 1; },
+                    .copy_top => { cp.cursor.line = top_id; cp.cursor.col = @min(cp.want_col, if (g.cols > 0) g.cols - 1 else 0); },
+                    .copy_middle => { cp.cursor.line = top_id + g.rows / 2; cp.cursor.col = @min(cp.want_col, if (g.cols > 0) g.cols - 1 else 0); },
+                    .copy_bottom => { cp.cursor.line = top_id + g.rows - 1; cp.cursor.col = @min(cp.want_col, if (g.cols > 0) g.cols - 1 else 0); },
                     else => {},
                 }
+                if (act != .copy_top and act != .copy_middle and act != .copy_bottom) cp.want_col = cp.cursor.col;
                 s.sendSnapshot(sess) catch {};
+            },
+            .copy_prev_prompt, .copy_next_prompt => {
+                const cp = if (sess.copy) |*cp| cp else return;
+                const pane = s.findPane(cp.pane) orelse { sess.copy = null; return; };
+                const g = pane.grid;
+                const marks = g.prompt_marks.items;
+                if (marks.len == 0) return;
+                const cur = cp.cursor.line;
+                var target: ?usize = null;
+                if (act == .copy_prev_prompt) {
+                    var i: usize = marks.len;
+                    while (i > 0) { i -= 1; if (marks[i] < cur) { target = marks[i]; break; } }
+                } else {
+                    for (marks) |m| { if (m > cur) { target = m; break; } }
+                }
+                if (target) |t| {
+                    const hlen: usize = if (g.history) |h| h.len else 0;
+                    const total = hlen + g.rows;
+                    cp.cursor.line = @min(t, if (total > 0) total - 1 else 0);
+                    cp.cursor.col = @min(cp.want_col, if (g.cols > 0) g.cols - 1 else 0);
+                    const top_id = hlen - @min(cp.offset, hlen);
+                    if (cp.cursor.line < top_id) cp.offset = @min(cp.offset + (top_id - cp.cursor.line), hlen)
+                    else if (cp.cursor.line > top_id + g.rows - 1) cp.offset -|= cp.cursor.line - (top_id + g.rows - 1);
+                    s.sendSnapshot(sess) catch {};
+                }
             },
             .copy_page_up, .copy_page_down, .copy_home, .copy_end => {
                 const cp = if (sess.copy) |*cp| cp else return;
@@ -1089,6 +1132,12 @@ pub const Server = struct {
                     if (p.grid.history) |*h| h.clear();
                     if (sess.copy) |cp| { if (cp.pane == p.id) sess.copy = null; }
                     s.sendSnapshot(sess) catch {};
+                }
+            },
+            .paste_buffer => {
+                const buf = sess.paste_buf orelse return;
+                if (s.activePane(sess)) |p| {
+                    if (!p.dead and p.fd >= 0) pty.writeAllRaw(p.fd, buf) catch {};
                 }
             },
             .mark_pane => {
@@ -1342,8 +1391,23 @@ pub const Server = struct {
         const pane = s.findPane(cp.pane) orelse { sess.copy = null; return; };
         const g = pane.grid;
         const off: usize = cp.offset;
-        const rect = selectionRect(g, cp.anchor.?, cp.cursor, off, cp.linewise);
-        const text = vt.selectionText(g, rect.x0, rect.x1, rect.y0, rect.y1, off) catch return;
+        const a = cp.anchor.?;
+        const b = cp.cursor;
+        // order endpoints for linear selection
+        const a_first = (a.line < b.line) or (a.line == b.line and a.col <= b.col);
+        const s0 = if (a_first) a else b;
+        const s1 = if (a_first) b else a;
+        const hlen: usize = if (g.history) |h| h.len else 0;
+        const top_id: usize = hlen - @min(off, hlen);
+        const y0 = s0.line -| top_id;
+        var y1 = s1.line -| top_id;
+        if (y1 >= g.rows) y1 = g.rows - 1;
+        const x0 = @min(if (cp.linewise) 0 else s0.col, if (g.cols > 0) g.cols - 1 else 0);
+        const x1 = @min(if (cp.linewise) (if (g.cols > 0) g.cols - 1 else 0) else s1.col, if (g.cols > 0) g.cols - 1 else 0);
+        const linear = !cp.linewise and !cp.rect;
+        const text = vt.selectionText(g, x0, x1, y0, y1, off, linear) catch return;
+        if (sess.paste_buf) |old| s.alloc.free(old);
+        sess.paste_buf = text;
         for (s.clients.items) |cl| {
             if (!attachedTo(cl, sess)) continue;
             s.sendFrame(cl.fd, .clipboard, text);
@@ -1436,18 +1500,20 @@ pub const Server = struct {
                     }
                 }
                 if (sess.copy == null or sess.copy.?.pane != pane.id) {
-                    sess.copy = .{ .pane = pane.id, .offset = 0, .cursor = pos, .anchor = pos };
+                    sess.copy = .{ .pane = pane.id, .offset = 0, .cursor = pos, .want_col = pos.col, .anchor = pos };
                 } else if (sess.copy) |*cp| {
                     cp.cursor = pos;
                     cp.anchor = pos;
                     cp.linewise = false;
                     cp.wordwise = false;
+                    cp.want_col = pos.col;
                 }
                 if (dbl) {
                     if (sess.copy) |*cp| {
                         const wb = wordBounds(g, cp.offset, pos);
                         cp.anchor = wb.start;
                         cp.cursor = wb.end;
+                        cp.want_col = wb.end.col;
                         cp.wordwise = true;
                         cp.origin_a = wb.start;
                         cp.origin_b = wb.end;
@@ -1456,6 +1522,7 @@ pub const Server = struct {
                     if (sess.copy) |*cp| {
                         cp.anchor = .{ .line = pos.line, .col = 0 };
                         cp.cursor = .{ .line = pos.line, .col = g.cols - 1 };
+                        cp.want_col = cp.cursor.col;
                         cp.linewise = true;
                         cp.wordwise = false;
                     }
@@ -1481,6 +1548,7 @@ pub const Server = struct {
                         } else {
                             cp.cursor = p;
                         }
+                        cp.want_col = cp.cursor.col;
                         try s.sendSnapshot(sess);
                     }
                 }
@@ -1489,7 +1557,8 @@ pub const Server = struct {
                 if (g.alt or g.history == null) return; // no scrollback on the alt screen
                 const up = ev.kind == protocol.MouseKind.wheel_up;
                 if (sess.copy == null or sess.copy.?.pane != pane.id) {
-                    sess.copy = .{ .pane = pane.id, .offset = 0, .cursor = cellPos(g, 0, vp.row, vp.col) };
+                    const p0 = cellPos(g, 0, vp.row, vp.col);
+                    sess.copy = .{ .pane = pane.id, .offset = 0, .cursor = p0, .want_col = p0.col };
                 }
                 if (sess.copy) |*cp| {
                     const hlen: usize = if (g.history) |h| h.len else 0;
@@ -2079,6 +2148,8 @@ pub const Server = struct {
             .search => {
                 if (payload.len < 2) return;
                 const dir = payload[0];
+                const forward = (dir & 1) == 0;
+                const wrap = (dir & 2) != 0;
                 const query = payload[1..];
                 if (query.len == 0) return;
                 if (cl.session_name) |name| {
@@ -2088,13 +2159,18 @@ pub const Server = struct {
                         const g = p.grid;
                         const hlen: usize = if (g.history) |h| h.len else 0;
                         if (sess.copy == null or sess.copy.?.pane != p.id) {
-                            sess.copy = .{ .pane = p.id, .offset = 0, .cursor = initialCopyCursor(g), .anchor = null };
+                            const c0 = initialCopyCursor(g);
+                            sess.copy = .{ .pane = p.id, .offset = 0, .cursor = c0, .want_col = c0.col, .anchor = null };
                         }
                         if (sess.copy) |*cp| {
-                            const start = cp.cursor;
-                            if (searchPane(g, query, start, dir == 0)) |found| {
-                                cp.cursor = found;
-                                cp.anchor = null;
+                            const start = if (forward) cp.cursor else (cp.anchor orelse cp.cursor);
+                            if (searchPane(g, query, start, forward, wrap)) |found| {
+                                var qlen: usize = 0;
+                                var it2: std.unicode.Utf8Iterator = .{ .bytes = query, .i = 0 };
+                                while (it2.nextCodepoint()) |_| qlen += 1;
+                                cp.anchor = found;
+                                cp.cursor = .{ .line = found.line, .col = @min(found.col + qlen -| 1, if (g.cols > 0) g.cols - 1 else 0) };
+                                cp.want_col = cp.cursor.col;
                                 // place line in view
                                 if (found.line < hlen) {
                                     const top = hlen - @min(cp.offset, hlen);

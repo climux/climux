@@ -154,6 +154,7 @@ pub const Grid = struct {
     links: std.ArrayList([]u8) = .empty, // 1-based ids stored in Cell.link (0 = none)
     cur_link: u16 = 0,
     title: []u8 = &.{}, // OSC 0/2
+    prompt_marks: std.ArrayList(usize) = .empty, // OSC 133;A absolute line ids
     modify_other_keys: u8 = 0, // CSI > 4;Ps m
     kitty_kbd_flags: u16 = 0,
     kitty_kbd_stack: [16]u16 = [_]u16{0} ** 16,
@@ -193,6 +194,7 @@ pub const Grid = struct {
         for (g.links.items) |s| g.alloc.free(s);
         g.links.deinit(g.alloc);
         if (g.title.len > 0) g.alloc.free(g.title);
+        g.prompt_marks.deinit(g.alloc);
         if (g.history) |*h| h.deinit();
         g.alloc.destroy(g);
     }
@@ -791,6 +793,15 @@ pub const Grid = struct {
             g.cur_link = @intCast(g.links.items.len);
             return;
         }
+        // OSC 133 shell integration marks (prompt start A recorded as abs line id)
+        if (p.len >= 5 and std.mem.startsWith(u8, p, "133;")) {
+            if (p[4] == 'A') {
+                const hlen: usize = if (g.history) |h| h.len else 0;
+                g.prompt_marks.append(g.alloc, hlen + g.cy) catch {};
+                if (g.prompt_marks.items.len > 128) _ = g.prompt_marks.orderedRemove(0);
+            }
+            return;
+        }
         // OSC 52 clipboard set/query.
         if (p.len > 3 and std.mem.startsWith(u8, p, "52;")) {
             const rest = p[3..];
@@ -985,14 +996,17 @@ pub const Grid = struct {
     }
 };
 
-/// Extract the text of the inclusive cell rect (x0..=x1, y0..=y1) as seen
-/// through the copy-mode viewport (`offset` lines back from the live grid).
+/// Extract selected text as seen through the copy-mode viewport (`offset` lines
+/// back from live). When `linear` is true, selection flows line-to-line
+/// (ax,ay -> bx,by); otherwise it is a rectangular block (x0..x1 per row).
 /// cp==0 cells are skipped; rows are joined with `\n`.
-pub fn selectionText(g: *Grid, x0: usize, x1: usize, y0: usize, y1: usize, offset: usize) ![]u8 {
+pub fn selectionText(g: *Grid, x0: usize, x1: usize, y0: usize, y1: usize, offset: usize, linear: bool) ![]u8 {
     var list = std.ArrayList(u8).empty;
     for (y0..y1 + 1) |y| {
         if (y > y0) try list.append(g.alloc, '\n');
-        for (x0..x1 + 1) |x| {
+        const sx: usize = if (linear and y == y0) x0 else if (linear) 0 else x0;
+        const ex: usize = if (linear and y == y1) x1 else if (linear) (if (g.cols > 0) g.cols - 1 else 0) else x1;
+        for (sx..ex + 1) |x| {
             const cp = g.viewCell(x, y, offset).cp;
             if (cp == 0) continue;
             var buf: [4]u8 = undefined;
@@ -1101,10 +1115,10 @@ test "selectionText extracts inclusive rect, rows joined by newline" {
     var resp = std.ArrayList(u8).empty;
     defer resp.deinit(a);
     try g.feed("ab\r\ncd\r\nef", &resp);
-    const text = try selectionText(g, 0, 1, 0, 1, 0);
+    const text = try selectionText(g, 0, 1, 0, 1, 0, false);
     defer a.free(text);
     try std.testing.expectEqualStrings("ab\ncd", text);
-    const t2 = try selectionText(g, 0, 0, 2, 2, 0);
+    const t2 = try selectionText(g, 0, 0, 2, 2, 0, false);
     defer a.free(t2);
     try std.testing.expectEqualStrings("e", t2);
 }
@@ -1115,9 +1129,21 @@ test "selectionText skips cp 0 cells" {
     defer g.deinit();
     g.cells[0] = .{ .cp = 0 };
     g.cells[1] = .{ .cp = 'x' };
-    const text = try selectionText(g, 0, 1, 0, 0, 0);
+    const text = try selectionText(g, 0, 1, 0, 0, 0, false);
     defer a.free(text);
     try std.testing.expectEqualStrings("x", text);
+}
+
+test "selectionText linear flows across lines" {
+    const a = std.testing.allocator;
+    var g = try Grid.init(a, 4, 2);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("abcd\r\nefgh", &resp);
+    const text = try selectionText(g, 2, 1, 0, 1, 0, true); // from (2,0) to (1,1)
+    defer a.free(text);
+    try std.testing.expectEqualStrings("cd\nef", text);
 }
 
 fn histLine(cp: u21) [2]Cell {

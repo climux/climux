@@ -97,6 +97,9 @@ pub const Action = enum(u8) {
     toggle_monitor_silence = 71,
     join_pane = 72, // payload: [u16 target_window_index LE]
     clear_history = 73,
+    paste_buffer = 74, // paste last yank buffer into active pane
+    copy_prev_prompt = 75,
+    copy_next_prompt = 76,
 };
 
 pub const HelloMode = enum(u8) { attach = 0, command = 1 };

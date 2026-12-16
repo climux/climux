@@ -28,6 +28,8 @@ pub const Config = struct {
     status_left: []const u8 = "", // empty = "[#S] " default
     status_right: []const u8 = "", // empty = show cwd
     status_interval: u16 = 15, // seconds; 0 disables periodic refresh
+    search_wrap: bool = false,
+    copy_command: []const u8 = "",
     binds: [256]?BindAction = [_]?BindAction{null} ** 256, // prefix table
     root_binds: [256]?BindAction = [_]?BindAction{null} ** 256, // root table (-n)
     copy_binds: [256]?BindAction = [_]?BindAction{null} ** 256, // copy-mode table
@@ -116,6 +118,8 @@ const Raw = struct {
     status_left: ?[]const u8 = null,
     status_right: ?[]const u8 = null,
     status_interval: ?[]const u8 = null,
+    search_wrap: ?[]const u8 = null,
+    copy_command: ?[]const u8 = null,
 };
 
 fn parseRaw(out: []const u8) Raw {
@@ -162,6 +166,12 @@ fn parseRaw(out: []const u8) Raw {
         } else if (std.mem.startsWith(u8, line, "status-interval=")) {
             const v = line["status-interval=".len..];
             if (v.len > 0) raw.status_interval = v;
+        } else if (std.mem.startsWith(u8, line, "search-wrap=")) {
+            const v = line["search-wrap=".len..];
+            if (v.len > 0) raw.search_wrap = v;
+        } else if (std.mem.startsWith(u8, line, "copy-command=")) {
+            const v = line["copy-command=".len..];
+            if (v.len > 0) raw.copy_command = v;
         }
     }
     return raw;
@@ -425,6 +435,10 @@ fn applyKv(cfg: *Config, key: []const u8, v: []const u8) void {
         cfg.status_right = v;
     } else if (std.mem.eql(u8, key, "status-interval")) {
         cfg.status_interval = std.fmt.parseInt(u16, v, 10) catch cfg.status_interval;
+    } else if (std.mem.eql(u8, key, "search-wrap")) {
+        cfg.search_wrap = parseBool(v) orelse cfg.search_wrap;
+    } else if (std.mem.eql(u8, key, "copy-command")) {
+        cfg.copy_command = v;
     }
 }
 
@@ -564,6 +578,7 @@ pub fn read(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Enviro
     if (cfg.theme.ptr != def.theme.ptr) cfg.theme = alloc.dupe(u8, cfg.theme) catch def.theme;
     if (cfg.status_left.ptr != def.status_left.ptr) cfg.status_left = alloc.dupe(u8, cfg.status_left) catch def.status_left;
     if (cfg.status_right.ptr != def.status_right.ptr) cfg.status_right = alloc.dupe(u8, cfg.status_right) catch def.status_right;
+    if (cfg.copy_command.ptr != def.copy_command.ptr) cfg.copy_command = alloc.dupe(u8, cfg.copy_command) catch def.copy_command;
     const env_entries = parseEnvEntries(alloc, merged);
     if (env_entries.len > 0) {
         if (cfg.env.len > 0) alloc.free(cfg.env);
@@ -690,6 +705,8 @@ fn knownKey(key: []const u8) bool {
         std.mem.eql(u8, key, "status-left") or
         std.mem.eql(u8, key, "status-right") or
         std.mem.eql(u8, key, "status-interval") or
+        std.mem.eql(u8, key, "search-wrap") or
+        std.mem.eql(u8, key, "copy-command") or
         isBindKey(key) or
         isEnvKey(key);
 }
@@ -719,6 +736,11 @@ fn validValue(key: []const u8, v: []const u8) bool {
         const n = std.fmt.parseInt(u16, v, 10) catch return false;
         return n <= 3600;
     }
+    if (std.mem.eql(u8, key, "search-wrap")) return parseBool(v) != null;
+    if (std.mem.eql(u8, key, "copy-command")) {
+        for (v) |b| if (b < 0x20 or b == 0x7f) return false;
+        return true;
+    }
     if (isBindKey(key)) return parseActionName(v) != null or isNoneAction(v);
     if (isEnvKey(key)) {
         for (v) |b| if (b == 0 or b == '\n' or b == '\r') return false;
@@ -728,7 +750,7 @@ fn validValue(key: []const u8, v: []const u8) bool {
 }
 
 fn unknownKey(key: []const u8) u8 {
-    std.debug.print("climux: config: unknown key '{s}' (known: prefix, shell, mouse, copy-on-select, base-index, ambiguous-width, theme, border-style, pane-border-status, status-position, status-left, status-right, status-interval, bind_<key>, bindn_<key>, bindc_<key>, env_<NAME>)\n", .{key});
+    std.debug.print("climux: config: unknown key '{s}' (known: prefix, shell, mouse, copy-on-select, base-index, ambiguous-width, theme, border-style, pane-border-status, status-position, status-left, status-right, status-interval, search-wrap, copy-command, bind_<key>, bindn_<key>, bindc_<key>, env_<NAME>)\n", .{key});
     return 1;
 }
 
@@ -833,6 +855,10 @@ fn show(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Ma
             try out.writeStreamingAll(io, cfg.status_right);
         } else if (std.mem.eql(u8, k, "status-interval")) {
             try out.writeStreamingAll(io, std.fmt.bufPrint(&nbuf, "{d}", .{cfg.status_interval}) catch "15");
+        } else if (std.mem.eql(u8, k, "search-wrap")) {
+            try out.writeStreamingAll(io, if (cfg.search_wrap) "on" else "off");
+        } else if (std.mem.eql(u8, k, "copy-command")) {
+            try out.writeStreamingAll(io, cfg.copy_command);
         } else if (isBindKey(k)) {
             const table: Table = if (std.mem.startsWith(u8, k, "bindn")) .root else if (std.mem.startsWith(u8, k, "bindc")) .copy_mode else .prefix;
             const bt = bindTableConst(&cfg, table);
@@ -887,6 +913,10 @@ fn show(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Ma
         try out.writeStreamingAll(io, cfg.status_right);
         try out.writeStreamingAll(io, "\nstatus-interval=");
         try out.writeStreamingAll(io, std.fmt.bufPrint(&nbuf, "{d}", .{cfg.status_interval}) catch "15");
+        try out.writeStreamingAll(io, "\nsearch-wrap=");
+        try out.writeStreamingAll(io, if (cfg.search_wrap) "on" else "off");
+        try out.writeStreamingAll(io, "\ncopy-command=");
+        try out.writeStreamingAll(io, cfg.copy_command);
         for (cfg.env) |e| {
             try out.writeStreamingAll(io, "\nenv_");
             try out.writeStreamingAll(io, e.name);
@@ -1507,7 +1537,7 @@ test "runCommand: no path in env: set fails, get/list print defaults" {
     const shell = try captureRun(a, io, &env, &tmp, &.{ "get", "shell" });
     try std.testing.expectEqualStrings("/bin/bash\n", shell);
     const listed = try captureRun(a, io, &env, &tmp, &.{ "list" });
-    try std.testing.expectEqualStrings("prefix=C-a\nshell=/bin/bash\nmouse=on\ncopy-on-select=off\nbase-index=1\nambiguous-width=narrow\ntheme=dark\nstatus-position=bottom\nstatus-left=\nstatus-right=\nstatus-interval=15\n", listed);
+    try std.testing.expectEqualStrings("prefix=C-a\nshell=/bin/bash\nmouse=on\ncopy-on-select=off\nbase-index=1\nambiguous-width=narrow\ntheme=dark\nstatus-position=bottom\nstatus-left=\nstatus-right=\nstatus-interval=15\nsearch-wrap=off\ncopy-command=\n", listed);
 }
 
 test "bind-key command lines and key tables" {

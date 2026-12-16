@@ -59,7 +59,7 @@ fn restoreTermios() void {
         std.posix.tcsetattr(0, .NOW, saved_termios) catch {};
         saved_valid = false;
     }
-    _ = c.write(1, "\x1b[?25h\x1b[0m\r\n", "\x1b[?25h\x1b[0m\r\n".len);
+    _ = c.write(1, "\x1b[0 q\x1b[?25h\x1b[0m\r\n", "\x1b[0 q\x1b[?25h\x1b[0m\r\n".len);
 }
 
 pub fn spawnDetachedServer() void {
@@ -145,8 +145,9 @@ fn clipboardSeq(alloc: std.mem.Allocator, text: []const u8) ![]u8 {
 /// Yank text to the system clipboard: the X/Wayland helpers first (terminals
 /// like st ignore OSC 52 unless configured) and OSC 52 last, so a terminal that
 /// supports it keeps the text after the helper exits.
-fn writeClipboard(io: std.Io, alloc: std.mem.Allocator, text: []const u8) !void {
+fn writeClipboard(io: std.Io, alloc: std.mem.Allocator, text: []const u8, copy_cmd: []const u8) !void {
     copyExternal(io, text);
+    if (copy_cmd.len > 0) copyExternalCmd(io, copy_cmd, text);
     const seq = try clipboardSeq(alloc, text);
     defer alloc.free(seq);
     try pty.writeAllRaw(1, seq);
@@ -177,6 +178,21 @@ fn copyExternal(io: std.Io, text: []const u8) void {
             else => return,
         }
     }
+}
+
+fn copyExternalCmd(io: std.Io, cmd: []const u8, text: []const u8) void {
+    var child = std.process.spawn(io, .{
+        .argv = &.{ "/bin/sh", "-c", cmd },
+        .stdin = .pipe,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    }) catch return;
+    if (child.stdin) |in| {
+        in.writeStreamingAll(io, text) catch {};
+        in.close(io);
+        child.stdin = null;
+    }
+    _ = child.wait(io) catch {};
 }
 
 fn readExternalClipboard(io: std.Io, alloc: std.mem.Allocator) ?[]u8 {
@@ -497,6 +513,8 @@ const CopyInput = struct {
                 'H' => return .copy_top,
                 'M' => return .copy_middle,
                 'L' => return .copy_bottom,
+                'p' => return .copy_prev_prompt,
+                'P' => return .copy_next_prompt,
                 'y', '\r' => return .copy_yank,
                 0x1b => {
                     self.state = .esc;
@@ -693,10 +711,10 @@ fn mouseEvent(raw: u32, x: u32, y: u32, sgr_release: bool) MouseEvent {
     };
 }
 
-fn sendSearch(alloc: std.mem.Allocator, fd: i32, dir: u8, query: []const u8) !void {
+fn sendSearch(alloc: std.mem.Allocator, fd: i32, dir: u8, wrap: bool, query: []const u8) !void {
     var p = std.ArrayList(u8).empty;
     defer p.deinit(alloc);
-    try p.append(alloc, dir);
+    try p.append(alloc, (dir & 1) | (if (wrap) @as(u8, 2) else 0));
     try p.appendSlice(alloc, query);
     try sendFrame(alloc, fd, .search, p.items);
 }
@@ -1316,6 +1334,8 @@ const Client = struct {
     status_left: []const u8 = "",
     status_right: []const u8 = "",
     status_interval: u16 = 15,
+    search_wrap: bool = false,
+    copy_command: []const u8 = "",
     got_snapshot: bool = false,
     early_err: ?[]u8 = null,
     menu: ?Menu = null,
@@ -1456,10 +1476,10 @@ const Client = struct {
     fn cursorSeq(out: *std.ArrayList(u8), alloc: std.mem.Allocator, p: PaneState, yoff: u16) !void {
         if (p.copy_view) |sv| {
             try placeCursorAt(out, alloc, p, sv.cursor_col, sv.cursor_row, yoff);
-            try out.appendSlice(alloc, "\x1b[?25h");
+            try out.appendSlice(alloc, "\x1b[2 q\x1b[?25h"); // steady block in copy mode
         } else if (p.copy_offset == 0) {
             try placeCursorAt(out, alloc, p, p.grid.cx, p.grid.cy, yoff);
-            try out.appendSlice(alloc, "\x1b[?25h");
+            try out.appendSlice(alloc, "\x1b[0 q\x1b[?25h"); // default cursor shape
         }
     }
     fn covered(self: *Client, x: u16, y: u16) bool {
@@ -1974,6 +1994,8 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
     defer if (cfg.mouse) pty.writeAllRaw(1, "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l") catch {};
 
     var cl = Client{ .alloc = alloc, .name = try alloc.dupe(u8, ""), .prefix_byte = cfg.prefix, .mouse = cfg.mouse, .base_index = cfg.base_index, .theme = cfg.theme, .pane_border_status = cfg.pane_border_status, .status_top = cfg.status_position == 1, .status_left = cfg.status_left, .status_right = cfg.status_right, .status_interval = cfg.status_interval, .binds = cfg.binds, .root_binds = cfg.root_binds, .copy_binds = cfg.copy_binds };
+    cl.search_wrap = cfg.search_wrap;
+    cl.copy_command = cfg.copy_command;
     defer {
         for (cl.panes.items) |p| { if (p.title.len > 0) alloc.free(p.title); p.grid.deinit(); }
         cl.panes.deinit(alloc);
@@ -2288,7 +2310,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                         },
                         '\r', '\n' => {
                             if (cl.search_query.items.len > 0) {
-                                sendSearch(alloc, fd, 0, cl.search_query.items) catch {};
+                                sendSearch(alloc, fd, 0, cl.search_wrap, cl.search_query.items) catch {};
                                 cl.copy_mode = true;
                                 cl.copy_input = .{};
                             }
@@ -2402,7 +2424,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                 }
                 if (cl.copy_mode) {
                     if ((byte == 'n' or byte == 'N') and cl.search_query.items.len > 0) {
-                        sendSearch(alloc, fd, if (byte == 'n') 0 else 1, cl.search_query.items) catch {};
+                        sendSearch(alloc, fd, if (byte == 'n') 0 else 1, cl.search_wrap, cl.search_query.items) catch {};
                         continue;
                     }
                     if (cl.copy_binds[byte]) |ba| {
@@ -2493,6 +2515,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                             cl.copy_mode = true;
                             cl.copy_input = .{};
                         },
+                        ']' => try actions.append(alloc, @intFromEnum(protocol.Action.paste_buffer)),
                         '/' => {
                             cl.search_mode = true;
                             cl.drawAll() catch {};
@@ -2605,7 +2628,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                     .exit => {
                         exit_msg = alloc.dupe(u8, payload) catch "";
                     },
-                    .clipboard => writeClipboard(io, alloc, payload) catch {},
+                    .clipboard => writeClipboard(io, alloc, payload, cl.copy_command) catch {},
                     else => {},
                 }
                 if (exit_msg != null) break;

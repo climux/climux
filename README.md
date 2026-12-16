@@ -103,6 +103,8 @@ Two files under `~/.config/climux/` (or `$XDG_CONFIG_HOME/climux/`):
    - `status-left` = literal string (default empty = `[session] `). Tokens: `#S` session, `#W` window name, `#I` window index, `#T` UTC time (HH:MM), `#P` active pane id, `#H` hostname, `#F` pane cwd, `##` literal `#`
    - `status-right` = literal string (default empty = cwd). Same tokens as `status-left`.
    - `status-interval` = seconds `0`-`3600` (default `15`; `0` disables periodic refresh)
+   - `search-wrap` = `on`|`off` (default `off`)
+   - `copy-command` = shell command to pipe yanked text to (default empty; also runs system clipboard helpers/OSC52)
    - `bind_<key>` = `<action>|none` (e.g. `climux config bind x kill-pane`, `climux config unbind x`)
    - `env_<NAME>` = value for newly spawned panes (e.g. `climux config set env_EDITOR nvim`, `config get env_EDITOR`, `config unset env_EDITOR`)
 
@@ -150,6 +152,7 @@ Prefix key: `Ctrl-A` (configurable with `prefix=C-<letter>`).
 | `prefix o` | rotate panes |
 | `prefix q` | display pane numbers (press id to select) |
 | `prefix [` | enter copy mode (scrollback; `q`/Esc exits) |
+| `prefix ]` | paste last yanked buffer into active pane |
 | `prefix /` | search (prompt; Enter finds, `n`/`N` next/prev in copy mode) |
 | `prefix :` | command mode (run a climux command without the `climux` prefix) |
 | `prefix Ctrl-A` | send a literal `Ctrl-A` to the pane |
@@ -173,6 +176,7 @@ active.
 | `0` / `^`, `$` | line start / line end (last non-blank) |
 | `w`, `b`, `e` | next word / previous word / word end |
 | `H`, `M`, `L` | viewport top / middle / bottom |
+| `p`, `P` | previous / next OSC 133 prompt mark |
 | `v` | start, extend or clear a character-wise selection |
 | `V` | start, extend or clear a line-wise selection |
 | `Ctrl-V` | start, extend or clear a rectangle selection |
@@ -183,9 +187,8 @@ A scrollbar is shown on the pane's right edge while scrolled back.
 While scrolled back the view stays anchored as new output arrives; at the
 bottom (offset 0) live output follows again. `y` with no selection just exits.
 Yank sends OSC 52 to the outer terminal and also pipes the text to
-`xclip`, `xsel`, `wl-copy` or `pbcopy` when one is available (st and others
-ignore OSC 52 unless enabled, e.g. `allowwindowops = 1` in st's `config.h`).
-Search: `prefix /` opens a prompt; Enter jumps to a match; in copy mode `n`/`N` repeat next/prev. Literal, case-insensitive.
+`xclip`, `xsel`, `wl-copy` or `pbcopy` when one is available (and to `copy-command` if set). `prefix ]` pastes the last yank buffer.
+Search: `prefix /` opens a prompt; Enter selects a match; in copy mode `n`/`N` repeat next/prev. Literal, case-insensitive (`search-wrap` controls wrap-around).
 
 ### Command mode
 
