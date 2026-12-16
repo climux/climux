@@ -45,15 +45,21 @@ can run zero tests and still succeed.
 ## Usage
 
 ```text
-climux                     create-or-attach session "default"
-climux session new [NAME] [-a|--attach] [-A|--attach-or-create] [-d DIR]  create session
-climux attach [NAME] [-d|--detach-others] [-r|--readonly]  attach session
-climux session list
-climux session kill NAME
-climux server start
-climux server kill
-climux version
-climux help
+Terminal multiplexer
+
+Usage:
+  climux [command]
+
+Commands:
+  session          Manage sessions
+  attach           Attach existing session
+  window           Manage windows
+  pane             Manage panes
+  server           Manage server
+  version          Print version
+
+Flags:
+  -h, --help                  Show help
 ```
 
 - Bare `climux` attaches to `default`, creating it if it does not exist.
@@ -68,6 +74,7 @@ climux help
 - `server start` runs the daemon in the foreground; `server kill` stops it.
 - `version` prints the build version (git tag).
 - Session names are 1–64 printable, non-space bytes.
+- `TARGET` is `session[:win[.pane]]` (window/pane indices are 0-based).
 
 ### Socket
 
