@@ -1417,11 +1417,12 @@ const Client = struct {
                 "";
             const flag: u8 = if (widx < self.win_flags.items.len) self.win_flags.items[widx] else 0;
             const mark: []const u8 = if (flag & protocol.WindowFlags.bell != 0) "!" else if (flag & protocol.WindowFlags.activity != 0) "#" else if (flag & protocol.WindowFlags.silence != 0) "~" else "";
+            const zmark: []const u8 = if (flag & protocol.WindowFlags.zoomed != 0) "Z" else "";
             const wnum = @as(u16, widx) + self.base_index;
             const t = if (wname.len > 0)
-                (std.fmt.bufPrint(&tbuf, " {s}{s} ", .{ wname, mark }) catch " ? ")
+                (std.fmt.bufPrint(&tbuf, " {s}{s}{s} ", .{ wname, mark, zmark }) catch " ? ")
             else
-                (std.fmt.bufPrint(&tbuf, " {d}{s} ", .{ wnum, mark }) catch " ? ");
+                (std.fmt.bufPrint(&tbuf, " {d}{s}{s} ", .{ wnum, mark, zmark }) catch " ? ");
             if (widx == self.win) {
                 try out.appendSlice(self.alloc, "\x1b[0m");
                 try out.appendSlice(self.alloc, t);

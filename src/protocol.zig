@@ -268,6 +268,7 @@ pub const WindowFlags = struct {
     pub const activity: u8 = 1;
     pub const bell: u8 = 2;
     pub const silence: u8 = 4;
+    pub const zoomed: u8 = 8;
 };
 
 pub const Snapshot = struct {

@@ -641,6 +641,7 @@ pub const Server = struct {
             if (w.activity) f |= protocol.WindowFlags.activity;
             if (w.bell) f |= protocol.WindowFlags.bell;
             if (w.silence) f |= protocol.WindowFlags.silence;
+            if (w.zoomed) f |= protocol.WindowFlags.zoomed;
             try wflags.append(s.alloc, f);
         }
         const payload = try protocol.snapshotPayload(s.alloc, .{
