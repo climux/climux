@@ -23,6 +23,7 @@ pub const Config = struct {
     ambiguous_wide: bool = false,
     theme: []const u8 = "dark",
     border_style: u8 = 1,
+    pane_border_status: u8 = 1, // 0 off, 1 top, 2 bottom
     binds: [256]?BindAction = [_]?BindAction{null} ** 256, // prefix table
     root_binds: [256]?BindAction = [_]?BindAction{null} ** 256, // root table (-n)
     copy_binds: [256]?BindAction = [_]?BindAction{null} ** 256, // copy-mode table
@@ -106,6 +107,7 @@ const Raw = struct {
     ambiguous_width: ?[]const u8 = null,
     theme: ?[]const u8 = null,
     border_style: ?[]const u8 = null,
+    pane_border_status: ?[]const u8 = null,
 };
 
 fn parseRaw(out: []const u8) Raw {
@@ -137,6 +139,9 @@ fn parseRaw(out: []const u8) Raw {
         } else if (std.mem.startsWith(u8, line, "border-style=")) {
             const v = line["border-style=".len..];
             if (v.len > 0) raw.border_style = v;
+        } else if (std.mem.startsWith(u8, line, "pane-border-status=")) {
+            const v = line["pane-border-status=".len..];
+            if (v.len > 0) raw.pane_border_status = v;
         }
     }
     return raw;
@@ -148,6 +153,13 @@ fn parseBorderStyle(v: []const u8) ?u8 {
     if (std.mem.eql(u8, v, "heavy")) return 3;
     if (std.mem.eql(u8, v, "none")) return 0;
     if (std.mem.eql(u8, v, "active-only")) return 4;
+    return null;
+}
+
+fn parsePaneBorderStatus(v: []const u8) ?u8 {
+    if (std.mem.eql(u8, v, "off")) return 0;
+    if (std.mem.eql(u8, v, "top")) return 1;
+    if (std.mem.eql(u8, v, "bottom")) return 2;
     return null;
 }
 
@@ -377,6 +389,8 @@ fn applyKv(cfg: *Config, key: []const u8, v: []const u8) void {
         if (validTheme(v)) cfg.theme = v;
     } else if (std.mem.eql(u8, key, "border-style")) {
         cfg.border_style = parseBorderStyle(v) orelse cfg.border_style;
+    } else if (std.mem.eql(u8, key, "pane-border-status")) {
+        cfg.pane_border_status = parsePaneBorderStatus(v) orelse cfg.pane_border_status;
     }
 }
 
@@ -635,6 +649,7 @@ fn knownKey(key: []const u8) bool {
         std.mem.eql(u8, key, "ambiguous-width") or
         std.mem.eql(u8, key, "theme") or
         std.mem.eql(u8, key, "border-style") or
+        std.mem.eql(u8, key, "pane-border-status") or
         isBindKey(key) or
         isEnvKey(key);
 }
@@ -654,6 +669,7 @@ fn validValue(key: []const u8, v: []const u8) bool {
     if (std.mem.eql(u8, key, "ambiguous-width")) return std.mem.eql(u8, v, "wide") or std.mem.eql(u8, v, "narrow");
     if (std.mem.eql(u8, key, "theme")) return validTheme(v);
     if (std.mem.eql(u8, key, "border-style")) return parseBorderStyle(v) != null;
+    if (std.mem.eql(u8, key, "pane-border-status")) return parsePaneBorderStatus(v) != null;
     if (isBindKey(key)) return parseActionName(v) != null or isNoneAction(v);
     if (isEnvKey(key)) {
         for (v) |b| if (b == 0 or b == '\n' or b == '\r') return false;
@@ -663,7 +679,7 @@ fn validValue(key: []const u8, v: []const u8) bool {
 }
 
 fn unknownKey(key: []const u8) u8 {
-    std.debug.print("climux: config: unknown key '{s}' (known: prefix, shell, mouse, copy-on-select, base-index, ambiguous-width, theme, border-style, bind_<key>, bindn_<key>, bindc_<key>, env_<NAME>)\n", .{key});
+    std.debug.print("climux: config: unknown key '{s}' (known: prefix, shell, mouse, copy-on-select, base-index, ambiguous-width, theme, border-style, pane-border-status, bind_<key>, bindn_<key>, bindc_<key>, env_<NAME>)\n", .{key});
     return 1;
 }
 

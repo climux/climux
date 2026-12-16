@@ -43,14 +43,18 @@ const Popup = struct {
 const Window = struct {
     tree: *layout.Node,
     active_pane: u32,
+    last_pane: u32 = 0,
     zoomed: bool = false,
     sync: bool = false,
-    remain_on_exit: bool = false,
+    remain_on_exit: u8 = 0, // 0 off, 1 on, 2 failed
     name: []u8 = &.{},
     manual_name: bool = false,
     activity: bool = false,
     bell: bool = false,
     silence: bool = false,
+    monitor_activity: bool = true,
+    monitor_bell: bool = true,
+    monitor_silence: bool = false,
     last_output: i64 = 0,
     popup: ?Popup = null, // floating/modal pane (display-popup)
     layout_preset: u8 = 0, // for cycle
@@ -73,6 +77,7 @@ const Session = struct {
     name: []u8,
     windows: std.ArrayList(*Window) = .empty,
     active_win: usize = 0,
+    last_win: usize = 0,
     cols: u16 = 80,
     rows: u16 = 24,
     copy: ?Copy = null,
@@ -802,6 +807,7 @@ pub const Server = struct {
                 np.window = win;
                 _ = layout.splitLeaf(win.tree, cur.id, vertical, np.id, s.alloc) catch return;
                 const old = win.active_pane;
+                win.last_pane = old;
                 win.active_pane = np.id;
                 if (old != np.id) { if (s.findPane(old)) |p| s.sendFocus(p, false); s.sendFocus(np, true); }
                 s.relayout(sess) catch {};
@@ -813,6 +819,7 @@ pub const Server = struct {
                 const old = win.active_pane;
                 if (layout.neighbor(placed.items, win.active_pane, dir)) |nid| win.active_pane = nid;
                 if (win.active_pane != old) {
+                    win.last_pane = old;
                     if (s.findPane(old)) |p| s.sendFocus(p, false);
                     if (s.findPane(win.active_pane)) |p| s.sendFocus(p, true);
                 }
@@ -970,6 +977,7 @@ pub const Server = struct {
             },
             .new_window => {
                 const old_pane = s.activePane(sess);
+                sess.last_win = sess.active_win;
                 _ = s.newWindow(sess, sess.cols, sess.rows) catch return;
                 sess.active_win = sess.windows.items.len - 1;
                 if (old_pane) |p| s.sendFocus(p, false);
@@ -1009,6 +1017,7 @@ pub const Server = struct {
             .next_window => {
                 if (sess.windows.items.len > 0) {
                     const old_pane = s.activePane(sess);
+                    sess.last_win = sess.active_win;
                     sess.active_win = (sess.active_win + 1) % sess.windows.items.len;
                     const aw = sess.windows.items[sess.active_win]; aw.activity = false; aw.bell = false; aw.silence = false;
                     if (old_pane) |p| s.sendFocus(p, false);
@@ -1019,6 +1028,7 @@ pub const Server = struct {
             .prev_window => {
                 if (sess.windows.items.len > 0) {
                     const old_pane = s.activePane(sess);
+                    sess.last_win = sess.active_win;
                     sess.active_win = (sess.active_win + sess.windows.items.len - 1) % sess.windows.items.len;
                     const aw = sess.windows.items[sess.active_win]; aw.activity = false; aw.bell = false; aw.silence = false;
                     if (old_pane) |p| s.sendFocus(p, false);
@@ -1031,12 +1041,42 @@ pub const Server = struct {
                 s.sendSnapshot(sess) catch {};
             },
             .toggle_remain_on_exit => {
-                win.remain_on_exit = !win.remain_on_exit;
+                win.remain_on_exit = @intCast((@as(u16, win.remain_on_exit) + 1) % 3); // off->on->failed
+            },
+            .toggle_monitor_activity => {
+                win.monitor_activity = !win.monitor_activity;
+                if (!win.monitor_activity) win.activity = false;
+                s.sendSnapshot(sess) catch {};
+            },
+            .toggle_monitor_bell => {
+                win.monitor_bell = !win.monitor_bell;
+                if (!win.monitor_bell) win.bell = false;
+                s.sendSnapshot(sess) catch {};
+            },
+            .toggle_monitor_silence => {
+                win.monitor_silence = !win.monitor_silence;
+                if (!win.monitor_silence) win.silence = false;
+                s.sendSnapshot(sess) catch {};
             },
             .respawn_pane => {
                 if (s.activePane(sess)) |p| {
                     s.respawnPane(p) catch return;
                     s.relayout(sess) catch {};
+                }
+            },
+            .respawn_window => {
+                var ids = std.ArrayList(u32).empty;
+                layout.collectIds(win.tree, &ids, s.alloc) catch return;
+                for (ids.items) |id| {
+                    if (s.findPane(id)) |p| s.respawnPane(p) catch continue;
+                }
+                s.relayout(sess) catch {};
+            },
+            .clear_history => {
+                if (s.activePane(sess)) |p| {
+                    if (p.grid.history) |*h| h.clear();
+                    if (sess.copy) |cp| { if (cp.pane == p.id) sess.copy = null; }
+                    s.sendSnapshot(sess) catch {};
                 }
             },
             .mark_pane => {
@@ -1144,6 +1184,32 @@ pub const Server = struct {
                 layout.rewriteIds(win.tree, ids.items, &idx);
                 s.relayout(sess) catch {};
             },
+            .last_window => {
+                if (sess.windows.items.len == 0) return;
+                const target = sess.last_win;
+                if (target >= sess.windows.items.len or target == sess.active_win) return;
+                const old_pane = s.activePane(sess);
+                sess.last_win = sess.active_win;
+                sess.active_win = target;
+                const aw = sess.windows.items[sess.active_win]; aw.activity = false; aw.bell = false; aw.silence = false;
+                if (old_pane) |p| s.sendFocus(p, false);
+                if (s.activePane(sess)) |p| s.sendFocus(p, true);
+                s.relayout(sess) catch {};
+            },
+            .last_pane => {
+                const awin = activeWindow(sess) orelse return;
+                const target = awin.last_pane;
+                if (target == 0 or target == awin.active_pane) return;
+                if (s.findPane(target)) |p| {
+                    if (p.window != awin) return;
+                    const old = awin.active_pane;
+                    awin.last_pane = old;
+                    awin.active_pane = target;
+                    if (s.findPane(old)) |op| s.sendFocus(op, false);
+                    s.sendFocus(p, true);
+                    s.relayout(sess) catch {};
+                }
+            },
             .close_popup => {
                 s.closePopup(sess, win);
             },
@@ -1160,6 +1226,7 @@ pub const Server = struct {
             .move_window => {}, // handled in handleFrame (needs payload)
             .select_pane => {}, // handled in handleFrame (needs payload)
             .set_border_style => {}, // handled in handleFrame (payload)
+            .join_pane => {}, // handled in handleFrame (payload)
         }
     }
 
@@ -1196,6 +1263,31 @@ pub const Server = struct {
         win.popup = .{ .pane_id = p.id, .x = x, .y = y, .w = w, .h = h };
         win.active_pane = p.id;
         s.sendSnapshot(sess) catch {};
+    }
+
+    fn joinPaneToWindow(s: *Server, sess: *Session, target_idx: u16) !void {
+        if (target_idx >= sess.windows.items.len) return;
+        const src_win = activeWindow(sess) orelse return;
+        const dst_win = sess.windows.items[target_idx];
+        if (src_win == dst_win) return;
+        const pane = s.activePane(sess) orelse return;
+        var src_ids = std.ArrayList(u32).empty;
+        try layout.collectIds(src_win.tree, &src_ids, s.alloc);
+        if (src_ids.items.len <= 1) return; // keep simple: don't remove last pane/window implicitly
+        // attach to dst first
+        if (!try layout.splitLeaf(dst_win.tree, dst_win.active_pane, true, pane.id, s.alloc)) return;
+        // detach from src
+        const replacement = layout.removeLeaf(src_win.tree, pane.id, src_win.tree) orelse return;
+        src_win.tree = replacement;
+        pane.window = dst_win;
+        var ids2 = std.ArrayList(u32).empty;
+        layout.collectIds(src_win.tree, &ids2, s.alloc) catch {};
+        if (ids2.items.len > 0) src_win.active_pane = ids2.items[0];
+        dst_win.last_pane = dst_win.active_pane;
+        dst_win.active_pane = pane.id;
+        sess.last_win = sess.active_win;
+        sess.active_win = target_idx;
+        try s.relayout(sess);
     }
 
     /// Destroy a popup pane without touching the layout tree.
@@ -1302,6 +1394,7 @@ pub const Server = struct {
 
         if (win.active_pane != pane.id) {
             const old = win.active_pane;
+            win.last_pane = old;
             win.active_pane = pane.id;
             if (s.findPane(old)) |p| s.sendFocus(p, false);
             s.sendFocus(pane, true);
@@ -1488,7 +1581,11 @@ pub const Server = struct {
                         const t = s.resolveTarget(h.name) orelse { s.sendText(cl.fd, .err, "no such target"); cl.close_after = true; return; };
                         const win = t.win orelse { s.sendText(cl.fd, .err, "no such window"); cl.close_after = true; return; };
                         const old_pane = s.activePane(t.sess);
-                        for (t.sess.windows.items, 0..) |w, i| if (w == win) { t.sess.active_win = i; break; };
+                        for (t.sess.windows.items, 0..) |w, i| if (w == win) {
+                            if (i != t.sess.active_win) t.sess.last_win = t.sess.active_win;
+                            t.sess.active_win = i;
+                            break;
+                        };
                         if (old_pane) |p| s.sendFocus(p, false);
                         if (s.activePane(t.sess)) |p| s.sendFocus(p, true);
                         s.sendText(cl.fd, .result, "ok");
@@ -1498,8 +1595,13 @@ pub const Server = struct {
                         const t = s.resolveTarget(h.name) orelse { s.sendText(cl.fd, .err, "no such target"); cl.close_after = true; return; };
                         const p = t.pane orelse { s.sendText(cl.fd, .err, "no such pane"); cl.close_after = true; return; };
                         if (t.win) |win| {
-                            if (win.active_pane != p.id) { if (s.findPane(win.active_pane)) |op| s.sendFocus(op, false); s.sendFocus(p, true); }
-                            win.active_pane = p.id;
+                            if (win.active_pane != p.id) {
+                                const old = win.active_pane;
+                                win.last_pane = old;
+                                if (s.findPane(old)) |op| s.sendFocus(op, false);
+                                s.sendFocus(p, true);
+                                win.active_pane = p.id;
+                            }
                         }
                         s.sendText(cl.fd, .result, "ok");
                         cl.close_after = true;
@@ -1509,6 +1611,7 @@ pub const Server = struct {
                         const old_pane = s.activePane(t.sess);
                         const n = t.sess.windows.items.len;
                         if (n > 0) {
+                            t.sess.last_win = t.sess.active_win;
                             t.sess.active_win = if (h.cmd == .next_window) (t.sess.active_win + 1) % n else (t.sess.active_win + n - 1) % n;
                         }
                         if (old_pane) |p| s.sendFocus(p, false);
@@ -1676,6 +1779,11 @@ pub const Server = struct {
                                     };
                                 }
                             }
+                        } else if (act == .join_pane) {
+                            if (adir.len >= 3) {
+                                const target_idx = std.mem.readInt(u16, adir[1..3], .little);
+                                s.joinPaneToWindow(t.sess, target_idx) catch {};
+                            }
                         } else {
                             s.doAction(t.sess, act);
                         }
@@ -1752,8 +1860,9 @@ pub const Server = struct {
                         if (act == .select_window) {
                             if (payload.len >= 3) {
                                 const idx = std.mem.readInt(u16, payload[1..3], .little);
-                                if (idx < sess.windows.items.len) {
+                                if (idx < sess.windows.items.len and idx != sess.active_win) {
                                     const old_pane = s.activePane(sess);
+                                    sess.last_win = sess.active_win;
                                     sess.active_win = idx;
                                     const aw = sess.windows.items[sess.active_win];
                                     aw.activity = false; aw.bell = false; aw.silence = false;
@@ -1769,6 +1878,7 @@ pub const Server = struct {
                                 if (s.findPane(pane_id)) |p| {
                                     if (p.window == win) {
                                         const old = win.active_pane;
+                                        if (old != pane_id) win.last_pane = old;
                                         win.active_pane = pane_id;
                                         if (old != pane_id) {
                                             if (s.findPane(old)) |op| s.sendFocus(op, false);
@@ -1872,6 +1982,11 @@ pub const Server = struct {
                                     win2.tree = tree;
                                     s.relayout(sess) catch {};
                                 } else |_| {}
+                            }
+                        } else if (act == .join_pane) {
+                            if (payload.len >= 3) {
+                                const target_idx = std.mem.readInt(u16, payload[1..3], .little);
+                                s.joinPaneToWindow(sess, target_idx) catch {};
                             }
                         } else if (act == .display_popup) {
                             const win2 = activeWindow(sess) orelse return;
@@ -2138,7 +2253,13 @@ pub const Server = struct {
             const pid = c.waitpid(-1, &status, c.W.NOHANG);
             if (pid <= 0) break;
             if (s.findPaneByPid(@intCast(pid))) |p| {
-                if (p.window.remain_on_exit and !p.dead) {
+                const should_remain = switch (p.window.remain_on_exit) {
+                    0 => false,
+                    1 => true,
+                    2 => status != 0,
+                    else => false,
+                };
+                if (should_remain and !p.dead) {
                     pty.closeFd(p.fd);
                     p.fd = -1;
                     p.pid = -1;
@@ -2270,9 +2391,9 @@ pub const Server = struct {
                         const sess = p.session;
                         const win = p.window;
                         const is_active_win = (sess.windows.items.len > 0 and sess.windows.items[@min(sess.active_win, sess.windows.items.len - 1)] == win);
-                        if (!is_active_win) win.activity = true;
-                        if (std.mem.indexOfScalar(u8, data, 0x07) != null) win.bell = true;
-                        win.silence = false;
+                        if (!is_active_win and win.monitor_activity) win.activity = true;
+                        if (win.monitor_bell and std.mem.indexOfScalar(u8, data, 0x07) != null) win.bell = true;
+                        if (win.monitor_silence) win.silence = false;
                         var resp = std.ArrayList(u8).empty;
                         const total_before: u64 = if (p.grid.history) |h| h.total else 0;
                         const sync_before = p.grid.sync_update;

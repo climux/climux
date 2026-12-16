@@ -97,7 +97,8 @@ Two files under `~/.config/climux/` (or `$XDG_CONFIG_HOME/climux/`):
    - `base-index` = `0`-`99` (default `1`)
    - `ambiguous-width` = `wide`|`narrow` (default `narrow`)
    - `theme` = `dark`|`light`|`blue`|`green`|`amber`|`cyan`|`mono` (default `dark`)
-   - `border-style` = `single`|`double`|`heavy`|`none` (default `single`)
+   - `border-style` = `single`|`double`|`heavy`|`none`|`active-only` (default `single`)
+   - `pane-border-status` = `off`|`top`|`bottom` (default `top`)
    - `bind_<key>` = `<action>|none` (e.g. `climux config bind x kill-pane`, `climux config unbind x`)
    - `env_<NAME>` = value for newly spawned panes (e.g. `climux config set env_EDITOR nvim`, `config get env_EDITOR`, `config unset env_EDITOR`)
 
@@ -187,11 +188,10 @@ Search: `prefix /` opens a prompt; Enter jumps to a match; in copy mode `n`/`N` 
 `prefix :` opens a `:` prompt on the status row. Type a climux command without
 the leading `climux` and press Enter; Esc cancels.
 
-Examples: `window close`, `window rename job-a`, `window move <session>`, `window sync`,
-`window remain-on-exit`, `pane respawn`, `pane mark`, `pane swap`, `pane break`, `pane rotate`, `pane pipe /tmp/out.log`, `pane pipe off`, `pane resize left 20%`,
-`layout tiled|even-horizontal|even-vertical|main-horizontal|main-vertical|next` (or a layout string like `V500(1,2)`),
-`display-popup`/`popup`, `swap-pane up|down`,
-`session close`, `session rename work`, `config set shell /bin/bash`.
+Examples: `window close|rename|move|sync|remain|last|respawn|monitor|rotate|layout|popup`,
+`pane respawn|mark|swap|swap-marked|break|join|rotate|pipe|resize|zoom|clear|last|select`,
+`session close|rename ...`, `config set shell /bin/bash`.
+Popup/layout examples: `window popup -w 80 -h 20 -x 2 -y 1`, `window layout tiled` (or a layout string like `V500(1,2)`).
 
 ## Mouse
 
@@ -205,7 +205,7 @@ locally instead. Middle-click paste is not implemented. Set `climux config set m
 Status row (tabs): left-press the session name to switch sessions; left-press a
 window tab to activate it; middle-press a window tab to close it; right-press a
 window tab for a Rename/Close menu (Rename opens a status-row prompt); left-press `+`
-to create a window. The active pane's cwd is shown on the right side. Pane borders show pane id/title on the top gap (`*` = active), and floating popup panes render as an overlay.
+to create a window. The active pane's cwd is shown on the right side. Pane borders show pane id/title on the border gap (`*` = active, `pane-border-status` top/bottom/off), and floating popup panes render as an overlay (position/size/border configurable via `window popup`).
 
 ## Pane shell
 

@@ -450,6 +450,98 @@ fn runPopup(ctx: *cli.Context) !u8 {
     try buf.append(a.alloc, style);
     return try client.runAction(a.alloc, a.sock_path, t, buf.items);
 }
+fn runWindowLast(ctx: *cli.Context) !u8 {
+    const a = getApp(ctx);
+    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else "default";
+    const payload = [_]u8{@intFromEnum(protocol.Action.last_window)};
+    return try client.runAction(a.alloc, a.sock_path, t, &payload);
+}
+fn runPaneLast(ctx: *cli.Context) !u8 {
+    const a = getApp(ctx);
+    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else "default";
+    const payload = [_]u8{@intFromEnum(protocol.Action.last_pane)};
+    return try client.runAction(a.alloc, a.sock_path, t, &payload);
+}
+fn runWindowRespawn(ctx: *cli.Context) !u8 {
+    const a = getApp(ctx);
+    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else "default";
+    const payload = [_]u8{@intFromEnum(protocol.Action.respawn_window)};
+    return try client.runAction(a.alloc, a.sock_path, t, &payload);
+}
+fn runWindowMonitor(ctx: *cli.Context) !u8 {
+    const a = getApp(ctx);
+    const kind = if (ctx.positionals.len > 0) ctx.positionals[0] else "activity";
+    const t = if (ctx.positionals.len > 1) ctx.positionals[1] else "default";
+    const act: protocol.Action = if (std.mem.eql(u8, kind, "bell")) .toggle_monitor_bell
+        else if (std.mem.eql(u8, kind, "silence")) .toggle_monitor_silence
+        else .toggle_monitor_activity;
+    const payload = [_]u8{@intFromEnum(act)};
+    return try client.runAction(a.alloc, a.sock_path, t, &payload);
+}
+fn runWindowRemain(ctx: *cli.Context) !u8 {
+    const a = getApp(ctx);
+    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else "default";
+    const payload = [_]u8{@intFromEnum(protocol.Action.toggle_remain_on_exit)};
+    return try client.runAction(a.alloc, a.sock_path, t, &payload);
+}
+fn runWindowSync(ctx: *cli.Context) !u8 {
+    const a = getApp(ctx);
+    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else "default";
+    const payload = [_]u8{@intFromEnum(protocol.Action.toggle_sync)};
+    return try client.runAction(a.alloc, a.sock_path, t, &payload);
+}
+fn runWindowRotate(ctx: *cli.Context) !u8 {
+    const a = getApp(ctx);
+    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else "default";
+    const payload = [_]u8{@intFromEnum(protocol.Action.rotate_panes)};
+    return try client.runAction(a.alloc, a.sock_path, t, &payload);
+}
+fn runPaneZoom(ctx: *cli.Context) !u8 {
+    const a = getApp(ctx);
+    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else "default";
+    const payload = [_]u8{@intFromEnum(protocol.Action.zoom_toggle)};
+    return try client.runAction(a.alloc, a.sock_path, t, &payload);
+}
+fn runPanePipe(ctx: *cli.Context) !u8 {
+    const a = getApp(ctx);
+    const path = if (ctx.positionals.len > 0) ctx.positionals[0] else "off";
+    const t = if (ctx.positionals.len > 1) ctx.positionals[1] else "default";
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(a.alloc);
+    try buf.append(a.alloc, @intFromEnum(protocol.Action.pipe_pane));
+    try buf.appendSlice(a.alloc, path);
+    return try client.runAction(a.alloc, a.sock_path, t, buf.items);
+}
+fn runPaneMark(ctx: *cli.Context) !u8 {
+    const a = getApp(ctx);
+    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else "default";
+    const payload = [_]u8{@intFromEnum(protocol.Action.mark_pane)};
+    return try client.runAction(a.alloc, a.sock_path, t, &payload);
+}
+fn runPaneSwapMarked(ctx: *cli.Context) !u8 {
+    const a = getApp(ctx);
+    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else "default";
+    const payload = [_]u8{@intFromEnum(protocol.Action.swap_marked)};
+    return try client.runAction(a.alloc, a.sock_path, t, &payload);
+}
+fn runPaneJoin(ctx: *cli.Context) !u8 {
+    const a = getApp(ctx);
+    const idx: u16 = if (ctx.positionals.len > 0) (std.fmt.parseInt(u16, ctx.positionals[0], 10) catch 0) else 0;
+    const t = if (ctx.positionals.len > 1) ctx.positionals[1] else "default";
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(a.alloc);
+    try buf.append(a.alloc, @intFromEnum(protocol.Action.join_pane));
+    var b: [2]u8 = undefined;
+    std.mem.writeInt(u16, &b, idx, .little);
+    try buf.appendSlice(a.alloc, &b);
+    return try client.runAction(a.alloc, a.sock_path, t, buf.items);
+}
+fn runPaneClear(ctx: *cli.Context) !u8 {
+    const a = getApp(ctx);
+    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else "default";
+    const payload = [_]u8{@intFromEnum(protocol.Action.clear_history)};
+    return try client.runAction(a.alloc, a.sock_path, t, &payload);
+}
 
 fn unknownSession(cmd: *const cli.Command, name: []const u8) anyerror!u8 {
     std.debug.print("climux: unknown command 'session {s}'\n", .{name});
@@ -553,8 +645,22 @@ const window_select = cli.Command{ .name = "select", .about = "Select window: wi
 const window_rename = cli.Command{ .name = "rename", .about = "Rename window: window rename TARGET NEW-NAME", .run = runWindowRename };
 const window_next = cli.Command{ .name = "next", .about = "Next window: window next [SESSION]", .run = runWindowNext };
 const window_prev = cli.Command{ .name = "prev", .about = "Previous window: window prev [SESSION]", .run = runWindowPrev };
+const window_last = cli.Command{ .name = "last", .about = "Select last window: window last [SESSION]", .run = runWindowLast };
+const window_respawn = cli.Command{ .name = "respawn", .about = "Respawn window panes: window respawn [TARGET]", .run = runWindowRespawn };
+const window_monitor = cli.Command{ .name = "monitor", .about = "Toggle monitor flag: window monitor <activity|bell|silence> [TARGET]", .run = runWindowMonitor };
+const window_remain = cli.Command{ .name = "remain", .about = "Cycle remain-on-exit mode (off/on/failed): window remain [TARGET]", .run = runWindowRemain };
+const window_sync = cli.Command{ .name = "sync", .about = "Toggle synchronize-panes: window sync [TARGET]", .run = runWindowSync };
+const window_rotate = cli.Command{ .name = "rotate", .about = "Rotate panes: window rotate [TARGET]", .run = runWindowRotate };
 const window_layout = cli.Command{ .name = "layout", .about = "Select layout: window layout NAME [TARGET] (tiled|even-h|even-v|main-h|main-v|next|<layout-string>)", .run = runLayout };
 const window_popup = cli.Command{ .name = "popup", .about = "Toggle popup: window popup [-w N] [-h N] [-x N] [-y N] [-t TARGET]", .run = runPopup };
+
+const pane_last = cli.Command{ .name = "last", .about = "Select last pane: pane last [TARGET]", .run = runPaneLast };
+const pane_zoom = cli.Command{ .name = "zoom", .about = "Toggle pane zoom: pane zoom [TARGET]", .run = runPaneZoom };
+const pane_pipe = cli.Command{ .name = "pipe", .about = "Pipe pane output to file: pane pipe <path|off> [TARGET]", .run = runPanePipe };
+const pane_mark = cli.Command{ .name = "mark", .about = "Mark active pane: pane mark [TARGET]", .run = runPaneMark };
+const pane_swap_marked = cli.Command{ .name = "swap-marked", .about = "Swap active pane with marked pane: pane swap-marked [TARGET]", .run = runPaneSwapMarked };
+const pane_join = cli.Command{ .name = "join", .about = "Join active pane to window index: pane join <WIN-INDEX> [TARGET]", .run = runPaneJoin };
+const pane_clear = cli.Command{ .name = "clear", .about = "Clear pane history: pane clear [TARGET]", .run = runPaneClear };
 
 const pane_swap = cli.Command{ .name = "swap", .about = "Swap pane: pane swap [-U|-D] [TARGET]", .run = runPaneSwap };
 const pane_resize = cli.Command{ .name = "resize", .about = "Resize pane: pane resize [-L|-R|-U|-D] [PCT] [TARGET]", .run = runPaneResize };
@@ -568,8 +674,8 @@ const pane_select = cli.Command{ .name = "select", .about = "Select pane: pane s
 const pane_send = cli.Command{ .name = "send", .about = "Send text: pane send TARGET TEXT...", .run = runPaneSend };
 const pane_capture = cli.Command{ .name = "capture", .about = "Capture pane text: pane capture [TARGET]", .run = runPaneCapture };
 
-const window_cmd = cli.Command{ .name = "window", .about = "Manage windows", .run = runWindow, .on_unknown_command = unknownWindow, .commands = &.{ &window_new, &window_list, &window_kill, &window_select, &window_rename, &window_next, &window_prev, &window_layout, &window_popup } };
-const pane_cmd = cli.Command{ .name = "pane", .about = "Manage panes", .run = runPane, .on_unknown_command = unknownPane, .commands = &.{ &pane_list, &pane_kill, &pane_select, &pane_send, &pane_capture, &pane_swap, &pane_resize, &pane_split, &pane_break, &pane_respawn } };
+const window_cmd = cli.Command{ .name = "window", .about = "Manage windows", .run = runWindow, .on_unknown_command = unknownWindow, .commands = &.{ &window_new, &window_list, &window_kill, &window_select, &window_rename, &window_next, &window_prev, &window_last, &window_respawn, &window_monitor, &window_remain, &window_sync, &window_rotate, &window_layout, &window_popup } };
+const pane_cmd = cli.Command{ .name = "pane", .about = "Manage panes", .run = runPane, .on_unknown_command = unknownPane, .commands = &.{ &pane_list, &pane_kill, &pane_select, &pane_send, &pane_capture, &pane_swap, &pane_resize, &pane_split, &pane_break, &pane_respawn, &pane_last, &pane_zoom, &pane_pipe, &pane_mark, &pane_swap_marked, &pane_join, &pane_clear } };
 
 const root = cli.Command{
     .name = "climux",

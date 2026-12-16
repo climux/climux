@@ -89,6 +89,14 @@ pub const Action = enum(u8) {
     copy_bottom = 63,
     copy_toggle_rect = 64,
     set_border_style = 65, // payload: [u8 style] 0=none 1=single 2=double 3=heavy 4=active-only
+    last_window = 66,
+    last_pane = 67,
+    respawn_window = 68,
+    toggle_monitor_activity = 69,
+    toggle_monitor_bell = 70,
+    toggle_monitor_silence = 71,
+    join_pane = 72, // payload: [u16 target_window_index LE]
+    clear_history = 73,
 };
 
 pub const HelloMode = enum(u8) { attach = 0, command = 1 };
