@@ -31,6 +31,7 @@ const Pane = struct {
     rect: layout.Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 }, // last laid-out screen box
     dead: bool = false,
     pipe_fd: i32 = -1,
+    border_style: u8 = 0, // 0 = inherit session
 };
 const Popup = struct {
     pane_id: u32,
@@ -596,7 +597,7 @@ pub const Server = struct {
                     .links = g.links.items,
                     .title = g.title,
                     .floating = false,
-                    .border_style = sess.border_style,
+                    .border_style = if (pane.border_style != 0) pane.border_style else sess.border_style,
                 });
             }
             // floating popup pane rendered on top
@@ -634,7 +635,7 @@ pub const Server = struct {
                         .saved_cx = @intCast(g.saved_cx), .saved_cy = @intCast(g.saved_cy),
                         .alt = g.alt, .pending_wrap = g.pending_wrap, .saved_main = g.saved_main,
                         .copy_view = copy_view, .links = g.links.items,
-                        .title = g.title, .floating = true, .border_style = if (sess.border_style == 0) 2 else sess.border_style,
+                        .title = g.title, .floating = true, .border_style = if (pane.border_style != 0) pane.border_style else if (sess.border_style == 0) 2 else sess.border_style,
                     });
                 }
             }
@@ -1148,7 +1149,7 @@ pub const Server = struct {
             },
             .toggle_popup, .display_popup => {
                 // no-payload toggle/default popup shell
-                if (win.popup != null) s.closePopup(sess, win) else s.openPopup(sess, win, 0, 0);
+                if (win.popup != null) s.closePopup(sess, win) else s.openPopup(sess, win, 0, 0, 0, 0, 0);
             },
             .select_layout => {}, // handled in handleFrame (payload)
             .resize_pane => {}, // handled in handleFrame (needs payload)
@@ -1158,6 +1159,7 @@ pub const Server = struct {
             .pipe_pane => {}, // handled in handleFrame (needs payload)
             .move_window => {}, // handled in handleFrame (needs payload)
             .select_pane => {}, // handled in handleFrame (needs payload)
+            .set_border_style => {}, // handled in handleFrame (payload)
         }
     }
 
@@ -1179,17 +1181,18 @@ pub const Server = struct {
         s.relayout(sess) catch {};
     }
 
-    fn openPopup(s: *Server, sess: *Session, win: *Window, w_req: u16, h_req: u16) void {
+    fn openPopup(s: *Server, sess: *Session, win: *Window, w_req: u16, h_req: u16, x_req: u16, y_req: u16, style: u8) void {
         if (win.popup != null) { s.closePopup(sess, win); return; } // toggle behavior
         const w: u16 = if (w_req > 0) @min(w_req, sess.cols -| 2) else @max(@as(u16, 20), sess.cols * 3 / 4);
         const h: u16 = if (h_req > 0) @min(h_req, sess.rows -| 2) else @max(@as(u16, 6), sess.rows * 2 / 3);
-        const x: u16 = (sess.cols -| w) / 2;
-        const y: u16 = (sess.rows -| h) / 2;
+        const x: u16 = if (x_req > 0) @min(x_req, sess.cols -| w) else (sess.cols -| w) / 2;
+        const y: u16 = if (y_req > 0) @min(y_req, sess.rows -| h) else (sess.rows -| h) / 2;
         const p = s.newPane(sess, win, w, h) catch return;
         p.window = win;
         p.rect = .{ .x = x, .y = y, .w = w, .h = h };
         p.grid.resize(@max(w, 1), @max(h, 1)) catch {};
         pty.setWinsize(p.fd, @max(w, 1), @max(h, 1));
+        if (style != 0) p.border_style = style;
         win.popup = .{ .pane_id = p.id, .x = x, .y = y, .w = w, .h = h };
         win.active_pane = p.id;
         s.sendSnapshot(sess) catch {};
@@ -1619,6 +1622,66 @@ pub const Server = struct {
                         s.sendText(cl.fd, .err, "switch-client: use attach -t or session picker");
                         cl.close_after = true;
                     },
+                    .do_action => {
+                        const t = s.resolveTarget(if (h.name.len > 0) h.name else "default") orelse { s.sendText(cl.fd, .err, "no such session"); cl.close_after = true; return; };
+                        if (h.dir.len == 0) { s.sendText(cl.fd, .err, "missing action"); cl.close_after = true; return; }
+                        const act: protocol.Action = @enumFromInt(h.dir[0]);
+                        const adir = h.dir;
+                        if (act == .resize_pane) {
+                            if (adir.len >= 3) {
+                                const dir = adir[1];
+                                const pct: u16 = @min(@as(u16, adir[2]), 100);
+                                const d: u16 = @max(10, pct * 10);
+                                const win = activeWindow(t.sess) orelse { s.sendText(cl.fd, .err, "no window"); cl.close_after = true; return; };
+                                win.zoomed = false;
+                                if (layout.grow(win.tree, win.active_pane, dir, d)) s.relayout(t.sess) catch {};
+                            }
+                        } else if (act == .select_layout) {
+                            const layout_name = adir[1..];
+                            const win2 = activeWindow(t.sess) orelse { s.sendText(cl.fd, .err, "no window"); cl.close_after = true; return; };
+                            var ids = std.ArrayList(u32).empty;
+                            layout.collectIds(win2.tree, &ids, s.alloc) catch {};
+                            if (ids.items.len > 0) {
+                                if (layout.presetFromName(layout_name)) |preset| {
+                                    win2.tree = layout.buildPreset(s.alloc, preset, ids.items) catch { s.sendText(cl.fd, .err, "layout failed"); cl.close_after = true; return; };
+                                    win2.layout_preset = @intFromEnum(preset);
+                                    s.relayout(t.sess) catch {};
+                                } else if (layout.parseLayoutString(layout_name, s.alloc)) |tree| {
+                                    win2.tree = tree;
+                                    s.relayout(t.sess) catch {};
+                                } else |_| { s.sendText(cl.fd, .err, "bad layout"); cl.close_after = true; return; }
+                            }
+                        } else if (act == .display_popup) {
+                            const win2 = activeWindow(t.sess) orelse { s.sendText(cl.fd, .err, "no window"); cl.close_after = true; return; };
+                            var w: u16 = 0; var hh: u16 = 0; var px: u16 = 0; var py: u16 = 0; var style: u8 = 0;
+                            if (adir.len >= 5) { w = std.mem.readInt(u16, adir[1..3], .little); hh = std.mem.readInt(u16, adir[3..5], .little); }
+                            if (adir.len >= 10) { px = std.mem.readInt(u16, adir[5..7], .little); py = std.mem.readInt(u16, adir[7..9], .little); style = adir[9]; }
+                            s.openPopup(t.sess, win2, w, hh, px, py, style);
+                        } else if (act == .set_border_style) {
+                            if (adir.len >= 2) {
+                                const st = adir[1];
+                                const scope: u8 = if (adir.len >= 3) adir[2] else 0;
+                                if (scope == 1) { if (s.activePane(t.sess)) |p| p.border_style = st; }
+                                else { if (st <= 4) t.sess.border_style = st; }
+                                s.relayout(t.sess) catch {};
+                            }
+                        } else if (act == .select_pane) {
+                            if (adir.len >= 5) {
+                                const pane_id = std.mem.readInt(u32, adir[1..5], .little);
+                                if (activeWindow(t.sess)) |win2| {
+                                    if (s.findPane(pane_id)) |p| if (p.window == win2) {
+                                        const old = win2.active_pane; win2.active_pane = pane_id;
+                                        if (old != pane_id) { if (s.findPane(old)) |op| s.sendFocus(op, false); s.sendFocus(p, true); }
+                                        s.relayout(t.sess) catch {};
+                                    };
+                                }
+                            }
+                        } else {
+                            s.doAction(t.sess, act);
+                        }
+                        s.sendText(cl.fd, .result, "ok");
+                        cl.close_after = true;
+                    },
                     .none => {
                         s.sendText(cl.fd, .err, "no command");
                         cl.close_after = true;
@@ -1814,12 +1877,31 @@ pub const Server = struct {
                             const win2 = activeWindow(sess) orelse return;
                             var w: u16 = 0;
                             var h: u16 = 0;
+                            var px: u16 = 0;
+                            var py: u16 = 0;
+                            var style: u8 = 0;
                             if (payload.len >= 5) {
                                 w = std.mem.readInt(u16, payload[1..3], .little);
                                 h = std.mem.readInt(u16, payload[3..5], .little);
                             }
-                            // cmd bytes after 5 ignored for now (shell popup) - shortcut: command popup not wired
-                            s.openPopup(sess, win2, w, h);
+                            if (payload.len >= 10) {
+                                px = std.mem.readInt(u16, payload[5..7], .little);
+                                py = std.mem.readInt(u16, payload[7..9], .little);
+                                style = payload[9];
+                            }
+                            // cmd bytes after offset 10 ignored (shortcut: command popup not wired)
+                            s.openPopup(sess, win2, w, h, px, py, style);
+                        } else if (act == .set_border_style) {
+                            if (payload.len >= 2) {
+                                const st = payload[1];
+                                const scope: u8 = if (payload.len >= 3) payload[2] else 0; // 0=session 1=pane
+                                if (scope == 1) {
+                                    if (s.activePane(sess)) |p| p.border_style = st;
+                                } else {
+                                    if (st <= 4) sess.border_style = st;
+                                }
+                                s.relayout(sess) catch {};
+                            }
                         } else {
                             s.doAction(sess, act);
                         }

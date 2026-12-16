@@ -355,6 +355,101 @@ fn runPaneCapture(ctx: *cli.Context) !u8 {
     const t = if (ctx.positionals.len > 0) ctx.positionals[0] else "default";
     return try client.runCommand(a.alloc, a.sock_path, .capture_pane, t);
 }
+fn runPaneSwap(ctx: *cli.Context) !u8 {
+    const a = getApp(ctx);
+    var t: []const u8 = "default";
+    var up = false;
+    for (ctx.positionals) |p| {
+        if (std.mem.eql(u8, p, "-U") or std.mem.eql(u8, p, "up")) up = true
+        else if (std.mem.eql(u8, p, "-D") or std.mem.eql(u8, p, "down")) up = false
+        else if (p.len > 0 and p[0] != '-') t = p;
+    }
+    const act: protocol.Action = if (up) .swap_pane_up else .swap_pane_down;
+    const payload = [_]u8{@intFromEnum(act)};
+    return try client.runAction(a.alloc, a.sock_path, t, &payload);
+}
+fn runPaneResize(ctx: *cli.Context) !u8 {
+    const a = getApp(ctx);
+    var t: []const u8 = "default";
+    var dir: u8 = 3;
+    var pct: u8 = 5;
+    var i: usize = 0;
+    const pos = ctx.positionals;
+    while (i < pos.len) : (i += 1) {
+        const p = pos[i];
+        if (std.mem.eql(u8, p, "-L")) dir = 0
+        else if (std.mem.eql(u8, p, "-D")) dir = 1
+        else if (std.mem.eql(u8, p, "-U")) dir = 2
+        else if (std.mem.eql(u8, p, "-R")) dir = 3
+        else if ((std.mem.eql(u8, p, "-t")) and i + 1 < pos.len) { i += 1; t = pos[i]; }
+        else if (p.len > 0 and p[0] != '-') {
+            // could be target or percent
+            if (std.fmt.parseInt(u8, p, 10)) |v| { pct = v; } else |_| { t = p; }
+        }
+    }
+    const payload = [_]u8{ @intFromEnum(protocol.Action.resize_pane), dir, pct };
+    return try client.runAction(a.alloc, a.sock_path, t, &payload);
+}
+fn runPaneSplit(ctx: *cli.Context) !u8 {
+    const a = getApp(ctx);
+    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else "default";
+    var vertical = true;
+    for (ctx.positionals) |p| { if (std.mem.eql(u8, p, "-v")) vertical = false; if (std.mem.eql(u8, p, "-h")) vertical = true; }
+    const payload = [_]u8{@intFromEnum(if (vertical) protocol.Action.split_vertical else protocol.Action.split_horizontal)};
+    return try client.runAction(a.alloc, a.sock_path, t, &payload);
+}
+fn runPaneBreak(ctx: *cli.Context) !u8 {
+    const a = getApp(ctx);
+    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else "default";
+    const payload = [_]u8{@intFromEnum(protocol.Action.break_pane)};
+    return try client.runAction(a.alloc, a.sock_path, t, &payload);
+}
+fn runPaneRespawn(ctx: *cli.Context) !u8 {
+    const a = getApp(ctx);
+    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else "default";
+    const payload = [_]u8{@intFromEnum(protocol.Action.respawn_pane)};
+    return try client.runAction(a.alloc, a.sock_path, t, &payload);
+}
+fn runLayout(ctx: *cli.Context) !u8 {
+    const a = getApp(ctx);
+    const name = if (ctx.positionals.len > 0) ctx.positionals[0] else "tiled";
+    const t = if (ctx.positionals.len > 1) ctx.positionals[1] else "default";
+    if (std.mem.eql(u8, name, "next")) {
+        const payload = [_]u8{@intFromEnum(protocol.Action.layout_next)};
+        return try client.runAction(a.alloc, a.sock_path, t, &payload);
+    }
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(a.alloc);
+    try buf.append(a.alloc, @intFromEnum(protocol.Action.select_layout));
+    try buf.appendSlice(a.alloc, name);
+    return try client.runAction(a.alloc, a.sock_path, t, buf.items);
+}
+fn runPopup(ctx: *cli.Context) !u8 {
+    const a = getApp(ctx);
+    var w: u16 = 0; var h: u16 = 0; var px: u16 = 0; var py: u16 = 0; var style: u8 = 0;
+    var t: []const u8 = "default";
+    var i: usize = 0;
+    const pos = ctx.positionals;
+    while (i < pos.len) : (i += 1) {
+        const p = pos[i];
+        if ((std.mem.eql(u8, p, "-w") or std.mem.eql(u8, p, "-h") or std.mem.eql(u8, p, "-x") or std.mem.eql(u8, p, "-y")) and i + 1 < pos.len) {
+            i += 1;
+            const v = std.fmt.parseInt(u16, pos[i], 10) catch 0;
+            if (std.mem.eql(u8, p, "-w")) w = v else if (std.mem.eql(u8, p, "-h")) h = v else if (std.mem.eql(u8, p, "-x")) px = v else py = v;
+        } else if (std.mem.eql(u8, p, "-t") and i + 1 < pos.len) { i += 1; t = pos[i]; }
+        else if (std.mem.eql(u8, p, "-B")) { style = 2; }
+    }
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(a.alloc);
+    try buf.append(a.alloc, @intFromEnum(protocol.Action.display_popup));
+    var tmp2: [2]u8 = undefined;
+    std.mem.writeInt(u16, &tmp2, w, .little); try buf.appendSlice(a.alloc, &tmp2);
+    std.mem.writeInt(u16, &tmp2, h, .little); try buf.appendSlice(a.alloc, &tmp2);
+    std.mem.writeInt(u16, &tmp2, px, .little); try buf.appendSlice(a.alloc, &tmp2);
+    std.mem.writeInt(u16, &tmp2, py, .little); try buf.appendSlice(a.alloc, &tmp2);
+    try buf.append(a.alloc, style);
+    return try client.runAction(a.alloc, a.sock_path, t, buf.items);
+}
 
 fn unknownSession(cmd: *const cli.Command, name: []const u8) anyerror!u8 {
     std.debug.print("climux: unknown command 'session {s}'\n", .{name});
@@ -458,6 +553,14 @@ const window_select = cli.Command{ .name = "select", .about = "Select window: wi
 const window_rename = cli.Command{ .name = "rename", .about = "Rename window: window rename TARGET NEW-NAME", .run = runWindowRename };
 const window_next = cli.Command{ .name = "next", .about = "Next window: window next [SESSION]", .run = runWindowNext };
 const window_prev = cli.Command{ .name = "prev", .about = "Previous window: window prev [SESSION]", .run = runWindowPrev };
+const window_layout = cli.Command{ .name = "layout", .about = "Select layout: window layout NAME [TARGET] (tiled|even-h|even-v|main-h|main-v|next|<layout-string>)", .run = runLayout };
+const window_popup = cli.Command{ .name = "popup", .about = "Toggle popup: window popup [-w N] [-h N] [-x N] [-y N] [-t TARGET]", .run = runPopup };
+
+const pane_swap = cli.Command{ .name = "swap", .about = "Swap pane: pane swap [-U|-D] [TARGET]", .run = runPaneSwap };
+const pane_resize = cli.Command{ .name = "resize", .about = "Resize pane: pane resize [-L|-R|-U|-D] [PCT] [TARGET]", .run = runPaneResize };
+const pane_split = cli.Command{ .name = "split", .about = "Split pane: pane split [-h|-v] [TARGET]", .run = runPaneSplit };
+const pane_break = cli.Command{ .name = "break", .about = "Break pane to window: pane break [TARGET]", .run = runPaneBreak };
+const pane_respawn = cli.Command{ .name = "respawn", .about = "Respawn pane: pane respawn [TARGET]", .run = runPaneRespawn };
 
 const pane_list = cli.Command{ .name = "list", .about = "List panes: pane list [TARGET]", .run = runPaneList };
 const pane_kill = cli.Command{ .name = "kill", .about = "Kill pane: pane kill TARGET", .run = runPaneKill };
@@ -465,8 +568,8 @@ const pane_select = cli.Command{ .name = "select", .about = "Select pane: pane s
 const pane_send = cli.Command{ .name = "send", .about = "Send text: pane send TARGET TEXT...", .run = runPaneSend };
 const pane_capture = cli.Command{ .name = "capture", .about = "Capture pane text: pane capture [TARGET]", .run = runPaneCapture };
 
-const window_cmd = cli.Command{ .name = "window", .about = "Manage windows", .run = runWindow, .on_unknown_command = unknownWindow, .commands = &.{ &window_new, &window_list, &window_kill, &window_select, &window_rename, &window_next, &window_prev } };
-const pane_cmd = cli.Command{ .name = "pane", .about = "Manage panes", .run = runPane, .on_unknown_command = unknownPane, .commands = &.{ &pane_list, &pane_kill, &pane_select, &pane_send, &pane_capture } };
+const window_cmd = cli.Command{ .name = "window", .about = "Manage windows", .run = runWindow, .on_unknown_command = unknownWindow, .commands = &.{ &window_new, &window_list, &window_kill, &window_select, &window_rename, &window_next, &window_prev, &window_layout, &window_popup } };
+const pane_cmd = cli.Command{ .name = "pane", .about = "Manage panes", .run = runPane, .on_unknown_command = unknownPane, .commands = &.{ &pane_list, &pane_kill, &pane_select, &pane_send, &pane_capture, &pane_swap, &pane_resize, &pane_split, &pane_break, &pane_respawn } };
 
 const root = cli.Command{
     .name = "climux",

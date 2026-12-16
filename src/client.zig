@@ -241,6 +241,10 @@ pub fn runCommandWithDir(alloc: std.mem.Allocator, sock_path: []const u8, cmd: p
     }
 }
 
+pub fn runAction(alloc: std.mem.Allocator, sock_path: []const u8, target: []const u8, action_payload: []const u8) !u8 {
+    return runCommandWithDir(alloc, sock_path, .do_action, target, action_payload);
+}
+
 // ---- rendering ----
 const PaneState = struct {
     id: u32,
@@ -639,6 +643,11 @@ fn sendSearch(alloc: std.mem.Allocator, fd: i32, dir: u8, query: []const u8) !vo
 
 const ExecResult = enum { none, detach };
 
+fn parsePaneId(s: []const u8) ?u32 {
+    const t = if (s.len > 1 and s[0] == '%') s[1..] else s;
+    return std.fmt.parseInt(u32, t, 10) catch null;
+}
+
 fn runSelf(alloc: std.mem.Allocator, io: std.Io, argv: []const []const u8) void {
     var exe_buf: [256]u8 = undefined;
     const exe = pty.selfExePath(&exe_buf) orelse return;
@@ -830,14 +839,143 @@ fn execCommandLine(alloc: std.mem.Allocator, cl: *Client, io: std.Io, fd: i32, s
         return .none;
     }
     if (std.mem.eql(u8, t[0], "display-popup") or std.mem.eql(u8, t[0], "popup")) {
-        const one = [_]u8{@intFromEnum(protocol.Action.toggle_popup)};
-        sendFrame(alloc, fd, .action, &one) catch {};
+        var w: u16 = 0;
+        var h: u16 = 0;
+        var px: u16 = 0;
+        var py: u16 = 0;
+        var style: u8 = 0;
+        var pi: usize = 1;
+        while (pi < t.len) : (pi += 1) {
+            const a = t[pi];
+            if ((std.mem.eql(u8, a, "-w") or std.mem.eql(u8, a, "-h") or std.mem.eql(u8, a, "-x") or std.mem.eql(u8, a, "-y")) and pi + 1 < t.len) {
+                pi += 1;
+                const v = std.fmt.parseInt(u16, t[pi], 10) catch 0;
+                if (std.mem.eql(u8, a, "-w")) w = v else if (std.mem.eql(u8, a, "-h")) h = v else if (std.mem.eql(u8, a, "-x")) px = v else py = v;
+            } else if (std.mem.eql(u8, a, "-B")) {
+                style = 2; // double border
+            } else if (std.mem.eql(u8, a, "-s") and pi + 1 < t.len) {
+                pi += 1;
+                const v = t[pi];
+                style = if (std.mem.eql(u8, v, "double")) 2 else if (std.mem.eql(u8, v, "heavy")) 3 else if (std.mem.eql(u8, v, "none")) 0 else 1;
+            }
+        }
+        if (w == 0 and h == 0 and px == 0 and py == 0 and style == 0) {
+            const one = [_]u8{@intFromEnum(protocol.Action.toggle_popup)};
+            sendFrame(alloc, fd, .action, &one) catch {};
+        } else {
+            var buf = std.ArrayList(u8).empty;
+            defer buf.deinit(alloc);
+            buf.append(alloc, @intFromEnum(protocol.Action.display_popup)) catch return .none;
+            var tmp2: [2]u8 = undefined;
+            std.mem.writeInt(u16, &tmp2, w, .little); buf.appendSlice(alloc, &tmp2) catch return .none;
+            std.mem.writeInt(u16, &tmp2, h, .little); buf.appendSlice(alloc, &tmp2) catch return .none;
+            std.mem.writeInt(u16, &tmp2, px, .little); buf.appendSlice(alloc, &tmp2) catch return .none;
+            std.mem.writeInt(u16, &tmp2, py, .little); buf.appendSlice(alloc, &tmp2) catch return .none;
+            buf.append(alloc, style) catch return .none;
+            sendFrame(alloc, fd, .action, buf.items) catch {};
+        }
         return .none;
     }
     if (std.mem.eql(u8, t[0], "swap-pane")) {
         const act: protocol.Action = if (t.len >= 2 and (std.mem.eql(u8, t[1], "-U") or std.mem.eql(u8, t[1], "up"))) .swap_pane_up else .swap_pane_down;
         const one = [_]u8{@intFromEnum(act)};
         sendFrame(alloc, fd, .action, &one) catch {};
+        return .none;
+    }
+    if (std.mem.eql(u8, t[0], "resize-pane")) {
+        var dir: u8 = 3; // right
+        var pct: u8 = 5;
+        var ri: usize = 1;
+        while (ri < t.len) : (ri += 1) {
+            const a = t[ri];
+            if (std.mem.eql(u8, a, "-L")) dir = 0
+            else if (std.mem.eql(u8, a, "-D")) dir = 1
+            else if (std.mem.eql(u8, a, "-U")) dir = 2
+            else if (std.mem.eql(u8, a, "-R")) dir = 3
+            else if ((std.mem.eql(u8, a, "-x") or std.mem.eql(u8, a, "-y")) and ri + 1 < t.len) {
+                ri += 1;
+                pct = std.fmt.parseInt(u8, t[ri], 10) catch pct;
+            } else if (a.len > 0 and a[0] != '-') {
+                pct = std.fmt.parseInt(u8, a, 10) catch pct;
+            }
+        }
+        var buf = std.ArrayList(u8).empty;
+        defer buf.deinit(alloc);
+        buf.append(alloc, @intFromEnum(protocol.Action.resize_pane)) catch return .none;
+        buf.append(alloc, dir) catch return .none;
+        buf.append(alloc, pct) catch return .none;
+        sendFrame(alloc, fd, .action, buf.items) catch {};
+        return .none;
+    }
+    if (std.mem.eql(u8, t[0], "split-window")) {
+        var vertical = true;
+        for (t[1..]) |a| { if (std.mem.eql(u8, a, "-v")) vertical = false; if (std.mem.eql(u8, a, "-h")) vertical = true; }
+        const one = [_]u8{@intFromEnum(if (vertical) protocol.Action.split_vertical else protocol.Action.split_horizontal)};
+        sendFrame(alloc, fd, .action, &one) catch {};
+        return .none;
+    }
+    if (std.mem.eql(u8, t[0], "break-pane")) {
+        const one = [_]u8{@intFromEnum(protocol.Action.break_pane)};
+        sendFrame(alloc, fd, .action, &one) catch {};
+        return .none;
+    }
+    if (std.mem.eql(u8, t[0], "respawn-pane")) {
+        const one = [_]u8{@intFromEnum(protocol.Action.respawn_pane)};
+        sendFrame(alloc, fd, .action, &one) catch {};
+        return .none;
+    }
+    if (std.mem.eql(u8, t[0], "next-layout")) {
+        const one = [_]u8{@intFromEnum(protocol.Action.layout_next)};
+        sendFrame(alloc, fd, .action, &one) catch {};
+        return .none;
+    }
+    if (std.mem.eql(u8, t[0], "rotate-window")) {
+        const one = [_]u8{@intFromEnum(protocol.Action.rotate_panes)};
+        sendFrame(alloc, fd, .action, &one) catch {};
+        return .none;
+    }
+    if (std.mem.eql(u8, t[0], "select-pane")) {
+        // -t %.id or -t id
+        var id: ?u32 = null;
+        var si: usize = 1;
+        while (si < t.len) : (si += 1) {
+            if (std.mem.eql(u8, t[si], "-t") and si + 1 < t.len) { si += 1; id = parsePaneId(t[si]); }
+            else if (t[si].len > 0 and t[si][0] != '-') id = parsePaneId(t[si]);
+        }
+        if (id) |pid| {
+            var buf = std.ArrayList(u8).empty;
+            defer buf.deinit(alloc);
+            buf.append(alloc, @intFromEnum(protocol.Action.select_pane)) catch return .none;
+            var b: [4]u8 = undefined;
+            std.mem.writeInt(u32, &b, pid, .little);
+            buf.appendSlice(alloc, &b) catch return .none;
+            sendFrame(alloc, fd, .action, buf.items) catch {};
+        }
+        return .none;
+    }
+    if (std.mem.eql(u8, t[0], "kill-pane")) {
+        const one = [_]u8{@intFromEnum(protocol.Action.kill_pane)};
+        sendFrame(alloc, fd, .action, &one) catch {};
+        return .none;
+    }
+    if (std.mem.eql(u8, t[0], "kill-window")) {
+        const one = [_]u8{@intFromEnum(protocol.Action.kill_window)};
+        sendFrame(alloc, fd, .action, &one) catch {};
+        return .none;
+    }
+    if (std.mem.eql(u8, t[0], "set-option") or std.mem.eql(u8, t[0], "set")) {
+        // minimal: pane-border-style / border-style
+        var key: []const u8 = "";
+        var val: []const u8 = "";
+        for (t[1..]) |a| { if (a.len > 0 and a[0] != '-') { if (key.len == 0) key = a else val = a; } }
+        if (std.mem.eql(u8, key, "pane-border-style") or std.mem.eql(u8, key, "border-style")) {
+            const st: u8 = if (std.mem.eql(u8, val, "none")) 0 else if (std.mem.eql(u8, val, "double")) 2 else if (std.mem.eql(u8, val, "heavy")) 3 else if (std.mem.eql(u8, val, "active-only")) 4 else 1;
+            var buf = [_]u8{ @intFromEnum(protocol.Action.set_border_style), st, 0 };
+            sendFrame(alloc, fd, .action, &buf) catch {};
+            return .none;
+        }
+        // fall through to config for other options
+        runSelf(alloc, io, t);
         return .none;
     }
 
@@ -1335,7 +1473,9 @@ const Client = struct {
                     if ((near_x and in_y) or (near_y and in_x)) { style = p.border_style; if (p.active) break; }
                 }
                 if (style == 0) continue;
-                const bc = bchars(style);
+                if (style == 4 and !self.adjacentToActive(x, y)) continue;
+                const draw_style: u8 = if (style == 4) 1 else style;
+                const bc = bchars(draw_style);
                 if (l and r and u and d) ch = bc.x else if (l and r) ch = bc.v else if (u and d) ch = bc.h else continue;
                 const s = std.fmt.bufPrint(&tmp, "\x1b[{d};{d}H", .{ y + 1, x + 1 }) catch continue;
                 try out.appendSlice(self.alloc, s);

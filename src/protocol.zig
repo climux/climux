@@ -76,7 +76,7 @@ pub const Action = enum(u8) {
     swap_pane_up = 50,
     swap_pane_down = 51,
     select_layout = 52, // payload: preset name or layout string
-    display_popup = 53, // payload: [w u16][h u16][cmd bytes] (empty cmd = shell)
+    display_popup = 53, // payload: [w u16][h u16][x u16][y u16][style u8][cmd bytes]
     close_popup = 54,
     toggle_popup = 55,
     copy_line_start = 56,
@@ -88,6 +88,7 @@ pub const Action = enum(u8) {
     copy_middle = 62,
     copy_bottom = 63,
     copy_toggle_rect = 64,
+    set_border_style = 65, // payload: [u8 style] 0=none 1=single 2=double 3=heavy 4=active-only
 };
 
 pub const HelloMode = enum(u8) { attach = 0, command = 1 };
@@ -113,6 +114,7 @@ pub const CmdKind = enum(u8) {
     next_window = 18,
     prev_window = 19,
     switch_client = 20,
+    do_action = 21, // name=target session, dir=action payload bytes
 };
 
 /// Semantic mouse event carried by Tag.mouse:

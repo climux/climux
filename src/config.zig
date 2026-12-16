@@ -147,6 +147,7 @@ fn parseBorderStyle(v: []const u8) ?u8 {
     if (std.mem.eql(u8, v, "double")) return 2;
     if (std.mem.eql(u8, v, "heavy")) return 3;
     if (std.mem.eql(u8, v, "none")) return 0;
+    if (std.mem.eql(u8, v, "active-only")) return 4;
     return null;
 }
 
