@@ -122,14 +122,39 @@ pub fn envGet(name: [:0]const u8) ?[]const u8 {
 }
 
 pub fn socketPath(alloc: std.mem.Allocator) ![]u8 {
-    if (envGet("CLIMUX_SOCKET")) |p| {
+    return socketPathNamed(alloc, null, null);
+}
+
+/// Resolve socket path. `socket_path` (-S) wins as a full path; `socket_name` (-L)
+/// selects `<runtime>/climux-<name>-<uid>.sock`; then CLIMUX_SOCKET; then default.
+pub fn socketPathNamed(alloc: std.mem.Allocator, socket_name: ?[]const u8, socket_path: ?[]const u8) ![]u8 {
+    if (socket_path) |p| {
         if (p.len > 0) return alloc.dupe(u8, p);
     }
     const uid = getuid();
+    if (socket_name) |name| {
+        if (name.len > 0 and validSocketName(name)) {
+            if (envGet("XDG_RUNTIME_DIR")) |d| {
+                if (d.len > 0) return std.fmt.allocPrint(alloc, "{s}/climux-{s}-{d}.sock", .{ d, name, uid });
+            }
+            return std.fmt.allocPrint(alloc, "/tmp/climux-{s}-{d}.sock", .{ name, uid });
+        }
+    }
+    if (envGet("CLIMUX_SOCKET")) |p| {
+        if (p.len > 0) return alloc.dupe(u8, p);
+    }
     if (envGet("XDG_RUNTIME_DIR")) |d| {
         if (d.len > 0) return std.fmt.allocPrint(alloc, "{s}/climux-{d}.sock", .{ d, uid });
     }
     return std.fmt.allocPrint(alloc, "/tmp/climux-{d}.sock", .{uid});
+}
+
+pub fn validSocketName(name: []const u8) bool {
+    if (name.len == 0 or name.len > 64) return false;
+    for (name) |b| {
+        if (b == '/' or b == 0 or b < 0x21 or b == 0x7f) return false;
+    }
+    return true;
 }
 
 fn sockaddr(path: []const u8) std.posix.sockaddr.un {
@@ -369,4 +394,12 @@ test "phase0 probe: poll listener+pty master, marker, winsize round-trip" {
     }
     try std.testing.expect(seen_listener);
     try std.testing.expect(seen_marker);
+}
+
+test "validSocketName" {
+    try std.testing.expect(validSocketName("mysock"));
+    try std.testing.expect(validSocketName("a-b_c.1"));
+    try std.testing.expect(!validSocketName(""));
+    try std.testing.expect(!validSocketName("has/slash"));
+    try std.testing.expect(!validSocketName("has space"));
 }

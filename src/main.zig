@@ -27,9 +27,45 @@ pub fn main(init: std.process.Init) void {
     const alloc = init.gpa;
     var it = std.process.Args.Iterator.init(init.minimal.args);
     _ = it.next() orelse "climux";
+    var raw = std.ArrayList([]const u8).empty;
+    defer raw.deinit(alloc);
+    while (it.next()) |a| raw.append(alloc, a) catch oom();
+
+    // Global socket options (-L name, -S path) before command; tmux-style.
+    var socket_name: ?[]const u8 = null;
+    var socket_path_opt: ?[]const u8 = null;
     var args = std.ArrayList([]const u8).empty;
     defer args.deinit(alloc);
-    while (it.next()) |a| args.append(alloc, a) catch oom();
+    {
+        var i: usize = 0;
+        while (i < raw.items.len) {
+            const a = raw.items[i];
+            if (std.mem.eql(u8, a, "-L")) {
+                if (i + 1 >= raw.items.len) {
+                    std.debug.print("climux: -L needs a socket name\n", .{});
+                    std.process.exit(1);
+                }
+                socket_name = raw.items[i + 1];
+                if (!pty.validSocketName(socket_name.?)) {
+                    std.debug.print("climux: bad socket name\n", .{});
+                    std.process.exit(1);
+                }
+                i += 2;
+                continue;
+            }
+            if (std.mem.eql(u8, a, "-S")) {
+                if (i + 1 >= raw.items.len) {
+                    std.debug.print("climux: -S needs a socket path\n", .{});
+                    std.process.exit(1);
+                }
+                socket_path_opt = raw.items[i + 1];
+                i += 2;
+                continue;
+            }
+            args.append(alloc, a) catch oom();
+            i += 1;
+        }
+    }
     // workaround: climux/args recognizes "help" positional but not -h/--help as help-request.
     for (args.items) |*a| {
         if (std.mem.eql(u8, a.*, "-h") or std.mem.eql(u8, a.*, "--help")) a.* = "help";
@@ -66,7 +102,7 @@ pub fn main(init: std.process.Init) void {
         const arena_alloc = init.arena.allocator();
         const file_cfg = config.read(arena_alloc, init.io, init.environ_map); // values only, no hook
         const shell = if (!std.mem.eql(u8, file_cfg.shell, "/bin/bash")) file_cfg.shell else shellFromEnv(init.environ_map);
-        const sock = pty.socketPath(arena_alloc) catch |e| die(e);
+        const sock = pty.socketPathNamed(arena_alloc, socket_name, socket_path_opt) catch |e| die(e);
         const state_path = (state_mod.path(arena_alloc, init.environ_map) catch |e| die(e)) orelse "";
         var extra_env = std.ArrayList(pty.EnvEntry).empty;
         for (file_cfg.env) |e| extra_env.append(arena_alloc, .{ .name = e.name, .value = e.value }) catch oom();
@@ -80,7 +116,7 @@ pub fn main(init: std.process.Init) void {
         break :blk false;
     };
 
-    const sock_path = if (wants_help) "" else pty.socketPath(alloc) catch |e| die(e);
+    const sock_path = if (wants_help) "" else pty.socketPathNamed(alloc, socket_name, socket_path_opt) catch |e| die(e);
     defer if (!wants_help) alloc.free(sock_path);
     var cfg: config.Config = .{};
     if (!wants_help) {

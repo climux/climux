@@ -272,6 +272,22 @@ fn freeSnapshot(alloc: std.mem.Allocator, s: protocol.Snapshot) void {
     if (s.links.len > 0) alloc.free(s.links);
 }
 
+fn statusSgr(theme: []const u8) []const u8 {
+    if (std.mem.eql(u8, theme, "light")) return "\x1b[0;30;47m";
+    if (std.mem.eql(u8, theme, "blue")) return "\x1b[0;97;44m";
+    if (std.mem.eql(u8, theme, "green")) return "\x1b[0;30;42m";
+    if (std.mem.eql(u8, theme, "amber")) return "\x1b[0;30;43m";
+    return "\x1b[0;7m"; // dark/mono/default
+}
+fn borderAccent(theme: []const u8, active: bool) []const u8 {
+    if (!active) return "\x1b[0;90m";
+    if (std.mem.eql(u8, theme, "blue")) return "\x1b[0;34m";
+    if (std.mem.eql(u8, theme, "green")) return "\x1b[0;32m";
+    if (std.mem.eql(u8, theme, "amber")) return "\x1b[0;33m";
+    if (std.mem.eql(u8, theme, "mono")) return "\x1b[0;37m";
+    return "\x1b[0;35m";
+}
+
 fn sgrFor(out: *std.ArrayList(u8), alloc: std.mem.Allocator, cell: vt.Cell, last: *?vt.Cell) !void {
     if (last.*) |l| {
         if (l.fg == cell.fg and l.bg == cell.bg and l.ul == cell.ul and l.attrs == cell.attrs) return;
@@ -1134,7 +1150,7 @@ const Client = struct {
     copy_input: CopyInput = .{},
     motion_on: bool = false, // outer terminal any-motion (1003) reporting state
     mouse: bool = true,
-    theme_light: bool = false,
+    theme: []const u8 = "dark",
     got_snapshot: bool = false,
     early_err: ?[]u8 = null,
     menu: ?Menu = null,
@@ -1321,7 +1337,7 @@ const Client = struct {
                 if (l and r and u and d) ch = bc.x else if (l and r) ch = bc.v else if (u and d) ch = bc.h else continue;
                 const s = std.fmt.bufPrint(&tmp, "\x1b[{d};{d}H", .{ y + 1, x + 1 }) catch continue;
                 try out.appendSlice(self.alloc, s);
-                try out.appendSlice(self.alloc, if (self.adjacentToActive(x, y)) "\x1b[0;32m" else "\x1b[0;90m");
+                try out.appendSlice(self.alloc, borderAccent(self.theme, self.adjacentToActive(x, y)));
                 try out.appendSlice(self.alloc, ch.?);
             }
         }
@@ -1361,27 +1377,30 @@ const Client = struct {
             // top/bottom
             var x: u16 = p.x;
             while (x < p.x + p.w and x < self.cols) : (x += 1) {
-                if (p.y > 0) draw(&out, self.alloc, top, x, if (p.active) "\x1b[0;35m" else "\x1b[0;90m", bc.h);
-                if (bot < self.rows) draw(&out, self.alloc, bot, x, if (p.active) "\x1b[0;35m" else "\x1b[0;90m", bc.h);
+                const bstyle = borderAccent(self.theme, p.active);
+                if (p.y > 0) draw(&out, self.alloc, top, x, bstyle, bc.h);
+                if (bot < self.rows) draw(&out, self.alloc, bot, x, bstyle, bc.h);
             }
             // sides
             var yy2: u16 = p.y;
             while (yy2 < p.y + p.h and yy2 < self.rows) : (yy2 += 1) {
-                if (p.x > 0) draw(&out, self.alloc, yy2, left, if (p.active) "\x1b[0;35m" else "\x1b[0;90m", bc.v);
-                if (right < self.cols) draw(&out, self.alloc, yy2, right, if (p.active) "\x1b[0;35m" else "\x1b[0;90m", bc.v);
+                const bstyle2 = borderAccent(self.theme, p.active);
+                if (p.x > 0) draw(&out, self.alloc, yy2, left, bstyle2, bc.v);
+                if (right < self.cols) draw(&out, self.alloc, yy2, right, bstyle2, bc.v);
             }
             // corners
-            if (p.y > 0 and p.x > 0) draw(&out, self.alloc, top, left, "\x1b[0;35m", "┌");
-            if (p.y > 0 and right < self.cols) draw(&out, self.alloc, top, right, "\x1b[0;35m", "┐");
-            if (bot < self.rows and p.x > 0) draw(&out, self.alloc, bot, left, "\x1b[0;35m", "└");
-            if (bot < self.rows and right < self.cols) draw(&out, self.alloc, bot, right, "\x1b[0;35m", "┘");
+            const cstyle = borderAccent(self.theme, true);
+            if (p.y > 0 and p.x > 0) draw(&out, self.alloc, top, left, cstyle, "┌");
+            if (p.y > 0 and right < self.cols) draw(&out, self.alloc, top, right, cstyle, "┐");
+            if (bot < self.rows and p.x > 0) draw(&out, self.alloc, bot, left, cstyle, "└");
+            if (bot < self.rows and right < self.cols) draw(&out, self.alloc, bot, right, cstyle, "┘");
             // title
             var tbuf2: [64]u8 = undefined;
             const t = if (p.title.len > 0) p.title else "popup";
             const label2 = std.fmt.bufPrint(&tbuf2, " {s} ", .{t}) catch " popup ";
             var ti: usize = 0;
             while (ti < label2.len and p.x + @as(u16, @intCast(ti)) < p.x + p.w) : (ti += 1) {
-                if (p.y > 0) draw(&out, self.alloc, top, p.x + @as(u16, @intCast(ti)), "\x1b[0;1;35m", label2[ti .. ti + 1]);
+                if (p.y > 0) draw(&out, self.alloc, top, p.x + @as(u16, @intCast(ti)), cstyle, label2[ti .. ti + 1]);
             }
         }
         // scrollbar (copy-mode / scrolled viewport)
@@ -1399,7 +1418,7 @@ const Client = struct {
         }
         // status row
         const srow = self.rows + 1;
-        const st = if (self.theme_light) "\x1b[0;30;47m" else "\x1b[0;7m";
+        const st = statusSgr(self.theme);
         const s = std.fmt.bufPrint(&tmp, "\x1b[{d};1H{s}", .{ srow, st }) catch "";
         try out.appendSlice(self.alloc, s);
         var line: [512]u8 = undefined;
@@ -1460,7 +1479,7 @@ const Client = struct {
         }
         try out.appendSlice(self.alloc, "\x1b[0m");
         if (self.search_mode) {
-            const stp = if (self.theme_light) "\x1b[0;30;47m" else "\x1b[0;7m";
+            const stp = statusSgr(self.theme);
             const sr = std.fmt.bufPrint(&tmp, "\x1b[{d};1H{s}/", .{ srow, stp }) catch "";
             try out.appendSlice(self.alloc, sr);
             try out.appendSlice(self.alloc, self.search_query.items);
@@ -1468,7 +1487,7 @@ const Client = struct {
             if (used < self.cols) for (used..self.cols) |_| try out.append(self.alloc, ' ');
             try out.appendSlice(self.alloc, "\x1b[0m");
         } else if (self.rename_mode) {
-            const stp = if (self.theme_light) "\x1b[0;30;47m" else "\x1b[0;7m";
+            const stp = statusSgr(self.theme);
             const sr = std.fmt.bufPrint(&tmp, "\x1b[{d};1H{s}rename: ", .{ srow, stp }) catch "";
             try out.appendSlice(self.alloc, sr);
             try out.appendSlice(self.alloc, self.rename_query.items);
@@ -1476,7 +1495,7 @@ const Client = struct {
             if (used < self.cols) for (used..self.cols) |_| try out.append(self.alloc, ' ');
             try out.appendSlice(self.alloc, "\x1b[0m");
         } else if (self.command_mode) {
-            const stp = if (self.theme_light) "\x1b[0;30;47m" else "\x1b[0;7m";
+            const stp = statusSgr(self.theme);
             const sr = std.fmt.bufPrint(&tmp, "\x1b[{d};1H{s}:", .{ srow, stp }) catch "";
             try out.appendSlice(self.alloc, sr);
             try out.appendSlice(self.alloc, self.command_query.items);
@@ -1484,7 +1503,7 @@ const Client = struct {
             if (used < self.cols) for (used..self.cols) |_| try out.append(self.alloc, ' ');
             try out.appendSlice(self.alloc, "\x1b[0m");
         } else if (self.pane_pick_mode) {
-            const stp = if (self.theme_light) "\x1b[0;30;47m" else "\x1b[0;7m";
+            const stp = statusSgr(self.theme);
             const sr = std.fmt.bufPrint(&tmp, "\x1b[{d};1H{s}display-panes (press pane id)", .{ srow, stp }) catch "";
             try out.appendSlice(self.alloc, sr);
             const used: usize = 30;
@@ -1622,7 +1641,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
     if (cfg.mouse) pty.writeAllRaw(1, "\x1b[?1000h\x1b[?1002h\x1b[?1006h") catch {};
     defer if (cfg.mouse) pty.writeAllRaw(1, "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l") catch {};
 
-    var cl = Client{ .alloc = alloc, .name = try alloc.dupe(u8, ""), .prefix_byte = cfg.prefix, .mouse = cfg.mouse, .base_index = cfg.base_index, .theme_light = std.mem.eql(u8, cfg.theme, "light"), .binds = cfg.binds, .root_binds = cfg.root_binds, .copy_binds = cfg.copy_binds };
+    var cl = Client{ .alloc = alloc, .name = try alloc.dupe(u8, ""), .prefix_byte = cfg.prefix, .mouse = cfg.mouse, .base_index = cfg.base_index, .theme = cfg.theme, .binds = cfg.binds, .root_binds = cfg.root_binds, .copy_binds = cfg.copy_binds };
     defer {
         for (cl.panes.items) |p| { if (p.title.len > 0) alloc.free(p.title); p.grid.deinit(); }
         cl.panes.deinit(alloc);

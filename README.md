@@ -96,7 +96,7 @@ Two files under `~/.config/climux/` (or `$XDG_CONFIG_HOME/climux/`):
    - `copy-on-select` = `on`|`off` (default `off`)
    - `base-index` = `0`-`99` (default `1`)
    - `ambiguous-width` = `wide`|`narrow` (default `narrow`)
-   - `theme` = `dark`|`light` (default `dark`)
+   - `theme` = `dark`|`light`|`blue`|`green`|`amber`|`mono` (default `dark`)
    - `border-style` = `single`|`double`|`heavy`|`none` (default `single`)
    - `bind_<key>` = `<action>|none` (e.g. `climux config bind x kill-pane`, `climux config unbind x`)
    - `env_<NAME>` = value for newly spawned panes (e.g. `climux config set env_EDITOR nvim`, `config get env_EDITOR`, `config unset env_EDITOR`)
@@ -210,7 +210,7 @@ to create a window. The active pane's cwd is shown on the right side. Pane borde
 ## Pane shell
 
 Panes run the configured `shell` (config key) when set; otherwise `$SHELL`
-(fallback `/bin/bash`). Query-waiting shells such as fish block until terminal
-queries are answered, and climux's VT layer does not answer them yet, so
-forwarded input can be swallowed (known risk). A nonexistent path makes new
-panes exit immediately.
+(fallback `/bin/bash`). Query-waiting shells such as fish may block until
+terminal queries are answered; climux answers common queries but not every one,
+so forwarded input can still be swallowed (known risk). A nonexistent path makes
+new panes exit immediately.

@@ -154,6 +154,10 @@ pub const Grid = struct {
     links: std.ArrayList([]u8) = .empty, // 1-based ids stored in Cell.link (0 = none)
     cur_link: u16 = 0,
     title: []u8 = &.{}, // OSC 0/2
+    modify_other_keys: u8 = 0, // CSI > 4;Ps m
+    kitty_kbd_flags: u16 = 0,
+    kitty_kbd_stack: [16]u16 = [_]u16{0} ** 16,
+    kitty_kbd_stack_len: u8 = 0,
     // shortcut: ambiguous width treated as narrow unless configured wide; wcwidth-lite only.
     ambiguous_wide: bool = false,
     state: State = .ground,
@@ -372,6 +376,8 @@ pub const Grid = struct {
         g.saved_cx = 0; g.saved_cy = 0;
         g.sgr_stack_len = 0;
         g.cur_link = 0;
+        g.modify_other_keys = 0;
+        g.kitty_kbd_flags = 0; g.kitty_kbd_stack_len = 0;
     }
 
     fn resetAll(g: *Grid) void {
@@ -390,6 +396,8 @@ pub const Grid = struct {
         g.mouse_mode = 0;
         g.cursor_style = 0; g.cursor_blink = true;
         g.sgr_stack_len = 0;
+        g.modify_other_keys = 0;
+        g.kitty_kbd_flags = 0; g.kitty_kbd_stack_len = 0;
         if (g.clipboard) |c| { g.alloc.free(c); g.clipboard = null; }
         g.osc_len = 0; g.dcs_len = 0;
     }
@@ -556,7 +564,14 @@ pub const Grid = struct {
                 var i: usize = 0;
                 while (i < cnt) : (i += 1) g.putCp(g.last_cp);
             },
-            'm' => if (!g.csi_special) g.sgr(params),
+            'm' => {
+                if (!g.csi_special) {
+                    g.sgr(params);
+                } else if (g.csi_len > 0 and g.csi_buf[0] == '>' and paramOr(params, 0, 0) == 4) {
+                    // modifyOtherKeys: CSI > 4 ; level m
+                    g.modify_other_keys = @intCast(@min(2, @max(0, paramOr(params, 1, 0))));
+                }
+            },
             'r' => {
                 if (!g.csi_special) {
                     var top: usize = 0;
@@ -568,7 +583,34 @@ pub const Grid = struct {
                 }
             },
             's' => if (!g.csi_special) { g.saved_cx = g.cx; g.saved_cy = g.cy; },
-            'u' => if (!g.csi_special) { g.cx = @min(g.cols - 1, g.saved_cx); g.cy = @min(g.rows - 1, g.saved_cy); },
+            'u' => {
+                if (g.csi_private and !g.csi_dollar) {
+                    // Kitty keyboard query: CSI ? u -> report flags.
+                    var tmp: [24]u8 = undefined;
+                    const s = std.fmt.bufPrint(&tmp, "\x1b[?{d}u", .{g.kitty_kbd_flags}) catch "\x1b[?0u";
+                    try resp.appendSlice(alloc, s);
+                } else if (g.csi_len > 0 and g.csi_buf[0] == '=') {
+                    // Kitty keyboard set: CSI = flags u
+                    g.kitty_kbd_flags = @intCast(@max(0, paramOr(params, 0, 0)));
+                } else if (g.csi_len > 0 and g.csi_buf[0] == '>') {
+                    // Kitty keyboard push: CSI > flags u
+                    if (g.kitty_kbd_stack_len < g.kitty_kbd_stack.len) {
+                        g.kitty_kbd_stack[g.kitty_kbd_stack_len] = g.kitty_kbd_flags;
+                        g.kitty_kbd_stack_len += 1;
+                    }
+                    g.kitty_kbd_flags = @intCast(@max(0, paramOr(params, 0, 0)));
+                } else if (g.csi_len > 0 and g.csi_buf[0] == '<') {
+                    // Kitty keyboard pop: CSI < n u
+                    const n_pop: usize = @intCast(@max(1, paramOr(params, 0, 1)));
+                    var i: usize = 0;
+                    while (i < n_pop and g.kitty_kbd_stack_len > 0) : (i += 1) {
+                        g.kitty_kbd_stack_len -= 1;
+                        g.kitty_kbd_flags = g.kitty_kbd_stack[g.kitty_kbd_stack_len];
+                    }
+                } else if (!g.csi_special) {
+                    g.cx = @min(g.cols - 1, g.saved_cx); g.cy = @min(g.rows - 1, g.saved_cy);
+                }
+            },
             'h', 'l' => {
                 if (g.csi_private) {
                     const on = final == 'h';
@@ -750,6 +792,35 @@ pub const Grid = struct {
         }
     }
 
+    fn hexNib(c: u8) ?u8 {
+        return if (c >= '0' and c <= '9') c - '0' else if (c >= 'a' and c <= 'f') c - 'a' + 10 else if (c >= 'A' and c <= 'F') c - 'A' + 10 else null;
+    }
+    fn hexDecode(in: []const u8, out: []u8) ?[]const u8 {
+        if (in.len % 2 != 0 or out.len < in.len / 2) return null;
+        var i: usize = 0;
+        while (i < in.len) : (i += 2) {
+            const hi = hexNib(in[i]) orelse return null;
+            const lo = hexNib(in[i + 1]) orelse return null;
+            out[i / 2] = (hi << 4) | lo;
+        }
+        return out[0 .. in.len / 2];
+    }
+    fn hexEncode(in: []const u8, out: []u8) ?[]const u8 {
+        const hex = "0123456789abcdef";
+        if (out.len < in.len * 2) return null;
+        for (in, 0..) |b, i| { out[i * 2] = hex[b >> 4]; out[i * 2 + 1] = hex[b & 0x0f]; }
+        return out[0 .. in.len * 2];
+    }
+    fn xtgettcapValue(name: []const u8) ?[]const u8 {
+        if (std.mem.eql(u8, name, "TN") or std.mem.eql(u8, name, "name")) return "xterm-256color";
+        if (std.mem.eql(u8, name, "RGB")) return "";
+        if (std.mem.eql(u8, name, "Tc")) return "";
+        if (std.mem.eql(u8, name, "Co") or std.mem.eql(u8, name, "colors")) return "256";
+        if (std.mem.eql(u8, name, "setrgbf")) return "";
+        if (std.mem.eql(u8, name, "setrgbb")) return "";
+        return null;
+    }
+
     fn dcsReply(g: *Grid, resp: *std.ArrayList(u8), alloc: std.mem.Allocator) !void {
         const p = g.dcs_buf[0..g.dcs_len];
         // DECRQSS cursor style (DECSCUSR): payload "$q q"
@@ -757,6 +828,32 @@ pub const Grid = struct {
             var tmp: [24]u8 = undefined;
             const s = std.fmt.bufPrint(&tmp, "\x1bP1$r{d} q\x1b\\", .{g.cursor_style}) catch return;
             try resp.appendSlice(alloc, s);
+            return;
+        }
+        // XTGETTCAP: +q <hex-name>[;<hex-name>...]
+        if (p.len > 2 and std.mem.startsWith(u8, p, "+q")) {
+            var it = std.mem.splitScalar(u8, p[2..], ';');
+            while (it.next()) |hexname| {
+                if (hexname.len == 0) continue;
+                var name_buf: [64]u8 = undefined;
+                const name = hexDecode(hexname, &name_buf) orelse continue;
+                var out = std.ArrayList(u8).empty;
+                defer out.deinit(alloc);
+                if (xtgettcapValue(name)) |val| {
+                    var vhex: [128]u8 = undefined;
+                    const vh = hexEncode(val, &vhex) orelse "";
+                    try out.appendSlice(alloc, "\x1bP1+r");
+                    try out.appendSlice(alloc, hexname);
+                    try out.append(alloc, '=');
+                    try out.appendSlice(alloc, vh);
+                    try out.appendSlice(alloc, "\x1b\\");
+                } else {
+                    try out.appendSlice(alloc, "\x1bP0+r");
+                    try out.appendSlice(alloc, hexname);
+                    try out.appendSlice(alloc, "\x1b\\");
+                }
+                try resp.appendSlice(alloc, out.items);
+            }
         }
     }
 
@@ -1120,6 +1217,8 @@ test "private/intermediate CSI takes no plain-CSI semantics" {
     try g.feed("\x1b[5;5H\x1b[?u\x1b[>3u\x1b[<u", &resp);
     try std.testing.expectEqual(@as(usize, 4), g.cy);
     try std.testing.expectEqual(@as(usize, 4), g.cx);
+    try std.testing.expectEqualStrings("\x1b[?0u", resp.items); // query answered, no cursor restore
+    resp.clearRetainingCapacity();
     // ?-private DSR still replies through the guard
     try g.feed("\x1b[?6n", &resp);
     try std.testing.expectEqualStrings("\x1b[5;5R", resp.items);
@@ -1206,6 +1305,31 @@ test "tracks mouse private modes" {
     try std.testing.expect(g.mouse_mode == 0);
 }
 
+test "XTGETTCAP replies for known caps and kitty keyboard state machine" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 10, 3);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    // XTGETTCAP TN (544e) -> xterm-256color
+    try g.feed("\x1bP+q544e\x1b\\", &resp);
+    try std.testing.expect(std.mem.indexOf(u8, resp.items, "\x1bP1+r544e=") != null);
+    resp.clearRetainingCapacity();
+    // kitty keyboard: set flags=5, query, push 7, pop
+    try g.feed("\x1b[=5u", &resp);
+    try std.testing.expectEqual(@as(u16, 5), g.kitty_kbd_flags);
+    try g.feed("\x1b[?u", &resp);
+    try std.testing.expectEqualStrings("\x1b[?5u", resp.items);
+    resp.clearRetainingCapacity();
+    try g.feed("\x1b[>7u", &resp);
+    try std.testing.expectEqual(@as(u16, 7), g.kitty_kbd_flags);
+    try g.feed("\x1b[<u", &resp);
+    try std.testing.expectEqual(@as(u16, 5), g.kitty_kbd_flags);
+    // modifyOtherKeys set
+    try g.feed("\x1b[>4;2m", &resp);
+    try std.testing.expectEqual(@as(u8, 2), g.modify_other_keys);
+}
+
 test "DA1 and DECRQM reply truthfully, DA2 stays silent" {
     const a = std.testing.allocator;
     const g = try Grid.init(a, 10, 5);
@@ -1232,6 +1356,10 @@ test "DA1 and DECRQM reply truthfully, DA2 stays silent" {
     resp.clearRetainingCapacity();
     try g.feed("\x1b[>c", &resp); // DA2: no xterm version, ever
     try std.testing.expectEqualStrings("", resp.items);
+    resp.clearRetainingCapacity();
+    // kitty keyboard query: report flags=0 (unsupported) so query-waiting apps don't block.
+    try g.feed("\x1b[?u", &resp);
+    try std.testing.expectEqualStrings("\x1b[?0u", resp.items);
 }
 
 test "truecolor SGR and extra attrs" {

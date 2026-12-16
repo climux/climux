@@ -373,7 +373,7 @@ fn applyKv(cfg: *Config, key: []const u8, v: []const u8) void {
     } else if (std.mem.eql(u8, key, "ambiguous-width")) {
         if (std.mem.eql(u8, v, "wide")) cfg.ambiguous_wide = true else if (std.mem.eql(u8, v, "narrow")) cfg.ambiguous_wide = false;
     } else if (std.mem.eql(u8, key, "theme")) {
-        if (std.mem.eql(u8, v, "light") or std.mem.eql(u8, v, "dark")) cfg.theme = v;
+        if (validTheme(v)) cfg.theme = v;
     } else if (std.mem.eql(u8, key, "border-style")) {
         cfg.border_style = parseBorderStyle(v) orelse cfg.border_style;
     }
@@ -638,6 +638,11 @@ fn knownKey(key: []const u8) bool {
         isEnvKey(key);
 }
 
+pub fn validTheme(v: []const u8) bool {
+    return std.mem.eql(u8, v, "dark") or std.mem.eql(u8, v, "light") or std.mem.eql(u8, v, "blue") or
+        std.mem.eql(u8, v, "green") or std.mem.eql(u8, v, "amber") or std.mem.eql(u8, v, "mono");
+}
+
 fn validValue(key: []const u8, v: []const u8) bool {
     if (std.mem.eql(u8, key, "prefix")) return parsePrefix(v) != null;
     if (std.mem.eql(u8, key, "mouse") or std.mem.eql(u8, key, "copy-on-select")) return parseBool(v) != null;
@@ -646,7 +651,7 @@ fn validValue(key: []const u8, v: []const u8) bool {
         return n <= 99;
     }
     if (std.mem.eql(u8, key, "ambiguous-width")) return std.mem.eql(u8, v, "wide") or std.mem.eql(u8, v, "narrow");
-    if (std.mem.eql(u8, key, "theme")) return std.mem.eql(u8, v, "dark") or std.mem.eql(u8, v, "light");
+    if (std.mem.eql(u8, key, "theme")) return validTheme(v);
     if (std.mem.eql(u8, key, "border-style")) return parseBorderStyle(v) != null;
     if (isBindKey(key)) return parseActionName(v) != null or isNoneAction(v);
     if (isEnvKey(key)) {
@@ -671,7 +676,7 @@ fn invalidValue(key: []const u8, v: []const u8) void {
     } else if (std.mem.eql(u8, key, "ambiguous-width")) {
         std.debug.print("climux: config: invalid 'ambiguous-width' value '{s}' (expected wide|narrow)\n", .{v});
     } else if (std.mem.eql(u8, key, "theme")) {
-        std.debug.print("climux: config: invalid 'theme' value '{s}' (expected dark|light)\n", .{v});
+        std.debug.print("climux: config: invalid 'theme' value '{s}' (expected dark|light|blue|green|amber|mono)\n", .{v});
     } else if (std.mem.startsWith(u8, key, "bind_") or std.mem.startsWith(u8, key, "bind-")) {
         std.debug.print("climux: config: invalid bind action '{s}' for '{s}' (or 'none')\n", .{ v, key });
     } else if (isEnvKey(key)) {
