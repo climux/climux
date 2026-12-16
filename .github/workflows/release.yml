@@ -34,7 +34,7 @@ jobs:
         with:
           version: 0.16.0
       - name: Build
-        run: zig build -Doptimize=ReleaseSafe -Dtarget=${{ matrix.target }}
+        run: zig build -Doptimize=ReleaseSmall -Dtarget=${{ matrix.target }}
       - name: Package
         run: |
           cp zig-out/bin/climux climux-${{ matrix.target }}
