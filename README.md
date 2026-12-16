@@ -99,6 +99,7 @@ Two files under `~/.config/climux/` (or `$XDG_CONFIG_HOME/climux/`):
    - `theme` = `dark`|`light`|`blue`|`green`|`amber`|`cyan`|`mono` (default `dark`)
    - `border-style` = `single`|`double`|`heavy`|`none`|`active-only` (default `single`)
    - `pane-border-status` = `off`|`top`|`bottom` (default `top`)
+   - `pane-border-indicators` = `on`|`off` (default `on`; `*`/`Z` pane markers)
    - `status-position` = `top`|`bottom` (default `bottom`)
    - `status-left` = literal string (default empty = `[session] `). Tokens: `#S` session, `#W` window name, `#I` window index, `#T` UTC time (HH:MM), `#P` active pane id, `#H` hostname, `#F` pane cwd, `##` literal `#`
    - `status-right` = literal string (default empty = cwd). Same tokens as `status-left`.
@@ -197,10 +198,11 @@ Search: `prefix /` opens a prompt; Enter selects a match; in copy mode `n`/`N` r
 `prefix :` opens a `:` prompt on the status row. Type a climux command without
 the leading `climux` and press Enter; Esc cancels.
 
-Examples: `window close|rename|move|sync|remain|last|respawn|monitor|rotate|layout|popup|move`,
-`pane respawn|mark|swap|swap-marked|break|join|rotate|pipe|resize|zoom|clear|last|select|copy-mode|copy-exit|paste|search-next|search-prev`,
+Examples: `window close|rename|move|swap|sync|remain|last|respawn|monitor|rotate|layout|popup|new`,
+`pane respawn|mark|swap|swap-marked|break|join|rotate|pipe|resize|zoom|clear|last|select|split|copy-mode|copy-exit|paste|search-next|search-prev`,
 `session close|rename|clients|detach|buffer|buffer-set|buffer-clear ...`, `config set shell /bin/bash`.
 Popup/layout examples: `window popup -w 80 -h 20 -x 2 -y 1`, `window layout tiled` (or a layout string like `V500(1,2)`).
+Split/new examples: `pane split -h -c /tmp` (or `-v`, `-b` before, `-f` full window), `window new -n work -c /tmp`, `window swap 0 2`.
 
 ## Mouse
 
@@ -215,7 +217,7 @@ window tab to activate it; middle-press a window tab to close it; right-press a
 window tab for a Rename/Close menu (Rename opens a status-row prompt); right-click
 empty status opens the main menu; mouse wheel on status switches windows; middle-click
 empty status or left-press `+` creates a window. Status-left/right are configurable
-(`status-left`/`status-right`, tokens `#S/#W/#I/#T/#P/#H/#F/##`); right side defaults to the active pane's cwd, and `status-interval` controls periodic refresh. Tabs show `index:name` plus state markers (`!` bell, `#` activity, `~` silence, `Z` zoomed, `S` sync, `R` remain, `X` remain-failed); status shows a mode indicator (`[copy]`/`[RO]`/`[zoom]`/`[mouse]`). Pane borders show pane id/title on the border gap (`*` = active, `Z` = zoomed; `pane-border-status` top/bottom/off), and floating popup panes render as an overlay (position/size/border configurable via `window popup`).
+(`status-left`/`status-right`, tokens `#S/#W/#I/#T/#P/#H/#F/##`); right side defaults to the active pane's cwd, and `status-interval` controls periodic refresh. Tabs show `index:name` plus state markers (`!` bell, `#` activity, `~` silence, `Z` zoomed, `S` sync, `R` remain, `X` remain-failed); status shows a mode indicator (`[copy]`/`[RO]`/`[zoom]`/`[mouse]`). Pane borders show pane id/title on the border gap (`*` = active, `Z` = zoomed; `pane-border-status` top/bottom/off, `pane-border-indicators` on/off), and floating popup panes render as an overlay (position/size/border configurable via `window popup`).
 
 ## Pane shell
 

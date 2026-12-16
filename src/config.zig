@@ -24,6 +24,7 @@ pub const Config = struct {
     theme: []const u8 = "dark",
     border_style: u8 = 1,
     pane_border_status: u8 = 1, // 0 off, 1 top, 2 bottom
+    pane_border_indicators: bool = true,
     status_position: u8 = 0, // 0 bottom, 1 top
     status_left: []const u8 = "", // empty = "[#S] " default
     status_right: []const u8 = "", // empty = show cwd
@@ -115,6 +116,7 @@ const Raw = struct {
     theme: ?[]const u8 = null,
     border_style: ?[]const u8 = null,
     pane_border_status: ?[]const u8 = null,
+    pane_border_indicators: ?[]const u8 = null,
     status_position: ?[]const u8 = null,
     status_left: ?[]const u8 = null,
     status_right: ?[]const u8 = null,
@@ -156,6 +158,9 @@ fn parseRaw(out: []const u8) Raw {
         } else if (std.mem.startsWith(u8, line, "pane-border-status=")) {
             const v = line["pane-border-status=".len..];
             if (v.len > 0) raw.pane_border_status = v;
+        } else if (std.mem.startsWith(u8, line, "pane-border-indicators=")) {
+            const v = line["pane-border-indicators=".len..];
+            if (v.len > 0) raw.pane_border_indicators = v;
         } else if (std.mem.startsWith(u8, line, "status-position=")) {
             const v = line["status-position=".len..];
             if (v.len > 0) raw.status_position = v;
@@ -432,6 +437,8 @@ fn applyKv(cfg: *Config, key: []const u8, v: []const u8) void {
         cfg.border_style = parseBorderStyle(v) orelse cfg.border_style;
     } else if (std.mem.eql(u8, key, "pane-border-status")) {
         cfg.pane_border_status = parsePaneBorderStatus(v) orelse cfg.pane_border_status;
+    } else if (std.mem.eql(u8, key, "pane-border-indicators")) {
+        if (parseBool(v)) |b| cfg.pane_border_indicators = b;
     } else if (std.mem.eql(u8, key, "status-position")) {
         cfg.status_position = parseStatusPosition(v) orelse cfg.status_position;
     } else if (std.mem.eql(u8, key, "status-left")) {
@@ -708,6 +715,7 @@ fn knownKey(key: []const u8) bool {
         std.mem.eql(u8, key, "theme") or
         std.mem.eql(u8, key, "border-style") or
         std.mem.eql(u8, key, "pane-border-status") or
+        std.mem.eql(u8, key, "pane-border-indicators") or
         std.mem.eql(u8, key, "status-position") or
         std.mem.eql(u8, key, "status-left") or
         std.mem.eql(u8, key, "status-right") or
@@ -735,6 +743,7 @@ fn validValue(key: []const u8, v: []const u8) bool {
     if (std.mem.eql(u8, key, "theme")) return validTheme(v);
     if (std.mem.eql(u8, key, "border-style")) return parseBorderStyle(v) != null;
     if (std.mem.eql(u8, key, "pane-border-status")) return parsePaneBorderStatus(v) != null;
+    if (std.mem.eql(u8, key, "pane-border-indicators")) return parseBool(v) != null;
     if (std.mem.eql(u8, key, "status-position")) return parseStatusPosition(v) != null;
     if (std.mem.eql(u8, key, "status-left") or std.mem.eql(u8, key, "status-right")) {
         for (v) |b| if (b < 0x20 or b == 0x7f) return false;
@@ -759,7 +768,7 @@ fn validValue(key: []const u8, v: []const u8) bool {
 }
 
 fn unknownKey(key: []const u8) u8 {
-    std.debug.print("climux: config: unknown key '{s}' (known: prefix, shell, mouse, copy-on-select, base-index, ambiguous-width, theme, border-style, pane-border-status, status-position, status-left, status-right, status-interval, search-wrap, scrollbar, copy-command, bind_<key>, bindn_<key>, bindc_<key>, env_<NAME>)\n", .{key});
+    std.debug.print("climux: config: unknown key '{s}' (known: prefix, shell, mouse, copy-on-select, base-index, ambiguous-width, theme, border-style, pane-border-status, pane-border-indicators, status-position, status-left, status-right, status-interval, search-wrap, scrollbar, copy-command, bind_<key>, bindn_<key>, bindc_<key>, env_<NAME>)\n", .{key});
     return 1;
 }
 
@@ -856,6 +865,8 @@ fn show(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Ma
             try out.writeStreamingAll(io, switch (cfg.border_style) { 0 => "none", 2 => "double", 3 => "heavy", 4 => "active-only", else => "single" });
         } else if (std.mem.eql(u8, k, "pane-border-status")) {
             try out.writeStreamingAll(io, switch (cfg.pane_border_status) { 0 => "off", 2 => "bottom", else => "top" });
+        } else if (std.mem.eql(u8, k, "pane-border-indicators")) {
+            try out.writeStreamingAll(io, if (cfg.pane_border_indicators) "on" else "off");
         } else if (std.mem.eql(u8, k, "status-position")) {
             try out.writeStreamingAll(io, if (cfg.status_position == 1) "top" else "bottom");
         } else if (std.mem.eql(u8, k, "status-left")) {
@@ -916,6 +927,8 @@ fn show(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Ma
         try out.writeStreamingAll(io, if (cfg.ambiguous_wide) "wide" else "narrow");
         try out.writeStreamingAll(io, "\ntheme=");
         try out.writeStreamingAll(io, cfg.theme);
+        try out.writeStreamingAll(io, "\npane-border-indicators=");
+        try out.writeStreamingAll(io, if (cfg.pane_border_indicators) "on" else "off");
         try out.writeStreamingAll(io, "\nstatus-position=");
         try out.writeStreamingAll(io, if (cfg.status_position == 1) "top" else "bottom");
         try out.writeStreamingAll(io, "\nstatus-left=");
@@ -1550,7 +1563,7 @@ test "runCommand: no path in env: set fails, get/list print defaults" {
     const shell = try captureRun(a, io, &env, &tmp, &.{ "get", "shell" });
     try std.testing.expectEqualStrings("/bin/bash\n", shell);
     const listed = try captureRun(a, io, &env, &tmp, &.{ "list" });
-    try std.testing.expectEqualStrings("prefix=C-a\nshell=/bin/bash\nmouse=on\ncopy-on-select=off\nbase-index=1\nambiguous-width=narrow\ntheme=dark\nstatus-position=bottom\nstatus-left=\nstatus-right=\nstatus-interval=15\nsearch-wrap=off\nscrollbar=on\ncopy-command=\n", listed);
+    try std.testing.expectEqualStrings("prefix=C-a\nshell=/bin/bash\nmouse=on\ncopy-on-select=off\nbase-index=1\nambiguous-width=narrow\ntheme=dark\npane-border-indicators=on\nstatus-position=bottom\nstatus-left=\nstatus-right=\nstatus-interval=15\nsearch-wrap=off\nscrollbar=on\ncopy-command=\n", listed);
 }
 
 test "bind-key command lines and key tables" {

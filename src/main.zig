@@ -334,7 +334,27 @@ fn runWindowList(ctx: *cli.Context) !u8 {
 }
 fn runWindowNew(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
-    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else "default";
+    var t: []const u8 = "default";
+    var cwd: []const u8 = "";
+    var wname: []const u8 = "";
+    var i: usize = 0;
+    const pos = ctx.positionals;
+    while (i < pos.len) : (i += 1) {
+        const p = pos[i];
+        if (std.mem.eql(u8, p, "-n") and i + 1 < pos.len) { i += 1; wname = pos[i]; }
+        else if (std.mem.eql(u8, p, "-c") and i + 1 < pos.len) { i += 1; cwd = pos[i]; }
+        else if (std.mem.eql(u8, p, "-t") and i + 1 < pos.len) { i += 1; t = pos[i]; }
+        else if (p.len > 0 and p[0] != '-') t = p;
+    }
+    if (wname.len > 0) {
+        var buf = std.ArrayList(u8).empty;
+        defer buf.deinit(a.alloc);
+        try buf.appendSlice(a.alloc, cwd);
+        try buf.append(a.alloc, 0);
+        try buf.appendSlice(a.alloc, wname);
+        return try client.runCommandWithDir(a.alloc, a.sock_path, .new_window, t, buf.items);
+    }
+    if (cwd.len > 0) return try client.runCommandWithDir(a.alloc, a.sock_path, .new_window, t, cwd);
     return try client.runCommand(a.alloc, a.sock_path, .new_window, t);
 }
 fn runWindowKill(ctx: *cli.Context) !u8 {
@@ -427,11 +447,32 @@ fn runPaneResize(ctx: *cli.Context) !u8 {
 }
 fn runPaneSplit(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
-    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else "default";
+    var t: []const u8 = "default";
     var vertical = true;
-    for (ctx.positionals) |p| { if (std.mem.eql(u8, p, "-v")) vertical = false; if (std.mem.eql(u8, p, "-h")) vertical = true; }
-    const payload = [_]u8{@intFromEnum(if (vertical) protocol.Action.split_vertical else protocol.Action.split_horizontal)};
-    return try client.runAction(a.alloc, a.sock_path, t, &payload);
+    var before = false;
+    var full = false;
+    var cwd: ?[]const u8 = null;
+    var i: usize = 0;
+    const pos = ctx.positionals;
+    while (i < pos.len) : (i += 1) {
+        const p = pos[i];
+        if (std.mem.eql(u8, p, "-v")) { vertical = false; }
+        else if (std.mem.eql(u8, p, "-h")) { vertical = true; }
+        else if (std.mem.eql(u8, p, "-b")) { before = true; }
+        else if (std.mem.eql(u8, p, "-f")) { full = true; }
+        else if (std.mem.eql(u8, p, "-c") and i + 1 < pos.len) { i += 1; cwd = pos[i]; }
+        else if (std.mem.eql(u8, p, "-t") and i + 1 < pos.len) { i += 1; t = pos[i]; }
+        else if (p.len > 0 and p[0] != '-') t = p;
+    }
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(a.alloc);
+    try buf.append(a.alloc, @intFromEnum(if (vertical) protocol.Action.split_vertical else protocol.Action.split_horizontal));
+    var flags: u8 = 0;
+    if (before) flags |= 1;
+    if (full) flags |= 2;
+    try buf.append(a.alloc, flags);
+    if (cwd) |c| try buf.appendSlice(a.alloc, c);
+    return try client.runAction(a.alloc, a.sock_path, t, buf.items);
 }
 fn runPaneBreak(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
@@ -501,6 +542,28 @@ fn runWindowMove(ctx: *cli.Context) !u8 {
     try buf.append(a.alloc, @intFromEnum(protocol.Action.move_window));
     try buf.appendSlice(a.alloc, dst);
     return try client.runAction(a.alloc, a.sock_path, src, buf.items);
+}
+fn runWindowSwap(ctx: *cli.Context) !u8 {
+    const a = getApp(ctx);
+    if (ctx.positionals.len < 1) { std.debug.print("climux: window swap needs INDEX [INDEX2] [TARGET]\n", .{}); return 1; }
+    const idx0 = std.fmt.parseInt(u16, ctx.positionals[0], 10) catch { std.debug.print("climux: window swap: bad index\n", .{}); return 1; };
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(a.alloc);
+    try buf.append(a.alloc, @intFromEnum(protocol.Action.swap_window));
+    var b0: [2]u8 = undefined;
+    std.mem.writeInt(u16, &b0, idx0, .little);
+    try buf.appendSlice(a.alloc, &b0);
+    if (ctx.positionals.len >= 2) {
+        if (std.fmt.parseInt(u16, ctx.positionals[1], 10)) |idx1| {
+            var b1: [2]u8 = undefined;
+            std.mem.writeInt(u16, &b1, idx1, .little);
+            try buf.appendSlice(a.alloc, &b1);
+            const t = if (ctx.positionals.len > 2) ctx.positionals[2] else "default";
+            return try client.runAction(a.alloc, a.sock_path, t, buf.items);
+        } else |_| {}
+    }
+    const t = if (ctx.positionals.len > 1) ctx.positionals[1] else "default";
+    return try client.runAction(a.alloc, a.sock_path, t, buf.items);
 }
 fn runPaneLast(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
@@ -719,7 +782,7 @@ fn unknownPane(cmd: *const cli.Command, name: []const u8) anyerror!u8 {
 fn runWindow(ctx: *cli.Context) !u8 { _ = ctx; std.debug.print("climux: unknown command 'window'\n", .{}); try window_cmd.printHelp(); return 1; }
 fn runPane(ctx: *cli.Context) !u8 { _ = ctx; std.debug.print("climux: unknown command 'pane'\n", .{}); try pane_cmd.printHelp(); return 1; }
 
-const window_new = cli.Command{ .name = "new", .about = "Create window in session (default: default)", .run = runWindowNew };
+const window_new = cli.Command{ .name = "new", .about = "Create window: window new [-n NAME] [-c DIR] [-t TARGET] [SESSION]", .run = runWindowNew };
 const window_list = cli.Command{ .name = "list", .about = "List windows: window list [SESSION]", .run = runWindowList };
 const window_kill = cli.Command{ .name = "kill", .about = "Kill window: window kill TARGET", .run = runWindowKill };
 const window_select = cli.Command{ .name = "select", .about = "Select window: window select TARGET", .run = runWindowSelect };
@@ -735,6 +798,7 @@ const window_rotate = cli.Command{ .name = "rotate", .about = "Rotate panes: win
 const window_layout = cli.Command{ .name = "layout", .about = "Select layout: window layout NAME [TARGET] (tiled|even-h|even-v|main-h|main-v|next|<layout-string>)", .run = runLayout };
 const window_popup = cli.Command{ .name = "popup", .about = "Toggle popup: window popup [-w N] [-h N] [-x N] [-y N] [-t TARGET]", .run = runPopup };
 const window_move = cli.Command{ .name = "move", .about = "Move active window to session: window move DST-SESSION [SRC-TARGET]", .run = runWindowMove };
+const window_swap = cli.Command{ .name = "swap", .about = "Swap windows: window swap INDEX [TARGET] or window swap A B [TARGET]", .run = runWindowSwap };
 
 const pane_last = cli.Command{ .name = "last", .about = "Select last pane: pane last [TARGET]", .run = runPaneLast };
 const pane_zoom = cli.Command{ .name = "zoom", .about = "Toggle pane zoom: pane zoom [TARGET]", .run = runPaneZoom };
@@ -751,7 +815,7 @@ const pane_search_prev = cli.Command{ .name = "search-prev", .about = "Repeat la
 
 const pane_swap = cli.Command{ .name = "swap", .about = "Swap pane: pane swap [-U|-D] [TARGET]", .run = runPaneSwap };
 const pane_resize = cli.Command{ .name = "resize", .about = "Resize pane: pane resize [-L|-R|-U|-D] [PCT] [TARGET]", .run = runPaneResize };
-const pane_split = cli.Command{ .name = "split", .about = "Split pane: pane split [-h|-v] [TARGET]", .run = runPaneSplit };
+const pane_split = cli.Command{ .name = "split", .about = "Split pane: pane split [-h|-v] [-b] [-f] [-c DIR] [-t TARGET] [TARGET]", .run = runPaneSplit };
 const pane_break = cli.Command{ .name = "break", .about = "Break pane to window: pane break [TARGET]", .run = runPaneBreak };
 const pane_respawn = cli.Command{ .name = "respawn", .about = "Respawn pane: pane respawn [TARGET]", .run = runPaneRespawn };
 
@@ -761,7 +825,7 @@ const pane_select = cli.Command{ .name = "select", .about = "Select pane: pane s
 const pane_send = cli.Command{ .name = "send", .about = "Send text: pane send TARGET TEXT...", .run = runPaneSend };
 const pane_capture = cli.Command{ .name = "capture", .about = "Capture pane text: pane capture [TARGET]", .run = runPaneCapture };
 
-const window_cmd = cli.Command{ .name = "window", .about = "Manage windows", .run = runWindow, .on_unknown_command = unknownWindow, .commands = &.{ &window_new, &window_list, &window_kill, &window_select, &window_rename, &window_next, &window_prev, &window_last, &window_respawn, &window_monitor, &window_remain, &window_sync, &window_rotate, &window_layout, &window_popup, &window_move } };
+const window_cmd = cli.Command{ .name = "window", .about = "Manage windows", .run = runWindow, .on_unknown_command = unknownWindow, .commands = &.{ &window_new, &window_list, &window_kill, &window_select, &window_rename, &window_next, &window_prev, &window_last, &window_respawn, &window_monitor, &window_remain, &window_sync, &window_rotate, &window_layout, &window_popup, &window_move, &window_swap } };
 const pane_cmd = cli.Command{ .name = "pane", .about = "Manage panes", .run = runPane, .on_unknown_command = unknownPane, .commands = &.{ &pane_list, &pane_kill, &pane_select, &pane_send, &pane_capture, &pane_swap, &pane_resize, &pane_split, &pane_break, &pane_respawn, &pane_last, &pane_zoom, &pane_pipe, &pane_mark, &pane_swap_marked, &pane_join, &pane_clear, &pane_copy_mode, &pane_paste, &pane_copy_exit, &pane_search_next, &pane_search_prev } };
 
 const root = cli.Command{

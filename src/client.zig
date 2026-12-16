@@ -1334,6 +1334,7 @@ const Client = struct {
     mouse: bool = true,
     theme: []const u8 = "dark",
     pane_border_status: u8 = 1,
+    pane_border_indicators: bool = true,
     status_top: bool = false,
     status_left: []const u8 = "",
     status_right: []const u8 = "",
@@ -1559,9 +1560,9 @@ const Client = struct {
                 if (self.covered(p.x, by)) continue;
                 var tbuf: [96]u8 = undefined;
                 const title = if (p.title.len > 0) p.title else "";
-                const indicator: []const u8 = if (p.active) "*" else "-";
+                const indicator: []const u8 = if (!self.pane_border_indicators) "" else if (p.active) "*" else "-";
                 const zoomed = p.active and self.win < self.win_flags.items.len and (self.win_flags.items[self.win] & protocol.WindowFlags.zoomed != 0);
-                const z: []const u8 = if (zoomed) "Z" else "";
+                const z: []const u8 = if (self.pane_border_indicators and zoomed) "Z" else "";
                 const label = if (title.len > 0)
                     (std.fmt.bufPrint(&tbuf, " {d}:{s}{s}{s} ", .{ p.id, indicator, z, title }) catch continue)
                 else
@@ -2004,7 +2005,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
     if (cfg.mouse) pty.writeAllRaw(1, "\x1b[?1000h\x1b[?1002h\x1b[?1006h") catch {};
     defer if (cfg.mouse) pty.writeAllRaw(1, "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l") catch {};
 
-    var cl = Client{ .alloc = alloc, .name = try alloc.dupe(u8, ""), .prefix_byte = cfg.prefix, .mouse = cfg.mouse, .base_index = cfg.base_index, .theme = cfg.theme, .pane_border_status = cfg.pane_border_status, .status_top = cfg.status_position == 1, .status_left = cfg.status_left, .status_right = cfg.status_right, .status_interval = cfg.status_interval, .binds = cfg.binds, .root_binds = cfg.root_binds, .copy_binds = cfg.copy_binds };
+    var cl = Client{ .alloc = alloc, .name = try alloc.dupe(u8, ""), .prefix_byte = cfg.prefix, .mouse = cfg.mouse, .base_index = cfg.base_index, .theme = cfg.theme, .pane_border_status = cfg.pane_border_status, .pane_border_indicators = cfg.pane_border_indicators, .status_top = cfg.status_position == 1, .status_left = cfg.status_left, .status_right = cfg.status_right, .status_interval = cfg.status_interval, .binds = cfg.binds, .root_binds = cfg.root_binds, .copy_binds = cfg.copy_binds };
     cl.search_wrap = cfg.search_wrap;
     cl.scrollbar = cfg.scrollbar;
     cl.copy_command = cfg.copy_command;

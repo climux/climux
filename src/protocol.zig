@@ -102,6 +102,7 @@ pub const Action = enum(u8) {
     copy_next_prompt = 76,
     copy_search_next = 77,
     copy_search_prev = 78,
+    swap_window = 79, // payload: [u16 window_index LE]
 };
 
 pub const HelloMode = enum(u8) { attach = 0, command = 1 };
