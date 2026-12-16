@@ -664,8 +664,35 @@ pub const Grid = struct {
                     try resp.appendSlice(alloc, "\x1b[0n");
                 }
             },
+            't' => if (!g.csi_private and !g.csi_dollar) {
+                // XTWINOPS: answer text-area size/state/title; ignore others.
+                const op = paramOr(params, 0, 0);
+                if (op == 18) {
+                    var tmp: [32]u8 = undefined;
+                    const s = std.fmt.bufPrint(&tmp, "\x1b[8;{d};{d}t", .{ g.rows, g.cols }) catch "";
+                    try resp.appendSlice(alloc, s);
+                } else if (op == 5) {
+                    try resp.appendSlice(alloc, "\x1b[3t");
+                } else if (op == 14) {
+                    try resp.appendSlice(alloc, "\x1b[4;0;0t");
+                } else if (op == 15) {
+                    try resp.appendSlice(alloc, "\x1b[5;0;0t");
+                } else if (op == 16) {
+                    try resp.appendSlice(alloc, "\x1b[6;0;0t");
+                } else if (op == 19) {
+                    var tmp: [32]u8 = undefined;
+                    const s = std.fmt.bufPrint(&tmp, "\x1b[9;{d};{d}t", .{ g.rows, g.cols }) catch "";
+                    try resp.appendSlice(alloc, s);
+                } else if (op == 21) {
+                    try resp.appendSlice(alloc, "\x1b]l");
+                    try resp.appendSlice(alloc, g.title);
+                    try resp.appendSlice(alloc, "\x1b\\");
+                }
+            },
             // DA1 only: a reported xterm version (DA2) would enable modifyOtherKeys.
-            'c' => if (!g.csi_special and (n == 0 or params[0] == 0)) try resp.appendSlice(alloc, "\x1b[?1;2c"),
+            'c' => if ((!g.csi_special or g.csi_private) and !g.csi_dollar and (n == 0 or params[0] == 0 or params[0] == 6)) {
+                try resp.appendSlice(alloc, "\x1b[?1;2c");
+            },
             // DECRQM: report actual state for modes we track. DECSTR: soft reset.
             'p' => if (g.csi_private and g.csi_dollar) {
                 var tmp: [32]u8 = undefined;
@@ -733,6 +760,7 @@ pub const Grid = struct {
         const p = g.osc_buf[0..g.osc_len];
         if (std.mem.eql(u8, p, "10;?")) return resp.appendSlice(alloc, "\x1b]10;rgb:eeee/eeee/eeee\x07");
         if (std.mem.eql(u8, p, "11;?")) return resp.appendSlice(alloc, "\x1b]11;rgb:0000/0000/0000\x07");
+        if (std.mem.eql(u8, p, "12;?")) return resp.appendSlice(alloc, "\x1b]12;rgb:eeee/eeee/eeee\x07");
         if (p.len > 4 and std.mem.startsWith(u8, p, "4;") and std.mem.endsWith(u8, p, ";?")) {
             const mid = p[2 .. p.len - 2];
             const idx = std.fmt.parseInt(u16, mid, 10) catch return;
@@ -818,6 +846,11 @@ pub const Grid = struct {
         if (std.mem.eql(u8, name, "Co") or std.mem.eql(u8, name, "colors")) return "256";
         if (std.mem.eql(u8, name, "setrgbf")) return "";
         if (std.mem.eql(u8, name, "setrgbb")) return "";
+        if (std.mem.eql(u8, name, "Ms")) return "\x1b]52;%p1%s;%p2%s\x07";
+        if (std.mem.eql(u8, name, "Sync")) return "\x1b[?2026%?%p1%{1}%-%tl%eh%;";
+        if (std.mem.eql(u8, name, "Ss")) return "\x1b[%p1%d q";
+        if (std.mem.eql(u8, name, "Se")) return "\x1b[2 q";
+        if (std.mem.eql(u8, name, "kbs")) return "\x7f";
         return null;
     }
 

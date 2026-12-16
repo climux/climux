@@ -277,6 +277,7 @@ fn statusSgr(theme: []const u8) []const u8 {
     if (std.mem.eql(u8, theme, "blue")) return "\x1b[0;97;44m";
     if (std.mem.eql(u8, theme, "green")) return "\x1b[0;30;42m";
     if (std.mem.eql(u8, theme, "amber")) return "\x1b[0;30;43m";
+    if (std.mem.eql(u8, theme, "cyan")) return "\x1b[0;30;46m";
     return "\x1b[0;7m"; // dark/mono/default
 }
 fn borderAccent(theme: []const u8, active: bool) []const u8 {
@@ -284,6 +285,7 @@ fn borderAccent(theme: []const u8, active: bool) []const u8 {
     if (std.mem.eql(u8, theme, "blue")) return "\x1b[0;34m";
     if (std.mem.eql(u8, theme, "green")) return "\x1b[0;32m";
     if (std.mem.eql(u8, theme, "amber")) return "\x1b[0;33m";
+    if (std.mem.eql(u8, theme, "cyan")) return "\x1b[0;36m";
     if (std.mem.eql(u8, theme, "mono")) return "\x1b[0;37m";
     return "\x1b[0;35m";
 }
