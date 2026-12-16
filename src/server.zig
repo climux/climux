@@ -509,6 +509,7 @@ pub const Server = struct {
         pane.pid = sp.pid;
         pane.fd = sp.fd;
         pane.dead = false;
+        pane.window.last_output = time(null);
         pane.grid = try vt.Grid.init(s.alloc, @max(pane.rect.w, 1), @max(pane.rect.h, 1));
         try pane.grid.enableHistory();
         for (s.clients.items) |cl| if (cl.attached and cl.session_name != null and std.mem.eql(u8, cl.session_name.?, pane.session.name)) { pane.grid.ambiguous_wide = cl.ambiguous_wide; break; };
@@ -517,7 +518,7 @@ pub const Server = struct {
     fn newWindow(s: *Server, sess: *Session, cols: u16, rows: u16, cwd: ?[]const u8) !*Window {
         const w = try s.alloc.create(Window);
         const p = try s.newPaneWithCwd(sess, w, cols, rows, cwd);
-        w.* = .{ .tree = try layout.Node.leaf(s.alloc, p.id), .active_pane = p.id };
+        w.* = .{ .tree = try layout.Node.leaf(s.alloc, p.id), .active_pane = p.id, .last_output = time(null) };
         // back-pointer: pane created with w before w.tree set; fix session/window refs
         p.window = w;
         try sess.windows.append(s.alloc, w);
@@ -529,7 +530,7 @@ pub const Server = struct {
         try s.sessions.append(s.alloc, sess);
         const w = try s.alloc.create(Window);
         const p = try s.newPaneWithCwd(sess, w, cols, rows, cwd);
-        w.* = .{ .tree = try layout.Node.leaf(s.alloc, p.id), .active_pane = p.id };
+        w.* = .{ .tree = try layout.Node.leaf(s.alloc, p.id), .active_pane = p.id, .last_output = time(null) };
         p.window = w;
         try sess.windows.append(s.alloc, w);
         sess.active_win = 0;
@@ -771,9 +772,16 @@ pub const Server = struct {
 
     fn removeWindowWithPanesGone(s: *Server, sess: *Session, win: *Window) void {
         for (sess.windows.items, 0..) |w, i| {
-            if (w == win) { _ = sess.windows.swapRemove(i); break; }
+            if (w == win) {
+                const last = sess.windows.items.len - 1;
+                if (sess.last_win == last and i != last) sess.last_win = i;
+                if (sess.last_win == i) sess.last_win = if (sess.active_win != i) sess.active_win else 0;
+                _ = sess.windows.swapRemove(i);
+                break;
+            }
         }
         if (sess.active_win >= sess.windows.items.len and sess.windows.items.len > 0) sess.active_win = sess.windows.items.len - 1;
+        if (sess.last_win >= sess.windows.items.len and sess.windows.items.len > 0) sess.last_win = sess.windows.items.len - 1;
         if (sess.windows.items.len == 0) {
             removeSession(s, sess);
             return;
@@ -859,7 +867,7 @@ pub const Server = struct {
         return sess.windows.items[@min(sess.active_win, sess.windows.items.len - 1)];
     }
 
-    fn doSplit(s: *Server, sess: *Session, vertical: bool, before: bool, full: bool, cwd: ?[]const u8) void {
+    fn doSplit(s: *Server, sess: *Session, vertical: bool, before: bool, full: bool, pct: u8, cwd: ?[]const u8) void {
         const win = activeWindow(sess) orelse return;
         win.zoomed = false;
         // only if active pane has room (checked coarsely via current grid)
@@ -873,6 +881,7 @@ pub const Server = struct {
         }
         const cols: u16 = if (full) std.math.cast(u16, sess.cols) orelse 80 else std.math.cast(u16, cur.grid.cols) orelse std.math.maxInt(u16);
         const rows: u16 = if (full) std.math.cast(u16, sess.rows) orelse 24 else std.math.cast(u16, cur.grid.rows) orelse std.math.maxInt(u16);
+        const ratio: u16 = if (pct > 0 and pct < 100) @as(u16, pct) * 10 else 500;
         const np = s.newPaneWithCwd(sess, win, cols, rows, cwd) catch return;
         np.window = win;
         if (full) {
@@ -880,10 +889,10 @@ pub const Server = struct {
             const l = if (before) new_leaf else win.tree;
             const r = if (before) win.tree else new_leaf;
             const root = s.alloc.create(layout.Node) catch return;
-            root.* = .{ .kind = .{ .split = .{ .vertical = vertical, .left = l, .right = r } } };
+            root.* = .{ .kind = .{ .split = .{ .vertical = vertical, .ratio = ratio, .left = l, .right = r } } };
             win.tree = root;
         } else {
-            _ = layout.splitLeaf(win.tree, cur.id, vertical, np.id, before, s.alloc) catch return;
+            _ = layout.splitLeafRatio(win.tree, cur.id, vertical, np.id, before, ratio, s.alloc) catch return;
         }
         const old = win.active_pane;
         win.last_pane = old;
@@ -895,7 +904,7 @@ pub const Server = struct {
     fn doAction(s: *Server, sess: *Session, act: protocol.Action) void {
         const win = activeWindow(sess) orelse return;
         switch (act) {
-            .split_vertical, .split_horizontal => s.doSplit(sess, act == .split_vertical, false, false, null),
+            .split_vertical, .split_horizontal => s.doSplit(sess, act == .split_vertical, false, false, 0, null),
             .focus_left, .focus_down, .focus_up, .focus_right => {
                 win.zoomed = false; // compute neighbors on the real tree
                 const placed = s.placedFor(sess) catch return;
@@ -1111,6 +1120,10 @@ pub const Server = struct {
                 // detach window first so cascade doesn't relayout a dying session repeatedly
                 for (sess.windows.items, 0..) |w, i| {
                     if (w == win) {
+                        const last = sess.windows.items.len - 1;
+                        if (sess.last_win == last and i != last) sess.last_win = i;
+                        if (sess.last_win == i) sess.last_win = if (sess.active_win != i) sess.active_win else 0;
+                        if (sess.active_win == last and i != last) sess.active_win = i;
                         _ = sess.windows.swapRemove(i);
                         break;
                     }
@@ -1129,6 +1142,7 @@ pub const Server = struct {
                 }
                 if (sess.windows.items.len == 0) { s.removeSession(sess); return; }
                 if (sess.active_win >= sess.windows.items.len) sess.active_win = sess.windows.items.len - 1;
+                if (sess.last_win >= sess.windows.items.len) sess.last_win = sess.windows.items.len - 1;
                 s.relayout(sess) catch {};
                 if (s.activePane(sess)) |p| s.sendFocus(p, true);
             },
@@ -1160,6 +1174,7 @@ pub const Server = struct {
             },
             .toggle_remain_on_exit => {
                 win.remain_on_exit = @intCast((@as(u16, win.remain_on_exit) + 1) % 3); // off->on->failed
+                s.sendSnapshot(sess) catch {};
             },
             .toggle_monitor_activity => {
                 win.monitor_activity = !win.monitor_activity;
@@ -1173,12 +1188,13 @@ pub const Server = struct {
             },
             .toggle_monitor_silence => {
                 win.monitor_silence = !win.monitor_silence;
-                if (win.monitor_silence) win.last_output = time(null) else win.silence = false;
+                if (win.monitor_silence) { win.last_output = time(null); win.silence = false; } else win.silence = false;
                 s.sendSnapshot(sess) catch {};
             },
             .respawn_pane => {
                 if (s.activePane(sess)) |p| {
                     s.respawnPane(p) catch return;
+                    if (win.remain_on_exit == 2) win.remain_on_exit = 1;
                     s.relayout(sess) catch {};
                 }
             },
@@ -1188,6 +1204,7 @@ pub const Server = struct {
                 for (ids.items) |id| {
                     if (s.findPane(id)) |p| s.respawnPane(p) catch continue;
                 }
+                if (win.remain_on_exit == 2) win.remain_on_exit = 1;
                 s.relayout(sess) catch {};
             },
             .clear_history => {
@@ -1241,9 +1258,10 @@ pub const Server = struct {
                 layout.collectIds(win.tree, &ids2, s.alloc) catch {};
                 if (ids2.items.len > 0) win.active_pane = ids2.items[0];
                 const w = s.alloc.create(Window) catch return;
-                w.* = .{ .tree = layout.Node.leaf(s.alloc, active.id) catch return, .active_pane = active.id };
+                w.* = .{ .tree = layout.Node.leaf(s.alloc, active.id) catch return, .active_pane = active.id, .last_output = time(null) };
                 active.window = w;
                 sess.windows.append(s.alloc, w) catch return;
+                sess.last_win = sess.active_win;
                 sess.active_win = sess.windows.items.len - 1;
                 s.relayout(sess) catch {};
             },
@@ -1385,8 +1403,12 @@ pub const Server = struct {
         p.grid.resize(@max(w, 1), @max(h, 1)) catch {};
         pty.setWinsize(p.fd, @max(w, 1), @max(h, 1));
         if (style != 0) p.border_style = style;
+        const old = win.active_pane;
         win.popup = .{ .pane_id = p.id, .x = x, .y = y, .w = w, .h = h };
+        win.last_pane = old;
         win.active_pane = p.id;
+        if (s.findPane(old)) |op| s.sendFocus(op, false);
+        s.sendFocus(p, true);
         s.sendSnapshot(sess) catch {};
     }
 
@@ -1410,8 +1432,9 @@ pub const Server = struct {
         if (ids2.items.len > 0) src_win.active_pane = ids2.items[0];
         dst_win.last_pane = dst_win.active_pane;
         dst_win.active_pane = pane.id;
-        sess.last_win = sess.active_win;
+        if (sess.active_win != target_idx) sess.last_win = sess.active_win;
         sess.active_win = target_idx;
+        dst_win.activity = false; dst_win.bell = false; dst_win.silence = false;
         try s.relayout(sess);
     }
 
@@ -1796,7 +1819,14 @@ pub const Server = struct {
                             const win = t.win orelse { s.sendText(cl.fd, .err, "no such window"); cl.close_after = true; return; };
                             var ids = std.ArrayList(u32).empty;
                             layout.collectIds(win.tree, &ids, s.alloc) catch {};
-                            for (t.sess.windows.items, 0..) |w, i| { if (w == win) { _ = t.sess.windows.swapRemove(i); break; } }
+                            for (t.sess.windows.items, 0..) |w, i| { if (w == win) {
+                                const last = t.sess.windows.items.len - 1;
+                                if (t.sess.last_win == last and i != last) t.sess.last_win = i;
+                                if (t.sess.last_win == i) t.sess.last_win = if (t.sess.active_win != i) t.sess.active_win else 0;
+                                if (t.sess.active_win == last and i != last) t.sess.active_win = i;
+                                _ = t.sess.windows.swapRemove(i);
+                                break;
+                            } }
                             for (ids.items) |id| {
                                 if (s.findPane(id)) |p| {
                                     pty.closeFd(p.fd);
@@ -1806,6 +1836,7 @@ pub const Server = struct {
                             }
                             if (t.sess.windows.items.len == 0) { s.removeSession(t.sess); } else {
                                 if (t.sess.active_win >= t.sess.windows.items.len) t.sess.active_win = t.sess.windows.items.len - 1;
+                                if (t.sess.last_win >= t.sess.windows.items.len) t.sess.last_win = t.sess.windows.items.len - 1;
                                 s.relayout(t.sess) catch {};
                             }
                         }
@@ -1875,6 +1906,7 @@ pub const Server = struct {
                             };
                         }
                         sess.name = nn;
+                        s.sendSnapshot(sess) catch {};
                         s.sendText(cl.fd, .result, "ok");
                         cl.close_after = true;
                     },
@@ -1884,6 +1916,7 @@ pub const Server = struct {
                         if (h.dir.len == 0) { s.sendText(cl.fd, .err, "missing name"); cl.close_after = true; return; }
                         win.name = s.alloc.dupe(u8, h.dir) catch win.name;
                         win.manual_name = true;
+                        s.sendSnapshot(t.sess) catch {};
                         s.sendText(cl.fd, .result, "ok");
                         cl.close_after = true;
                     },
@@ -2043,12 +2076,18 @@ pub const Server = struct {
                                 const win2 = activeWindow(t.sess) orelse { s.sendText(cl.fd, .err, "no window"); cl.close_after = true; return; };
                                 const target = s.findSession(target_name) orelse { s.sendText(cl.fd, .err, "no such session"); cl.close_after = true; return; };
                                 if (target != t.sess) {
-                                    for (t.sess.windows.items, 0..) |w, i| { if (w == win2) { _ = t.sess.windows.orderedRemove(i); break; } }
+                                    for (t.sess.windows.items, 0..) |w, i| { if (w == win2) {
+                                        _ = t.sess.windows.orderedRemove(i);
+                                        if (t.sess.active_win > i) { t.sess.active_win -= 1; } else if (t.sess.active_win == i and t.sess.active_win >= t.sess.windows.items.len and t.sess.windows.items.len > 0) { t.sess.active_win = t.sess.windows.items.len - 1; }
+                                        if (t.sess.last_win == i) t.sess.last_win = t.sess.active_win else if (t.sess.last_win > i) t.sess.last_win -= 1;
+                                        break;
+                                    } }
                                     for (s.panes.items) |pp| if (pp.window == win2) { pp.session = target; };
                                     target.windows.append(s.alloc, win2) catch { s.sendText(cl.fd, .err, "failed"); cl.close_after = true; return; };
                                     target.active_win = target.windows.items.len - 1;
                                     if (t.sess.windows.items.len == 0) { s.removeSession(t.sess); } else {
                                         if (t.sess.active_win >= t.sess.windows.items.len) t.sess.active_win = t.sess.windows.items.len - 1;
+                                        if (t.sess.last_win >= t.sess.windows.items.len) t.sess.last_win = t.sess.windows.items.len - 1;
                                         s.relayout(t.sess) catch {};
                                         s.sendSnapshot(t.sess) catch {};
                                     }
@@ -2084,8 +2123,11 @@ pub const Server = struct {
                         } else if (act == .split_vertical or act == .split_horizontal) {
                             const before = adir.len >= 2 and (adir[1] & 1) != 0;
                             const full = adir.len >= 2 and (adir[1] & 2) != 0;
-                            const cwd: ?[]const u8 = if (adir.len > 2 and adir[2..].len > 0) adir[2..] else null;
-                            s.doSplit(t.sess, act == .split_vertical, before, full, cwd);
+                            const has_pct = adir.len >= 3 and (adir[1] & 4) != 0;
+                            const pct: u8 = if (has_pct) adir[2] else 0;
+                            const cwd_off: usize = if (has_pct) 3 else 2;
+                            const cwd: ?[]const u8 = if (adir.len > cwd_off and adir[cwd_off..].len > 0) adir[cwd_off..] else null;
+                            s.doSplit(t.sess, act == .split_vertical, before, full, pct, cwd);
                         } else {
                             s.doAction(t.sess, act);
                         }
@@ -2227,7 +2269,7 @@ pub const Server = struct {
                                     const copy = s.alloc.dupe(u8, new_name) catch return;
                                     for (s.clients.items) |cc| {
                                         if (cc.session_name) |sn| {
-                                            if (sn.ptr == sess.name.ptr and sn.len == sess.name.len) cc.session_name = copy;
+                                            if (std.mem.eql(u8, sn, sess.name)) cc.session_name = copy;
                                         }
                                     }
                                     s.alloc.free(sess.name);
@@ -2254,13 +2296,19 @@ pub const Server = struct {
                                 const target = s.findSession(target_name) orelse return; // must exist
                                 if (target != sess) {
                                     for (sess.windows.items, 0..) |w, i| {
-                                        if (w == win2) { _ = sess.windows.orderedRemove(i); break; }
+                                        if (w == win2) {
+                                            _ = sess.windows.orderedRemove(i);
+                                            if (sess.active_win > i) { sess.active_win -= 1; } else if (sess.active_win == i and sess.active_win >= sess.windows.items.len and sess.windows.items.len > 0) { sess.active_win = sess.windows.items.len - 1; }
+                                            if (sess.last_win == i) sess.last_win = sess.active_win else if (sess.last_win > i) sess.last_win -= 1;
+                                            break;
+                                        }
                                     }
                                     for (s.panes.items) |pp| if (pp.window == win2) { pp.session = target; };
                                     target.windows.append(s.alloc, win2) catch return;
                                     target.active_win = target.windows.items.len - 1;
                                     if (sess.windows.items.len == 0) { s.removeSession(sess); } else {
                                         if (sess.active_win >= sess.windows.items.len) sess.active_win = sess.windows.items.len - 1;
+                                        if (sess.last_win >= sess.windows.items.len) sess.last_win = sess.windows.items.len - 1;
                                         s.relayout(sess) catch {};
                                         s.sendSnapshot(sess) catch {};
                                     }
@@ -2346,8 +2394,11 @@ pub const Server = struct {
                         } else if (act == .split_vertical or act == .split_horizontal) {
                             const before = payload.len >= 2 and (payload[1] & 1) != 0;
                             const full = payload.len >= 2 and (payload[1] & 2) != 0;
-                            const cwd: ?[]const u8 = if (payload.len > 2 and payload[2..].len > 0) payload[2..] else null;
-                            s.doSplit(sess, act == .split_vertical, before, full, cwd);
+                            const has_pct = payload.len >= 3 and (payload[1] & 4) != 0;
+                            const pct: u8 = if (has_pct) payload[2] else 0;
+                            const cwd_off: usize = if (has_pct) 3 else 2;
+                            const cwd: ?[]const u8 = if (payload.len > cwd_off and payload[cwd_off..].len > 0) payload[cwd_off..] else null;
+                            s.doSplit(sess, act == .split_vertical, before, full, pct, cwd);
                         } else {
                             s.doAction(sess, act);
                         }

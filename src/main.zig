@@ -451,6 +451,7 @@ fn runPaneSplit(ctx: *cli.Context) !u8 {
     var vertical = true;
     var before = false;
     var full = false;
+    var pct: u8 = 0;
     var cwd: ?[]const u8 = null;
     var i: usize = 0;
     const pos = ctx.positionals;
@@ -460,6 +461,7 @@ fn runPaneSplit(ctx: *cli.Context) !u8 {
         else if (std.mem.eql(u8, p, "-h")) { vertical = true; }
         else if (std.mem.eql(u8, p, "-b")) { before = true; }
         else if (std.mem.eql(u8, p, "-f")) { full = true; }
+        else if (std.mem.eql(u8, p, "-p") and i + 1 < pos.len) { i += 1; pct = std.fmt.parseInt(u8, pos[i], 10) catch 0; }
         else if (std.mem.eql(u8, p, "-c") and i + 1 < pos.len) { i += 1; cwd = pos[i]; }
         else if (std.mem.eql(u8, p, "-t") and i + 1 < pos.len) { i += 1; t = pos[i]; }
         else if (p.len > 0 and p[0] != '-') t = p;
@@ -470,7 +472,9 @@ fn runPaneSplit(ctx: *cli.Context) !u8 {
     var flags: u8 = 0;
     if (before) flags |= 1;
     if (full) flags |= 2;
+    if (pct > 0) flags |= 4;
     try buf.append(a.alloc, flags);
+    if (pct > 0) try buf.append(a.alloc, pct);
     if (cwd) |c| try buf.appendSlice(a.alloc, c);
     return try client.runAction(a.alloc, a.sock_path, t, buf.items);
 }
@@ -815,7 +819,7 @@ const pane_search_prev = cli.Command{ .name = "search-prev", .about = "Repeat la
 
 const pane_swap = cli.Command{ .name = "swap", .about = "Swap pane: pane swap [-U|-D] [TARGET]", .run = runPaneSwap };
 const pane_resize = cli.Command{ .name = "resize", .about = "Resize pane: pane resize [-L|-R|-U|-D] [PCT] [TARGET]", .run = runPaneResize };
-const pane_split = cli.Command{ .name = "split", .about = "Split pane: pane split [-h|-v] [-b] [-f] [-c DIR] [-t TARGET] [TARGET]", .run = runPaneSplit };
+const pane_split = cli.Command{ .name = "split", .about = "Split pane: pane split [-h|-v] [-b] [-f] [-p PCT] [-c DIR] [-t TARGET] [TARGET]", .run = runPaneSplit };
 const pane_break = cli.Command{ .name = "break", .about = "Break pane to window: pane break [TARGET]", .run = runPaneBreak };
 const pane_respawn = cli.Command{ .name = "respawn", .about = "Respawn pane: pane respawn [TARGET]", .run = runPaneRespawn };
 

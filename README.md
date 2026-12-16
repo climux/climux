@@ -202,7 +202,7 @@ Examples: `window close|rename|move|swap|sync|remain|last|respawn|monitor|rotate
 `pane respawn|mark|swap|swap-marked|break|join|rotate|pipe|resize|zoom|clear|last|select|split|copy-mode|copy-exit|paste|search-next|search-prev`,
 `session close|rename|clients|detach|buffer|buffer-set|buffer-clear ...`, `config set shell /bin/bash`.
 Popup/layout examples: `window popup -w 80 -h 20 -x 2 -y 1`, `window layout tiled` (or a layout string like `V500(1,2)`).
-Split/new examples: `pane split -h -c /tmp` (or `-v`, `-b` before, `-f` full window), `window new -n work -c /tmp`, `window swap 0 2`.
+Split/new examples: `pane split -h -p 30 -c /tmp` (or `-v`, `-b` before, `-f` full window), `window new -n work -c /tmp`, `window swap 0 2`.
 
 ## Mouse
 

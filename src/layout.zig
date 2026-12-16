@@ -71,6 +71,9 @@ pub fn collectIds(node: *Node, out: *std.ArrayList(u32), alloc: std.mem.Allocato
 
 /// Split leaf `target` in place. Returns false if not found.
 pub fn splitLeaf(node: *Node, target: u32, vertical: bool, new_id: u32, before: bool, alloc: std.mem.Allocator) !bool {
+    return splitLeafRatio(node, target, vertical, new_id, before, 500, alloc);
+}
+pub fn splitLeafRatio(node: *Node, target: u32, vertical: bool, new_id: u32, before: bool, ratio: u16, alloc: std.mem.Allocator) !bool {
     switch (node.kind) {
         .leaf => |id| {
             if (id != target) return false;
@@ -78,12 +81,12 @@ pub fn splitLeaf(node: *Node, target: u32, vertical: bool, new_id: u32, before: 
             const fresh = try Node.leaf(alloc, new_id);
             const l = if (before) fresh else existing;
             const r = if (before) existing else fresh;
-            node.kind = .{ .split = .{ .vertical = vertical, .left = l, .right = r } };
+            node.kind = .{ .split = .{ .vertical = vertical, .ratio = std.math.clamp(ratio, @as(u16, 100), @as(u16, 900)), .left = l, .right = r } };
             return true;
         },
         .split => |s| {
-            if (try splitLeaf(s.left, target, vertical, new_id, before, alloc)) return true;
-            return splitLeaf(s.right, target, vertical, new_id, before, alloc);
+            if (try splitLeafRatio(s.left, target, vertical, new_id, before, ratio, alloc)) return true;
+            return splitLeafRatio(s.right, target, vertical, new_id, before, ratio, alloc);
         },
     }
 }
