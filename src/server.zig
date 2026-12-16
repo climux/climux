@@ -798,6 +798,7 @@ pub const Server = struct {
         }
         if (sess.paste_buf) |b| s.alloc.free(b);
         if (sess.last_search) |b| s.alloc.free(b);
+        s.alloc.free(sess.name);
         for (s.sessions.items, 0..) |ss, i| {
             if (ss == sess) { _ = s.sessions.swapRemove(i); break; }
         }
@@ -825,11 +826,12 @@ pub const Server = struct {
             s.sendText(cl.fd, .exit, "session killed");
             cl.attached = false;
         }
+        s.alloc.free(sess.name);
     }
 
-    fn applySearch(s: *Server, sess: *Session, query: []const u8, forward: bool, wrap: bool) void {
+    fn applySearch(s: *Server, sess: *Session, query: []const u8, forward: bool, wrap: bool) bool {
         const pane = if (sess.copy) |cp| s.findPane(cp.pane) else s.activePane(sess);
-        const p = pane orelse return;
+        const p = pane orelse return false;
         const g = p.grid;
         const hlen: usize = if (g.history) |h| h.len else 0;
         if (sess.copy == null or sess.copy.?.pane != p.id) {
@@ -853,8 +855,10 @@ pub const Server = struct {
                     cp.offset = 0;
                 }
                 s.sendSnapshot(sess) catch {};
+                return true;
             }
         }
+        return false;
     }
 
     fn activePane(s: *Server, sess: *Session) ?*Pane {
@@ -872,6 +876,7 @@ pub const Server = struct {
         win.zoomed = false;
         // only if active pane has room (checked coarsely via current grid)
         const cur = s.activePane(sess) orelse return;
+        if (win.popup) |pop| { if (pop.pane_id == cur.id) return; }
         if (full) {
             if (vertical and sess.cols < 3) return;
             if (!vertical and sess.rows < 3) return;
@@ -1081,7 +1086,7 @@ pub const Server = struct {
             .copy_search_next, .copy_search_prev => {
                 const q = sess.last_search orelse return;
                 const forward = (act == .copy_search_next) == (sess.last_search_dir == 0);
-                s.applySearch(sess, q, forward, sess.last_search_wrap);
+                _ = s.applySearch(sess, q, forward, sess.last_search_wrap);
             },
             .copy_page_up, .copy_page_down, .copy_home, .copy_end => {
                 const cp = if (sess.copy) |*cp| cp else return;
@@ -1249,11 +1254,13 @@ pub const Server = struct {
             },
             .break_pane => {
                 const active = s.activePane(sess) orelse return;
+                if (win.popup) |pop| { if (pop.pane_id == active.id) return; }
                 var ids = std.ArrayList(u32).empty;
                 layout.collectIds(win.tree, &ids, s.alloc) catch return;
                 if (ids.items.len <= 1) return;
                 const replacement = layout.removeLeaf(win.tree, active.id, win.tree) orelse return;
                 win.tree = replacement;
+                win.zoomed = false;
                 var ids2 = std.ArrayList(u32).empty;
                 layout.collectIds(win.tree, &ids2, s.alloc) catch {};
                 if (ids2.items.len > 0) win.active_pane = ids2.items[0];
@@ -1263,12 +1270,14 @@ pub const Server = struct {
                 sess.windows.append(s.alloc, w) catch return;
                 sess.last_win = sess.active_win;
                 sess.active_win = sess.windows.items.len - 1;
+                s.sendFocus(active, true);
                 s.relayout(sess) catch {};
             },
             .layout_tiled => {
                 var ids = std.ArrayList(u32).empty;
                 layout.collectIds(win.tree, &ids, s.alloc) catch return;
                 if (ids.items.len <= 1) return;
+                win.zoomed = false;
                 win.tree = layout.buildTiled(s.alloc, ids.items) catch return;
                 win.layout_preset = 0;
                 s.relayout(sess) catch {};
@@ -1283,6 +1292,7 @@ pub const Server = struct {
                     .layout_main_h => .main_h,
                     else => .main_v,
                 };
+                win.zoomed = false;
                 win.tree = layout.buildPreset(s.alloc, preset, ids.items) catch return;
                 win.layout_preset = @intFromEnum(preset);
                 s.relayout(sess) catch {};
@@ -1291,6 +1301,7 @@ pub const Server = struct {
                 var ids = std.ArrayList(u32).empty;
                 layout.collectIds(win.tree, &ids, s.alloc) catch return;
                 if (ids.items.len <= 1) return;
+                win.zoomed = false;
                 const presets = [_]layout.Preset{ .tiled, .even_h, .even_v, .main_h, .main_v };
                 const next = ( @as(usize, win.layout_preset) + 1 ) % presets.len;
                 win.tree = layout.buildPreset(s.alloc, presets[next], ids.items) catch return;
@@ -1381,18 +1392,20 @@ pub const Server = struct {
     fn closePopup(s: *Server, sess: *Session, win: *Window) void {
         const pop = win.popup orelse return;
         win.popup = null;
-        if (s.findPane(pop.pane_id)) |p| s.destroyPaneRaw(p, true);
+        if (s.findPane(pop.pane_id)) |p| { s.sendFocus(p, false); s.destroyPaneRaw(p, true); }
         // restore focus to a tree pane
         if (s.findPane(win.active_pane) == null) {
             var ids = std.ArrayList(u32).empty;
             layout.collectIds(win.tree, &ids, s.alloc) catch {};
             if (ids.items.len > 0) win.active_pane = ids.items[0];
         }
+        if (s.findPane(win.active_pane)) |p| s.sendFocus(p, true);
         s.relayout(sess) catch {};
     }
 
     fn openPopup(s: *Server, sess: *Session, win: *Window, w_req: u16, h_req: u16, x_req: u16, y_req: u16, style: u8) void {
         if (win.popup != null) { s.closePopup(sess, win); return; } // toggle behavior
+        win.zoomed = false;
         const w: u16 = if (w_req > 0) @min(w_req, sess.cols -| 2) else @max(@as(u16, 20), sess.cols * 3 / 4);
         const h: u16 = if (h_req > 0) @min(h_req, sess.rows -| 2) else @max(@as(u16, 6), sess.rows * 2 / 3);
         const x: u16 = if (x_req > 0) @min(x_req, sess.cols -| w) else (sess.cols -| w) / 2;
@@ -1418,6 +1431,7 @@ pub const Server = struct {
         const dst_win = sess.windows.items[target_idx];
         if (src_win == dst_win) return;
         const pane = s.activePane(sess) orelse return;
+        if (src_win.popup) |pop| { if (pop.pane_id == pane.id) return; }
         var src_ids = std.ArrayList(u32).empty;
         try layout.collectIds(src_win.tree, &src_ids, s.alloc);
         if (src_ids.items.len <= 1) return; // keep simple: don't remove last pane/window implicitly
@@ -1435,6 +1449,7 @@ pub const Server = struct {
         if (sess.active_win != target_idx) sess.last_win = sess.active_win;
         sess.active_win = target_idx;
         dst_win.activity = false; dst_win.bell = false; dst_win.silence = false;
+        s.sendFocus(pane, true);
         try s.relayout(sess);
     }
 
@@ -1902,9 +1917,12 @@ pub const Server = struct {
                         // update attached clients
                         for (s.clients.items) |ccl| {
                             if (ccl.session_name) |sn| if (std.mem.eql(u8, sn, sess.name)) {
-                                ccl.session_name = s.alloc.dupe(u8, nn) catch ccl.session_name;
+                                const newn = s.alloc.dupe(u8, nn) catch continue;
+                                s.alloc.free(sn);
+                                ccl.session_name = newn;
                             };
                         }
+                        s.alloc.free(sess.name);
                         sess.name = nn;
                         s.sendSnapshot(sess) catch {};
                         s.sendText(cl.fd, .result, "ok");
@@ -2032,12 +2050,22 @@ pub const Server = struct {
                             layout.collectIds(win2.tree, &ids, s.alloc) catch {};
                             if (ids.items.len > 0) {
                                 if (layout.presetFromName(layout_name)) |preset| {
+                                    win2.zoomed = false;
                                     win2.tree = layout.buildPreset(s.alloc, preset, ids.items) catch { s.sendText(cl.fd, .err, "layout failed"); cl.close_after = true; return; };
                                     win2.layout_preset = @intFromEnum(preset);
                                     s.relayout(t.sess) catch {};
                                 } else if (layout.parseLayoutString(layout_name, s.alloc)) |tree| {
-                                    win2.tree = tree;
-                                    s.relayout(t.sess) catch {};
+                                    var ids2 = std.ArrayList(u32).empty;
+                                    defer ids2.deinit(s.alloc);
+                                    layout.collectIds(tree, &ids2, s.alloc) catch { layout.freeTree(s.alloc, tree); s.sendText(cl.fd, .err, "bad layout"); cl.close_after = true; return; };
+                                    var ok = ids2.items.len == ids.items.len;
+                                    if (ok) outer: for (ids.items) |id| { for (ids2.items) |id2| { if (id2 == id) continue :outer; } ok = false; break; };
+                                    if (ok) {
+                                        win2.zoomed = false;
+                                        win2.layout_preset = 0;
+                                        win2.tree = tree;
+                                        s.relayout(t.sess) catch {};
+                                    } else { layout.freeTree(s.alloc, tree); s.sendText(cl.fd, .err, "bad layout"); cl.close_after = true; return; }
                                 } else |_| { s.sendText(cl.fd, .err, "bad layout"); cl.close_after = true; return; }
                             }
                         } else if (act == .display_popup) {
@@ -2088,9 +2116,11 @@ pub const Server = struct {
                                     if (t.sess.windows.items.len == 0) { s.removeSession(t.sess); } else {
                                         if (t.sess.active_win >= t.sess.windows.items.len) t.sess.active_win = t.sess.windows.items.len - 1;
                                         if (t.sess.last_win >= t.sess.windows.items.len) t.sess.last_win = t.sess.windows.items.len - 1;
+                                        if (s.activePane(t.sess)) |p| s.sendFocus(p, true);
                                         s.relayout(t.sess) catch {};
                                         s.sendSnapshot(t.sess) catch {};
                                     }
+                                    if (s.activePane(target)) |p| s.sendFocus(p, true);
                                     s.relayout(target) catch {};
                                     s.sendSnapshot(target) catch {};
                                     s.saveState();
@@ -2309,9 +2339,11 @@ pub const Server = struct {
                                     if (sess.windows.items.len == 0) { s.removeSession(sess); } else {
                                         if (sess.active_win >= sess.windows.items.len) sess.active_win = sess.windows.items.len - 1;
                                         if (sess.last_win >= sess.windows.items.len) sess.last_win = sess.windows.items.len - 1;
+                                        if (s.activePane(sess)) |p| s.sendFocus(p, true);
                                         s.relayout(sess) catch {};
                                         s.sendSnapshot(sess) catch {};
                                     }
+                                    if (s.activePane(target)) |p| s.sendFocus(p, true);
                                     s.relayout(target) catch {};
                                     s.sendSnapshot(target) catch {};
                                     s.saveState();
@@ -2348,13 +2380,22 @@ pub const Server = struct {
                             layout.collectIds(win2.tree, &ids, s.alloc) catch return;
                             if (ids.items.len > 0) {
                                 if (layout.presetFromName(layout_name)) |preset| {
+                                    win2.zoomed = false;
                                     win2.tree = layout.buildPreset(s.alloc, preset, ids.items) catch return;
                                     win2.layout_preset = @intFromEnum(preset);
                                     s.relayout(sess) catch {};
                                 } else if (layout.parseLayoutString(layout_name, s.alloc)) |tree| {
-                                    // accept only if it references same pane ids
-                                    win2.tree = tree;
-                                    s.relayout(sess) catch {};
+                                    var ids2 = std.ArrayList(u32).empty;
+                                    defer ids2.deinit(s.alloc);
+                                    layout.collectIds(tree, &ids2, s.alloc) catch { layout.freeTree(s.alloc, tree); return; };
+                                    var ok = ids2.items.len == ids.items.len;
+                                    if (ok) outer: for (ids.items) |id| { for (ids2.items) |id2| { if (id2 == id) continue :outer; } ok = false; break; };
+                                    if (ok) {
+                                        win2.zoomed = false;
+                                        win2.layout_preset = 0;
+                                        win2.tree = tree;
+                                        s.relayout(sess) catch {};
+                                    } else layout.freeTree(s.alloc, tree);
                                 } else |_| {}
                             }
                         } else if (act == .join_pane) {
@@ -2431,7 +2472,7 @@ pub const Server = struct {
                         sess.last_search = s.alloc.dupe(u8, query) catch null;
                         sess.last_search_dir = dir & 1;
                         sess.last_search_wrap = wrap;
-                        s.applySearch(sess, query, forward, wrap);
+                        _ = s.applySearch(sess, query, forward, wrap);
                     }
                 }
             },
