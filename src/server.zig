@@ -77,6 +77,7 @@ const Session = struct {
     copy: ?Copy = null,
     border_drag: bool = false,
     marked_pane: ?u32 = null,
+    border_style: u8 = 1,
 };
 const Client = struct {
     fd: i32,
@@ -578,7 +579,7 @@ pub const Server = struct {
                     .links = g.links.items,
                     .title = g.title,
                     .floating = false,
-                    .border_style = 1,
+                    .border_style = sess.border_style,
                 });
             }
             // floating popup pane rendered on top
@@ -616,7 +617,7 @@ pub const Server = struct {
                         .saved_cx = @intCast(g.saved_cx), .saved_cy = @intCast(g.saved_cy),
                         .alt = g.alt, .pending_wrap = g.pending_wrap, .saved_main = g.saved_main,
                         .copy_view = copy_view, .links = g.links.items,
-                        .title = g.title, .floating = true, .border_style = 2,
+                        .title = g.title, .floating = true, .border_style = if (sess.border_style == 0) 2 else sess.border_style,
                     });
                 }
             }
@@ -1347,6 +1348,7 @@ pub const Server = struct {
                 cl.ambiguous_wide = h.ambiguous_wide;
                 cl.cols = cols;
                 cl.rows = rows;
+                sess.border_style = h.border_style;
                 sess.copy = null; // a new attachment always starts live
                 s.recomputeSize(sess);
                 try s.relayout(sess);

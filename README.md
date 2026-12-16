@@ -96,6 +96,7 @@ Two files under `~/.config/climux/` (or `$XDG_CONFIG_HOME/climux/`):
    - `base-index` = `0`-`99` (default `1`)
    - `ambiguous-width` = `wide`|`narrow` (default `narrow`)
    - `theme` = `dark`|`light` (default `dark`)
+   - `border-style` = `single`|`double`|`heavy`|`none` (default `single`)
    - `bind_<key>` = `<action>|none` (e.g. `climux config bind x kill-pane`, `climux config unbind x`)
    - `env_<NAME>` = value for newly spawned panes (e.g. `climux config set env_EDITOR nvim`, `config get env_EDITOR`, `config unset env_EDITOR`)
 

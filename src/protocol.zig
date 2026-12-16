@@ -143,6 +143,7 @@ pub const Hello = struct {
     readonly: bool = false,
     copy_on_select: bool = false,
     ambiguous_wide: bool = false,
+    border_style: u8 = 1,
 };
 
 pub const HelloFlags = struct {
@@ -192,6 +193,7 @@ pub fn helloPayload(alloc: std.mem.Allocator, h: Hello) ![]u8 {
     if (h.copy_on_select) flags |= HelloFlags.copy_on_select;
     if (h.ambiguous_wide) flags |= HelloFlags.ambiguous_wide;
     try b.append(alloc, flags);
+    try b.append(alloc, h.border_style);
     return b.toOwnedSlice(alloc);
 }
 
@@ -206,12 +208,14 @@ pub fn parseHello(p: []const u8) !Hello {
     var dir: []const u8 = "";
     const after = 9 + nlen;
     var flags: u8 = 0;
+    var border_style: u8 = 1;
     if (p.len >= after + 2) {
         const dlen: usize = std.mem.readInt(u16, p[after..][0..2], .little);
         if (p.len >= after + 2 + dlen) {
             dir = p[after + 2 .. after + 2 + dlen];
             const fpos = after + 2 + dlen;
             if (p.len > fpos) flags = p[fpos];
+            if (p.len > fpos + 1) border_style = p[fpos + 1];
         }
     }
     return .{
@@ -225,6 +229,7 @@ pub fn parseHello(p: []const u8) !Hello {
         .readonly = flags & HelloFlags.readonly != 0,
         .copy_on_select = flags & HelloFlags.copy_on_select != 0,
         .ambiguous_wide = flags & HelloFlags.ambiguous_wide != 0,
+        .border_style = border_style,
     };
 }
 
