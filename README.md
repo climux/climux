@@ -100,7 +100,7 @@ Two files under `~/.config/climux/` (or `$XDG_CONFIG_HOME/climux/`):
    - `border-style` = `single`|`double`|`heavy`|`none`|`active-only` (default `single`)
    - `pane-border-status` = `off`|`top`|`bottom` (default `top`)
    - `status-position` = `top`|`bottom` (default `bottom`)
-   - `status-left` = literal string (default empty = `[session] `). Tokens: `#S` session, `#W` window name, `#I` window index, `#T` UTC time (HH:MM), `#P` active pane id, `#H` hostname, `##` literal `#`
+   - `status-left` = literal string (default empty = `[session] `). Tokens: `#S` session, `#W` window name, `#I` window index, `#T` UTC time (HH:MM), `#P` active pane id, `#H` hostname, `#F` pane cwd, `##` literal `#`
    - `status-right` = literal string (default empty = cwd). Same tokens as `status-left`.
    - `status-interval` = seconds `0`-`3600` (default `15`; `0` disables periodic refresh)
    - `bind_<key>` = `<action>|none` (e.g. `climux config bind x kill-pane`, `climux config unbind x`)
@@ -201,15 +201,16 @@ Popup/layout examples: `window popup -w 80 -h 20 -x 2 -y 1`, `window layout tile
 
 Mouse reporting is enabled while attached when `config mouse=on` (default; SGR encoding, restored on exit).
 Click focuses a pane; the wheel scrolls copy mode, entering it when the pane
-app does not use the mouse; drag selects in copy mode, double-click selects a
-word, and `y` yanks. `climux config set copy-on-select on` auto-yanks on mouse release after a selection. When the pane app enables mouse tracking (vim, htop, ...)
+app does not use the mouse; drag selects in copy mode (word-wise after double-click, line-wise after triple-click), double-click selects a word, right-click exits copy mode, and `y` yanks. `climux config set copy-on-select on` auto-yanks on mouse release after a selection. When the pane app enables mouse tracking (vim, htop, ...)
 events are forwarded to it in the encoding it asked for; hold `Shift` to select
-locally instead. Middle-click paste is not implemented. Set `climux config set mouse off` to disable.
+locally instead. Middle-click pastes the system clipboard into the pane when the pane app is not tracking mouse. Set `climux config set mouse off` to disable.
 
-Status row (tabs): left-press the session name to switch sessions; left-press a
+Status row (tabs): left-press the session name to switch sessions; left-press/drag a
 window tab to activate it; middle-press a window tab to close it; right-press a
-window tab for a Rename/Close menu (Rename opens a status-row prompt); left-press `+`
-to create a window. Status-left/right are configurable (`status-left`/`status-right`, tokens `#S/#W/#I/#T/#P/#H/##`); right side defaults to the active pane's cwd, and `status-interval` controls periodic refresh. Pane borders show pane id/title on the border gap (`*` = active, `Z` = zoomed; `pane-border-status` top/bottom/off), and floating popup panes render as an overlay (position/size/border configurable via `window popup`).
+window tab for a Rename/Close menu (Rename opens a status-row prompt); right-click
+empty status opens the main menu; mouse wheel on status switches windows; middle-click
+empty status or left-press `+` creates a window. Status-left/right are configurable
+(`status-left`/`status-right`, tokens `#S/#W/#I/#T/#P/#H/#F/##`); right side defaults to the active pane's cwd, and `status-interval` controls periodic refresh. Pane borders show pane id/title on the border gap (`*` = active, `Z` = zoomed; `pane-border-status` top/bottom/off), and floating popup panes render as an overlay (position/size/border configurable via `window popup`).
 
 ## Pane shell
 

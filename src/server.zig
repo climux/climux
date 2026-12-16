@@ -65,12 +65,18 @@ const Pos = struct { line: usize, col: usize };
 fn posEq(a: Pos, b: Pos) bool {
     return a.line == b.line and a.col == b.col;
 }
+fn posLt(a: Pos, b: Pos) bool {
+    return a.line < b.line or (a.line == b.line and a.col < b.col);
+}
 const Copy = struct {
     pane: u32,
     offset: usize, // lines back from live (0 = live)
     cursor: Pos,
     anchor: ?Pos = null,
     linewise: bool = false,
+    wordwise: bool = false,
+    origin_a: Pos = .{ .line = 0, .col = 0 },
+    origin_b: Pos = .{ .line = 0, .col = 0 },
     rect: bool = false,
 };
 const Session = struct {
@@ -251,7 +257,13 @@ fn baseName(path: []const u8) []const u8 {
 }
 
 fn isWordCell(cell: vt.Cell) bool {
-    return cell.cp != 0 and cell.cp != ' ' and cell.cp != '\t';
+    const cp = cell.cp;
+    if (cp == 0 or cp <= ' ' or cp == 0x7f) return false;
+    if (cp > 0x7f) return true;
+    return switch (cp) {
+        '!'...'/', ':'...'@', '['...'^', '`', '{'...'~' => false,
+        else => true,
+    };
 }
 
 /// Word (non-space run) around `pos`, clamped to its line.
@@ -1401,6 +1413,15 @@ pub const Server = struct {
         }
         switch (ev.kind) {
             protocol.MouseKind.press => {
+                if (ev.button == 2) {
+                    if (sess.copy) |*cp| {
+                        if (cp.pane == pane.id) {
+                            sess.copy = null;
+                            try s.sendSnapshot(sess);
+                        }
+                    }
+                    return;
+                }
                 const off: usize = if (sess.copy) |cp| (if (cp.pane == pane.id) cp.offset else 0) else 0;
                 const pos = cellPos(g, off, vp.row, vp.col);
                 // A second press on an unextended one-cell selection = double click.
@@ -1420,18 +1441,23 @@ pub const Server = struct {
                     cp.cursor = pos;
                     cp.anchor = pos;
                     cp.linewise = false;
+                    cp.wordwise = false;
                 }
                 if (dbl) {
                     if (sess.copy) |*cp| {
                         const wb = wordBounds(g, cp.offset, pos);
                         cp.anchor = wb.start;
                         cp.cursor = wb.end;
+                        cp.wordwise = true;
+                        cp.origin_a = wb.start;
+                        cp.origin_b = wb.end;
                     }
                 } else if (triple) {
                     if (sess.copy) |*cp| {
                         cp.anchor = .{ .line = pos.line, .col = 0 };
                         cp.cursor = .{ .line = pos.line, .col = g.cols - 1 };
                         cp.linewise = true;
+                        cp.wordwise = false;
                     }
                 }
                 try s.sendSnapshot(sess);
@@ -1439,8 +1465,22 @@ pub const Server = struct {
             protocol.MouseKind.drag => {
                 if (sess.copy) |*cp| {
                     if (cp.pane == pane.id) {
-                        cp.cursor = cellPos(g, cp.offset, vp.row, vp.col);
-                        cp.linewise = false;
+                        const p = cellPos(g, cp.offset, vp.row, vp.col);
+                        if (cp.wordwise) {
+                            const wb = wordBounds(g, cp.offset, p);
+                            if (posLt(wb.start, cp.origin_a)) {
+                                cp.anchor = wb.start;
+                                cp.cursor = cp.origin_b;
+                            } else if (posLt(cp.origin_b, wb.end)) {
+                                cp.anchor = cp.origin_a;
+                                cp.cursor = wb.end;
+                            } else {
+                                cp.anchor = cp.origin_a;
+                                cp.cursor = cp.origin_b;
+                            }
+                        } else {
+                            cp.cursor = p;
+                        }
                         try s.sendSnapshot(sess);
                     }
                 }

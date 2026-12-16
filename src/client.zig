@@ -179,6 +179,44 @@ fn copyExternal(io: std.Io, text: []const u8) void {
     }
 }
 
+fn readExternalClipboard(io: std.Io, alloc: std.mem.Allocator) ?[]u8 {
+    const tries = [_][]const []const u8{
+        &.{ "wl-paste", "-n" },
+        &.{ "xclip", "-selection", "clipboard", "-o" },
+        &.{ "xsel", "-b", "-o" },
+        &.{"pbpaste"},
+    };
+    for (tries) |argv| {
+        var child = std.process.spawn(io, .{
+            .argv = argv,
+            .stdin = .ignore,
+            .stdout = .pipe,
+            .stderr = .ignore,
+        }) catch continue;
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(alloc);
+        if (child.stdout) |f| {
+            var buf: [4096]u8 = undefined;
+            while (true) {
+                const n = f.readStreaming(io, &.{&buf}) catch break;
+                if (n == 0) break;
+                out.appendSlice(alloc, buf[0..n]) catch break;
+                if (out.items.len > 1024 * 1024) break;
+            }
+        }
+        const term = child.wait(io) catch {
+            out.deinit(alloc);
+            continue;
+        };
+        switch (term) {
+            .exited => |code| if (code == 0) return out.toOwnedSlice(alloc) catch null,
+            else => {},
+        }
+        out.deinit(alloc);
+    }
+    return null;
+}
+
 fn queryCommand(alloc: std.mem.Allocator, sock_path: []const u8, cmd: protocol.CmdKind, name: []const u8) ![]u8 {
     try ensureServer(alloc, sock_path);
     const fd = try pty.connectUnix(sock_path);
@@ -1392,6 +1430,19 @@ const Client = struct {
         for (self.panes.items) |p| if (p.active) return p;
         return if (self.panes.items.len > 0) self.panes.items[0] else null;
     }
+
+    fn paneAt(self: *Client, x: u16, y: u16) ?PaneState {
+        var i: usize = self.panes.items.len;
+        while (i > 0) {
+            i -= 1;
+            const p = self.panes.items[i];
+            if (p.floating and x >= p.x and x < p.x + p.w and y >= p.y and y < p.y + p.h) return p;
+        }
+        for (self.panes.items) |p| {
+            if (!p.floating and x >= p.x and x < p.x + p.w and y >= p.y and y < p.y + p.h) return p;
+        }
+        return null;
+    }
     /// Place the cursor at (cx, cy) inside pane `p`, clamped to its box.
     fn placeCursorAt(out: *std.ArrayList(u8), alloc: std.mem.Allocator, p: PaneState, cx_in: usize, cy_in: usize, yoff: u16) !void {
         var tmp: [32]u8 = undefined;
@@ -1606,6 +1657,11 @@ const Client = struct {
                         col_used += hn.len;
                         i += 2;
                         continue;
+                    } else if (tok == 'F') {
+                        try out.appendSlice(self.alloc, self.cwd);
+                        col_used += self.cwd.len;
+                        i += 2;
+                        continue;
                     } else if (tok == '#') {
                         try out.append(self.alloc, '#');
                         col_used += 1;
@@ -1653,8 +1709,9 @@ const Client = struct {
         try out.appendSlice(self.alloc, plus);
         col_used += plus.len;
         const in_copy = blk: { for (self.panes.items) |p| { if (p.copy_view != null) break :blk true; } break :blk false; };
-        const mode_label: []const u8 = if (in_copy) "[copy] " else "";
-        const mode_draw: []const u8 = if (in_copy) "\x1b[1m[copy]\x1b[22m " else "";
+        const mouse_on = if (self.activePane()) |ap| ap.mouse_mode != 0 else false;
+        const mode_label: []const u8 = if (in_copy) "[copy] " else if (mouse_on) "[mouse] " else "";
+        const mode_draw: []const u8 = if (in_copy) "\x1b[1m[copy]\x1b[22m " else if (mouse_on) "\x1b[2m[mouse]\x1b[22m " else "";
         var rbuf: [256]u8 = undefined;
         var rlen: usize = 0;
         const right_src: []const u8 = if (self.status_right.len > 0) self.status_right else self.cwd;
@@ -1706,6 +1763,12 @@ const Client = struct {
                         const hn = hostName(&hbuf);
                         const n = @min(hn.len, rbuf.len - rlen);
                         @memcpy(rbuf[rlen..][0..n], hn[0..n]);
+                        rlen += n;
+                        i += 2;
+                        continue;
+                    } else if (tok == 'F') {
+                        const n = @min(self.cwd.len, rbuf.len - rlen);
+                        @memcpy(rbuf[rlen..][0..n], self.cwd[0..n]);
                         rlen += n;
                         i += 2;
                         continue;
@@ -2074,8 +2137,8 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                         if (m.ev.kind == mouse_press and on_status and m.ev.x >= 1 and m.ev.x <= name_end) {
                             cl.openSessionMenu(sock_path, m.ev.x, m.ev.y) catch {};
                             cl.drawAll() catch {};
-                        } else if (m.ev.kind == mouse_press and m.ev.button == 0 and hit_tab != null) {
-                            // left click on window tab => activate
+                        } else if ((m.ev.kind == mouse_press or m.ev.kind == mouse_drag) and m.ev.button == 0 and hit_tab != null) {
+                            // left click/drag on window tab => activate
                             var p: [3]u8 = undefined;
                             p[0] = @intFromEnum(protocol.Action.select_window);
                             std.mem.writeInt(u16, p[1..3], hit_tab.?, .little);
@@ -2092,13 +2155,35 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                             // right click on window tab => menu
                             cl.openWindowTabMenu(hit_tab.?, m.ev.x, m.ev.y) catch {};
                             cl.drawAll() catch {};
+                        } else if (m.ev.kind == mouse_press and m.ev.button == 2 and on_status) {
+                            cl.clearMenu();
+                            cl.menu = .{ .items = &menu_items, .selected = 0, .x = m.ev.x, .y = m.ev.y };
+                            cl.menu_input = .{};
+                            cl.menu_kind = .actions;
+                            cl.drawAll() catch {};
+                        } else if (m.ev.kind == mouse_press and m.ev.button == 1 and on_status) {
+                            const one = [_]u8{@intFromEnum(protocol.Action.new_window)};
+                            sendFrame(alloc, fd, .action, &one) catch {};
                         } else if (m.ev.kind == mouse_press and on_status and m.ev.x >= plus_x and m.ev.x < plus_x +| 3) {
                             const one = [_]u8{@intFromEnum(protocol.Action.new_window)};
+                            sendFrame(alloc, fd, .action, &one) catch {};
+                        } else if (on_status and (m.ev.kind == mouse_wheel_up or m.ev.kind == mouse_wheel_down)) {
+                            const act: protocol.Action = if (m.ev.kind == mouse_wheel_up) .prev_window else .next_window;
+                            const one = [_]u8{@intFromEnum(act)};
                             sendFrame(alloc, fd, .action, &one) catch {};
                         } else if (!on_status) {
                             var ev = m.ev;
                             if (cl.status_top) ev.y -|= 1;
-                            try sendMouse(alloc, fd, ev);
+                            const target = cl.paneAt(ev.x, ev.y);
+                            const tracks = if (target) |tp| tp.mouse_mode != 0 else false;
+                            if (ev.kind == mouse_press and ev.button == 1 and !tracks) {
+                                if (readExternalClipboard(io, alloc)) |txt| {
+                                    defer alloc.free(txt);
+                                    if (txt.len > 0) sendFrame(alloc, fd, .input, txt) catch {};
+                                }
+                            } else {
+                                try sendMouse(alloc, fd, ev);
+                            }
                         }
                     }
                     mi += m.len;
