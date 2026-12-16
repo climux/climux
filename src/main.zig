@@ -219,15 +219,12 @@ fn runSessionList(ctx: *cli.Context) !u8 {
 
 fn runSessionKill(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
-    if (ctx.positionals.len == 0) {
+    if (ctx.positionals.len != 1) {
         std.debug.print("climux: session kill needs NAME\n", .{});
         return 1;
     }
-    if (ctx.positionals.len > 1) {
-        std.debug.print("climux: unknown argument '{s}'\n", .{ctx.positionals[1]});
-        return 1;
-    }
     if (!validName(ctx.positionals[0])) {
+        std.debug.print("climux: bad session name\n", .{});
         return 1;
     }
     return try client.runCommand(a.alloc, a.sock_path, .kill_session, ctx.positionals[0]);
@@ -240,6 +237,80 @@ fn runServerKill(ctx: *cli.Context) !u8 {
         return 1;
     }
     return try client.runCommand(a.alloc, a.sock_path, .kill_server, "");
+}
+
+fn runSessionHas(ctx: *cli.Context) !u8 {
+    const a = getApp(ctx);
+    if (ctx.positionals.len != 1) { std.debug.print("climux: session has needs NAME\n", .{}); return 1; }
+    return try client.runCommand(a.alloc, a.sock_path, .has_session, ctx.positionals[0]);
+}
+fn runSessionRename(ctx: *cli.Context) !u8 {
+    const a = getApp(ctx);
+    if (ctx.positionals.len != 2) { std.debug.print("climux: session rename needs OLD NEW\n", .{}); return 1; }
+    return try client.runCommandWithDir(a.alloc, a.sock_path, .rename_session, ctx.positionals[0], ctx.positionals[1]);
+}
+fn runWindowList(ctx: *cli.Context) !u8 {
+    const a = getApp(ctx);
+    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else "default";
+    return try client.runCommand(a.alloc, a.sock_path, .list_windows, t);
+}
+fn runWindowNew(ctx: *cli.Context) !u8 {
+    const a = getApp(ctx);
+    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else "default";
+    return try client.runCommand(a.alloc, a.sock_path, .new_window, t);
+}
+fn runWindowKill(ctx: *cli.Context) !u8 {
+    const a = getApp(ctx);
+    if (ctx.positionals.len != 1) { std.debug.print("climux: window kill needs TARGET\n", .{}); return 1; }
+    return try client.runCommand(a.alloc, a.sock_path, .kill_window, ctx.positionals[0]);
+}
+fn runWindowSelect(ctx: *cli.Context) !u8 {
+    const a = getApp(ctx);
+    if (ctx.positionals.len != 1) { std.debug.print("climux: window select needs TARGET\n", .{}); return 1; }
+    return try client.runCommand(a.alloc, a.sock_path, .select_window, ctx.positionals[0]);
+}
+fn runWindowRename(ctx: *cli.Context) !u8 {
+    const a = getApp(ctx);
+    if (ctx.positionals.len != 2) { std.debug.print("climux: window rename needs TARGET NEW-NAME\n", .{}); return 1; }
+    return try client.runCommandWithDir(a.alloc, a.sock_path, .rename_window, ctx.positionals[0], ctx.positionals[1]);
+}
+fn runWindowNext(ctx: *cli.Context) !u8 {
+    const a = getApp(ctx);
+    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else "default";
+    return try client.runCommand(a.alloc, a.sock_path, .next_window, t);
+}
+fn runWindowPrev(ctx: *cli.Context) !u8 {
+    const a = getApp(ctx);
+    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else "default";
+    return try client.runCommand(a.alloc, a.sock_path, .prev_window, t);
+}
+fn runPaneList(ctx: *cli.Context) !u8 {
+    const a = getApp(ctx);
+    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else "default";
+    return try client.runCommand(a.alloc, a.sock_path, .list_panes, t);
+}
+fn runPaneKill(ctx: *cli.Context) !u8 {
+    const a = getApp(ctx);
+    if (ctx.positionals.len != 1) { std.debug.print("climux: pane kill needs TARGET\n", .{}); return 1; }
+    return try client.runCommand(a.alloc, a.sock_path, .kill_pane, ctx.positionals[0]);
+}
+fn runPaneSelect(ctx: *cli.Context) !u8 {
+    const a = getApp(ctx);
+    if (ctx.positionals.len != 1) { std.debug.print("climux: pane select needs TARGET\n", .{}); return 1; }
+    return try client.runCommand(a.alloc, a.sock_path, .select_pane, ctx.positionals[0]);
+}
+fn runPaneSend(ctx: *cli.Context) !u8 {
+    const a = getApp(ctx);
+    if (ctx.positionals.len < 2) { std.debug.print("climux: pane send needs TARGET TEXT...\n", .{}); return 1; }
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(a.alloc);
+    for (ctx.positionals[1..], 0..) |p, i| { if (i > 0) try buf.append(a.alloc, ' '); try buf.appendSlice(a.alloc, p); }
+    return try client.runCommandWithDir(a.alloc, a.sock_path, .send_keys, ctx.positionals[0], buf.items);
+}
+fn runPaneCapture(ctx: *cli.Context) !u8 {
+    const a = getApp(ctx);
+    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else "default";
+    return try client.runCommand(a.alloc, a.sock_path, .capture_pane, t);
 }
 
 fn unknownSession(cmd: *const cli.Command, name: []const u8) anyerror!u8 {
@@ -288,7 +359,7 @@ const session_cmd = cli.Command{
     .about = "Manage sessions",
     .run = runSession,
     .on_unknown_command = unknownSession,
-    .commands = &.{ &session_new, &session_list, &session_kill },
+    .commands = &.{ &session_new, &session_list, &session_kill, &session_has, &session_rename },
 };
 
 const attach_cmd = cli.Command{
@@ -320,10 +391,43 @@ const server_cmd = cli.Command{
 
 const version_cmd = cli.Command{ .name = "version", .about = "Print version", .run = runVersion };
 
+const session_has = cli.Command{ .name = "has", .about = "Exit 0 if session exists", .run = runSessionHas };
+const session_rename = cli.Command{ .name = "rename", .about = "Rename session: session rename OLD NEW", .run = runSessionRename };
+
+fn unknownWindow(cmd: *const cli.Command, name: []const u8) anyerror!u8 {
+    std.debug.print("climux: unknown command 'window {s}'\n", .{name});
+    try cmd.printHelp();
+    return 1;
+}
+fn unknownPane(cmd: *const cli.Command, name: []const u8) anyerror!u8 {
+    std.debug.print("climux: unknown command 'pane {s}'\n", .{name});
+    try cmd.printHelp();
+    return 1;
+}
+fn runWindow(ctx: *cli.Context) !u8 { _ = ctx; std.debug.print("climux: unknown command 'window'\n", .{}); try window_cmd.printHelp(); return 1; }
+fn runPane(ctx: *cli.Context) !u8 { _ = ctx; std.debug.print("climux: unknown command 'pane'\n", .{}); try pane_cmd.printHelp(); return 1; }
+
+const window_new = cli.Command{ .name = "new", .about = "Create window in session (default: default)", .run = runWindowNew };
+const window_list = cli.Command{ .name = "list", .about = "List windows: window list [SESSION]", .run = runWindowList };
+const window_kill = cli.Command{ .name = "kill", .about = "Kill window: window kill TARGET", .run = runWindowKill };
+const window_select = cli.Command{ .name = "select", .about = "Select window: window select TARGET", .run = runWindowSelect };
+const window_rename = cli.Command{ .name = "rename", .about = "Rename window: window rename TARGET NEW-NAME", .run = runWindowRename };
+const window_next = cli.Command{ .name = "next", .about = "Next window: window next [SESSION]", .run = runWindowNext };
+const window_prev = cli.Command{ .name = "prev", .about = "Previous window: window prev [SESSION]", .run = runWindowPrev };
+
+const pane_list = cli.Command{ .name = "list", .about = "List panes: pane list [TARGET]", .run = runPaneList };
+const pane_kill = cli.Command{ .name = "kill", .about = "Kill pane: pane kill TARGET", .run = runPaneKill };
+const pane_select = cli.Command{ .name = "select", .about = "Select pane: pane select TARGET", .run = runPaneSelect };
+const pane_send = cli.Command{ .name = "send", .about = "Send text: pane send TARGET TEXT...", .run = runPaneSend };
+const pane_capture = cli.Command{ .name = "capture", .about = "Capture pane text: pane capture [TARGET]", .run = runPaneCapture };
+
+const window_cmd = cli.Command{ .name = "window", .about = "Manage windows", .run = runWindow, .on_unknown_command = unknownWindow, .commands = &.{ &window_new, &window_list, &window_kill, &window_select, &window_rename, &window_next, &window_prev } };
+const pane_cmd = cli.Command{ .name = "pane", .about = "Manage panes", .run = runPane, .on_unknown_command = unknownPane, .commands = &.{ &pane_list, &pane_kill, &pane_select, &pane_send, &pane_capture } };
+
 const root = cli.Command{
     .name = "climux",
     .about = "Terminal multiplexer",
     .run = runDefault,
     .on_unknown_command = unknownRoot,
-    .commands = &.{ &session_cmd, &attach_cmd, &server_cmd, &version_cmd },
+    .commands = &.{ &session_cmd, &attach_cmd, &window_cmd, &pane_cmd, &server_cmd, &version_cmd },
 };

@@ -332,6 +332,54 @@ pub const Server = struct {
         for (s.sessions.items) |sess| if (std.mem.eql(u8, sess.name, name)) return sess;
         return null;
     }
+
+    const Target = struct { sess: *Session, win: ?*Window = null, pane: ?*Pane = null };
+
+    fn resolveTarget(s: *Server, spec: []const u8) ?Target {
+        // minimal target syntax: "session", "session:winIdx", "session:winIdx.paneIdx"
+        // (win/pane indices are 0-based; empty session means first session)
+        var sess_name = spec;
+        var win_part: ?[]const u8 = null;
+        var pane_part: ?[]const u8 = null;
+        if (std.mem.indexOfScalar(u8, spec, ':')) |ci| {
+            sess_name = spec[0..ci];
+            const rest = spec[ci + 1 ..];
+            if (std.mem.indexOfScalar(u8, rest, '.')) |di| {
+                win_part = rest[0..di];
+                pane_part = rest[di + 1 ..];
+            } else if (rest.len > 0) {
+                win_part = rest;
+            }
+        }
+        const sess = if (sess_name.len == 0)
+            (if (s.sessions.items.len > 0) s.sessions.items[0] else return null)
+        else
+            s.findSession(sess_name) orelse return null;
+        var t: Target = .{ .sess = sess };
+        if (win_part) |wp| {
+            const wi = std.fmt.parseInt(usize, wp, 10) catch return null;
+            if (wi >= sess.windows.items.len) return null;
+            t.win = sess.windows.items[wi];
+        } else {
+            t.win = activeWindow(sess);
+        }
+        if (pane_part) |pp| {
+            const pi = std.fmt.parseInt(usize, pp, 10) catch return null;
+            // pane index: Nth pane in session pane list belonging to target window
+            const win = t.win orelse return null;
+            var n: usize = 0;
+            for (s.panes.items) |p| {
+                if (p.session == sess and p.window == win and !p.dead) {
+                    if (n == pi) { t.pane = p; break; }
+                    n += 1;
+                }
+            }
+            if (t.pane == null) return null;
+        } else if (t.win) |win| {
+            t.pane = s.findPane(win.active_pane);
+        }
+        return t;
+    }
     fn findPane(s: *Server, id: u32) ?*Pane {
         for (s.panes.items) |p| if (p.id == id) return p;
         return null;
@@ -1245,6 +1293,10 @@ pub const Server = struct {
                         s.sendText(cl.fd, .result, out.items);
                         cl.close_after = true;
                     },
+                    .has_session => {
+                        if (s.findSession(h.name) == null) s.sendText(cl.fd, .err, "no such session") else s.sendText(cl.fd, .result, "ok");
+                        cl.close_after = true;
+                    },
                     .kill_session => {
                         const sess = s.findSession(h.name) orelse {
                             s.sendText(cl.fd, .err, "no such session");
@@ -1268,6 +1320,153 @@ pub const Server = struct {
                             _ = try s.newSession(h.name, cols, rows, cwd);
                             s.sendText(cl.fd, .result, "created");
                         }
+                        cl.close_after = true;
+                    },
+                    .new_window => {
+                        const t = s.resolveTarget(if (h.name.len > 0) h.name else "default") orelse { s.sendText(cl.fd, .err, "no such session"); cl.close_after = true; return; };
+                        const win = s.newWindow(t.sess, std.math.cast(u16, t.sess.cols) orelse 80, std.math.cast(u16, t.sess.rows) orelse 24) catch { s.sendText(cl.fd, .err, "failed"); cl.close_after = true; return; };
+                        t.sess.active_win = t.sess.windows.items.len - 1;
+                        _ = win;
+                        s.relayout(t.sess) catch {};
+                        s.sendText(cl.fd, .result, "created");
+                        cl.close_after = true;
+                    },
+                    .kill_window, .kill_pane => {
+                        const t = s.resolveTarget(h.name) orelse { s.sendText(cl.fd, .err, "no such target"); cl.close_after = true; return; };
+                        if (h.cmd == .kill_pane) {
+                            const p = t.pane orelse { s.sendText(cl.fd, .err, "no such pane"); cl.close_after = true; return; };
+                            s.destroyPane(p, true);
+                        } else {
+                            const win = t.win orelse { s.sendText(cl.fd, .err, "no such window"); cl.close_after = true; return; };
+                            var ids = std.ArrayList(u32).empty;
+                            layout.collectIds(win.tree, &ids, s.alloc) catch {};
+                            for (t.sess.windows.items, 0..) |w, i| { if (w == win) { _ = t.sess.windows.swapRemove(i); break; } }
+                            for (ids.items) |id| {
+                                if (s.findPane(id)) |p| {
+                                    pty.closeFd(p.fd);
+                                    pty.killPid(p.pid, 9);
+                                    for (s.panes.items, 0..) |pp, idx| { if (pp == p) { _ = s.panes.swapRemove(idx); break; } }
+                                }
+                            }
+                            if (t.sess.windows.items.len == 0) { s.removeSession(t.sess); } else {
+                                if (t.sess.active_win >= t.sess.windows.items.len) t.sess.active_win = t.sess.windows.items.len - 1;
+                                s.relayout(t.sess) catch {};
+                            }
+                        }
+                        s.sendText(cl.fd, .result, "killed");
+                        cl.close_after = true;
+                    },
+                    .select_window => {
+                        const t = s.resolveTarget(h.name) orelse { s.sendText(cl.fd, .err, "no such target"); cl.close_after = true; return; };
+                        const win = t.win orelse { s.sendText(cl.fd, .err, "no such window"); cl.close_after = true; return; };
+                        for (t.sess.windows.items, 0..) |w, i| if (w == win) { t.sess.active_win = i; break; };
+                        s.sendText(cl.fd, .result, "ok");
+                        cl.close_after = true;
+                    },
+                    .select_pane => {
+                        const t = s.resolveTarget(h.name) orelse { s.sendText(cl.fd, .err, "no such target"); cl.close_after = true; return; };
+                        const p = t.pane orelse { s.sendText(cl.fd, .err, "no such pane"); cl.close_after = true; return; };
+                        if (t.win) |win| win.active_pane = p.id;
+                        s.sendText(cl.fd, .result, "ok");
+                        cl.close_after = true;
+                    },
+                    .next_window, .prev_window => {
+                        const t = s.resolveTarget(if (h.name.len > 0) h.name else "default") orelse { s.sendText(cl.fd, .err, "no such session"); cl.close_after = true; return; };
+                        const n = t.sess.windows.items.len;
+                        if (n > 0) {
+                            t.sess.active_win = if (h.cmd == .next_window) (t.sess.active_win + 1) % n else (t.sess.active_win + n - 1) % n;
+                        }
+                        s.relayout(t.sess) catch {};
+                        s.sendText(cl.fd, .result, "ok");
+                        cl.close_after = true;
+                    },
+                    .rename_session => {
+                        const sess = s.findSession(h.name) orelse { s.sendText(cl.fd, .err, "no such session"); cl.close_after = true; return; };
+                        if (h.dir.len == 0) { s.sendText(cl.fd, .err, "missing name"); cl.close_after = true; return; }
+                        if (s.findSession(h.dir) != null) { s.sendText(cl.fd, .err, "session exists"); cl.close_after = true; return; }
+                        const nn = s.alloc.dupe(u8, h.dir) catch { s.sendText(cl.fd, .err, "oom"); cl.close_after = true; return; };
+                        // update attached clients
+                        for (s.clients.items) |ccl| {
+                            if (ccl.session_name) |sn| if (std.mem.eql(u8, sn, sess.name)) {
+                                ccl.session_name = s.alloc.dupe(u8, nn) catch ccl.session_name;
+                            };
+                        }
+                        sess.name = nn;
+                        s.sendText(cl.fd, .result, "ok");
+                        cl.close_after = true;
+                    },
+                    .rename_window => {
+                        const t = s.resolveTarget(h.name) orelse { s.sendText(cl.fd, .err, "no such target"); cl.close_after = true; return; };
+                        const win = t.win orelse { s.sendText(cl.fd, .err, "no such window"); cl.close_after = true; return; };
+                        if (h.dir.len == 0) { s.sendText(cl.fd, .err, "missing name"); cl.close_after = true; return; }
+                        win.name = s.alloc.dupe(u8, h.dir) catch win.name;
+                        win.manual_name = true;
+                        s.sendText(cl.fd, .result, "ok");
+                        cl.close_after = true;
+                    },
+                    .list_windows => {
+                        const t = s.resolveTarget(if (h.name.len > 0) h.name else "default") orelse { s.sendText(cl.fd, .err, "no such session"); cl.close_after = true; return; };
+                        var out = std.ArrayList(u8).empty;
+                        for (t.sess.windows.items, 0..) |w, i| {
+                            var tmp: [128]u8 = undefined;
+                            const line = std.fmt.bufPrint(&tmp, "{d}: {s}{s}\n", .{ i, if (w.name.len > 0) w.name else "(unnamed)", if (i == t.sess.active_win) " (active)" else "" }) catch "";
+                            try out.appendSlice(s.alloc, line);
+                        }
+                        s.sendText(cl.fd, .result, out.items);
+                        cl.close_after = true;
+                    },
+                    .list_panes => {
+                        const t = s.resolveTarget(if (h.name.len > 0) h.name else "default") orelse { s.sendText(cl.fd, .err, "no such session"); cl.close_after = true; return; };
+                        var out = std.ArrayList(u8).empty;
+                        const win = t.win orelse { s.sendText(cl.fd, .result, out.items); cl.close_after = true; return; };
+                        var idx: usize = 0;
+                        for (s.panes.items) |p| {
+                            if (p.session != t.sess or p.window != win or p.dead) continue;
+                            var tmp: [128]u8 = undefined;
+                            const line = std.fmt.bufPrint(&tmp, "{d}: pid={d} id={d}{s}\n", .{ idx, p.pid, p.id, if (p.id == win.active_pane) " (active)" else "" }) catch "";
+                            try out.appendSlice(s.alloc, line);
+                            idx += 1;
+                        }
+                        s.sendText(cl.fd, .result, out.items);
+                        cl.close_after = true;
+                    },
+                    .send_keys => {
+                        const t = s.resolveTarget(h.name) orelse { s.sendText(cl.fd, .err, "no such target"); cl.close_after = true; return; };
+                        const p = t.pane orelse { s.sendText(cl.fd, .err, "no such pane"); cl.close_after = true; return; };
+                        if (!p.dead and h.dir.len > 0) pty.writeAllRaw(p.fd, h.dir) catch {};
+                        s.sendText(cl.fd, .result, "ok");
+                        cl.close_after = true;
+                    },
+                    .capture_pane => {
+                        const t = s.resolveTarget(h.name) orelse { s.sendText(cl.fd, .err, "no such target"); cl.close_after = true; return; };
+                        const p = t.pane orelse { s.sendText(cl.fd, .err, "no such pane"); cl.close_after = true; return; };
+                        var out = std.ArrayList(u8).empty;
+                        const g = p.grid;
+                        var y: usize = 0;
+                        while (y < g.rows) : (y += 1) {
+                            var x: usize = 0;
+                            while (x < g.cols) : (x += 1) {
+                                const cell = g.cellAt(x, y);
+                                var ub: [4]u8 = undefined;
+                                const cp: u21 = if (cell.cp == 0) ' ' else @intCast(cell.cp);
+                                const n = std.unicode.utf8Encode(cp, &ub) catch 0;
+                                if (n > 0) try out.appendSlice(s.alloc, ub[0..n]);
+                            }
+                            // trim trailing spaces
+                            while (out.items.len > 0 and out.items[out.items.len - 1] == ' ') _ = out.pop();
+                            try out.append(s.alloc, '\n');
+                        }
+                        s.sendText(cl.fd, .result, out.items);
+                        cl.close_after = true;
+                    },
+                    .display_message => {
+                        // minimal: just echo the message back (no format expansion)
+                        s.sendText(cl.fd, .result, h.dir);
+                        cl.close_after = true;
+                    },
+                    .switch_client => {
+                        // no-op for one-shot command; real switch happens in attach client
+                        s.sendText(cl.fd, .err, "switch-client: use attach -t or session picker");
                         cl.close_after = true;
                     },
                     .none => {

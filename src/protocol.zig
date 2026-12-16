@@ -81,7 +81,30 @@ pub const Action = enum(u8) {
     toggle_popup = 55,
 };
 
-pub const HelloMode = enum(u8) { attach = 0, command = 1 };pub const CmdKind = enum(u8) { none = 0, list_sessions = 1, kill_session = 2, kill_server = 3, new_session = 4 };
+pub const HelloMode = enum(u8) { attach = 0, command = 1 };
+pub const CmdKind = enum(u8) {
+    none = 0,
+    list_sessions = 1,
+    kill_session = 2,
+    kill_server = 3,
+    new_session = 4,
+    has_session = 5,
+    rename_session = 6,
+    rename_window = 7,
+    list_windows = 8,
+    list_panes = 9,
+    new_window = 10,
+    kill_window = 11,
+    kill_pane = 12,
+    select_window = 13,
+    select_pane = 14,
+    send_keys = 15,
+    capture_pane = 16,
+    display_message = 17,
+    next_window = 18,
+    prev_window = 19,
+    switch_client = 20,
+};
 
 /// Semantic mouse event carried by Tag.mouse:
 /// [kind][button][mods][x u16 LE][y u16 LE], 0-based screen cells.
