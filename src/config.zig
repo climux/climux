@@ -27,8 +27,6 @@ pub const Config = struct {
     status_left: []const u8 = "", // empty = "[#S] " default
     status_right: []const u8 = "", // empty = show cwd
     status_interval: u16 = 15, // seconds; 0 disables periodic refresh
-    scrollbar: bool = true,
-    copy_command: []const u8 = "",
     binds: [256]?BindAction = [_]?BindAction{null} ** 256, // prefix table
     root_binds: [256]?BindAction = [_]?BindAction{null} ** 256, // root table (-n)
     copy_binds: [256]?BindAction = [_]?BindAction{null} ** 256, // copy-mode table
@@ -116,8 +114,6 @@ const Raw = struct {
     status_left: ?[]const u8 = null,
     status_right: ?[]const u8 = null,
     status_interval: ?[]const u8 = null,
-    scrollbar: ?[]const u8 = null,
-    copy_command: ?[]const u8 = null,
 };
 
 fn parseRaw(out: []const u8) Raw {
@@ -161,12 +157,6 @@ fn parseRaw(out: []const u8) Raw {
         } else if (std.mem.startsWith(u8, line, "status-interval=")) {
             const v = line["status-interval=".len..];
             if (v.len > 0) raw.status_interval = v;
-        } else if (std.mem.startsWith(u8, line, "scrollbar=")) {
-            const v = line["scrollbar=".len..];
-            if (v.len > 0) raw.scrollbar = v;
-        } else if (std.mem.startsWith(u8, line, "copy-command=")) {
-            const v = line["copy-command=".len..];
-            if (v.len > 0) raw.copy_command = v;
         }
     }
     return raw;
@@ -428,10 +418,6 @@ fn applyKv(cfg: *Config, key: []const u8, v: []const u8) void {
         cfg.status_right = v;
     } else if (std.mem.eql(u8, key, "status-interval")) {
         cfg.status_interval = std.fmt.parseInt(u16, v, 10) catch cfg.status_interval;
-    } else if (std.mem.eql(u8, key, "scrollbar")) {
-        cfg.scrollbar = parseBool(v) orelse cfg.scrollbar;
-    } else if (std.mem.eql(u8, key, "copy-command")) {
-        cfg.copy_command = v;
     }
 }
 
@@ -571,7 +557,6 @@ pub fn read(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Enviro
     if (cfg.theme.ptr != def.theme.ptr) cfg.theme = alloc.dupe(u8, cfg.theme) catch def.theme;
     if (cfg.status_left.ptr != def.status_left.ptr) cfg.status_left = alloc.dupe(u8, cfg.status_left) catch def.status_left;
     if (cfg.status_right.ptr != def.status_right.ptr) cfg.status_right = alloc.dupe(u8, cfg.status_right) catch def.status_right;
-    if (cfg.copy_command.ptr != def.copy_command.ptr) cfg.copy_command = alloc.dupe(u8, cfg.copy_command) catch def.copy_command;
     const env_entries = parseEnvEntries(alloc, merged);
     if (env_entries.len > 0) {
         if (cfg.env.len > 0) alloc.free(cfg.env);
@@ -697,8 +682,6 @@ fn knownKey(key: []const u8) bool {
         std.mem.eql(u8, key, "status-left") or
         std.mem.eql(u8, key, "status-right") or
         std.mem.eql(u8, key, "status-interval") or
-        std.mem.eql(u8, key, "scrollbar") or
-        std.mem.eql(u8, key, "copy-command") or
         isBindKey(key) or
         isEnvKey(key);
 }
@@ -726,11 +709,6 @@ fn validValue(key: []const u8, v: []const u8) bool {
         const n = std.fmt.parseInt(u16, v, 10) catch return false;
         return n <= 3600;
     }
-    if (std.mem.eql(u8, key, "scrollbar")) return parseBool(v) != null;
-    if (std.mem.eql(u8, key, "copy-command")) {
-        for (v) |b| if (b < 0x20 or b == 0x7f) return false;
-        return true;
-    }
     if (isBindKey(key)) return parseActionName(v) != null or isNoneAction(v);
     if (isEnvKey(key)) {
         for (v) |b| if (b == 0 or b == '\n' or b == '\r') return false;
@@ -740,7 +718,7 @@ fn validValue(key: []const u8, v: []const u8) bool {
 }
 
 fn unknownKey(key: []const u8) u8 {
-    std.debug.print("climux: config: unknown key '{s}' (known: prefix, shell, mouse, copy-on-select, base-index, theme, border-style, pane-border-status, status-position, status-left, status-right, status-interval, scrollbar, copy-command, bind_<key>, bindn_<key>, bindc_<key>, env_<NAME>)\n", .{key});
+    std.debug.print("climux: config: unknown key '{s}' (known: prefix, shell, mouse, copy-on-select, base-index, theme, border-style, pane-border-status, status-position, status-left, status-right, status-interval, bind_<key>, bindn_<key>, bindc_<key>, env_<NAME>)\n", .{key});
     return 1;
 }
 
@@ -841,10 +819,6 @@ fn show(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Ma
             try out.writeStreamingAll(io, cfg.status_right);
         } else if (std.mem.eql(u8, k, "status-interval")) {
             try out.writeStreamingAll(io, std.fmt.bufPrint(&nbuf, "{d}", .{cfg.status_interval}) catch "15");
-        } else if (std.mem.eql(u8, k, "scrollbar")) {
-            try out.writeStreamingAll(io, if (cfg.scrollbar) "on" else "off");
-        } else if (std.mem.eql(u8, k, "copy-command")) {
-            try out.writeStreamingAll(io, cfg.copy_command);
         } else if (isBindKey(k)) {
             const table: Table = if (std.mem.startsWith(u8, k, "bindn")) .root else if (std.mem.startsWith(u8, k, "bindc")) .copy_mode else .prefix;
             const bt = bindTableConst(&cfg, table);
@@ -897,10 +871,6 @@ fn show(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Ma
         try out.writeStreamingAll(io, cfg.status_right);
         try out.writeStreamingAll(io, "\nstatus-interval=");
         try out.writeStreamingAll(io, std.fmt.bufPrint(&nbuf, "{d}", .{cfg.status_interval}) catch "15");
-        try out.writeStreamingAll(io, "\nscrollbar=");
-        try out.writeStreamingAll(io, if (cfg.scrollbar) "on" else "off");
-        try out.writeStreamingAll(io, "\ncopy-command=");
-        try out.writeStreamingAll(io, cfg.copy_command);
         for (cfg.env) |e| {
             try out.writeStreamingAll(io, "\nenv_");
             try out.writeStreamingAll(io, e.name);
@@ -956,40 +926,15 @@ fn sourceFile(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Envi
     var lines = std.mem.splitScalar(u8, content, '\n');
     while (lines.next()) |line| {
         if (line.len == 0 or line[0] == '#') continue;
-        // tmux-style command lines
-        var toks_buf: [16][]const u8 = undefined;
-        const n = splitTokens(line, &toks_buf);
-        if (n > 0) {
-            const cmd = toks_buf[0];
-            if (std.mem.eql(u8, cmd, "bind-key") or std.mem.eql(u8, cmd, "bind")) {
-                _ = try bindKeyCommand(alloc, io, env, toks_buf[1..n], false);
-                continue;
-            } else if (std.mem.eql(u8, cmd, "unbind-key") or std.mem.eql(u8, cmd, "unbind")) {
-                _ = try bindKeyCommand(alloc, io, env, toks_buf[1..n], true);
-                continue;
-            } else if (std.mem.eql(u8, cmd, "set-environment") or std.mem.eql(u8, cmd, "setenv")) {
-                _ = try setEnvCommand(alloc, io, env, toks_buf[1..n]);
-                continue;
-            } else if (std.mem.eql(u8, cmd, "set-option") or std.mem.eql(u8, cmd, "set") or std.mem.eql(u8, cmd, "setw") or std.mem.eql(u8, cmd, "set-window-option")) {
-                var j: usize = 1;
-                while (j < n and toks_buf[j].len > 0 and toks_buf[j][0] == '-') j += 1;
-                if (j < n) {
-                    const k = toks_buf[j];
-                    const kk = if (std.mem.indexOfScalar(u8, k, '=')) |eq2| k[0..eq2] else k;
-                    if (knownKey(kk)) {
-                        _ = try setOptionCommand(alloc, io, env, toks_buf[1..n]);
-                    }
-                }
-                continue;
-            } else if (std.mem.eql(u8, cmd, "source-file") or std.mem.eql(u8, cmd, "source")) {
-                if (n >= 2) _ = try sourceFile(alloc, io, env, toks_buf[1]);
-                continue;
-            }
+        if (std.mem.startsWith(u8, line, "source-file ") or std.mem.startsWith(u8, line, "source ")) {
+            const rest = std.mem.trim(u8, line[if (std.mem.startsWith(u8, line, "source-file ")) "source-file ".len else "source ".len ..], " \t");
+            if (rest.len > 0) _ = try sourceFile(alloc, io, env, rest);
+            continue;
         }
         const eq = std.mem.indexOfScalar(u8, line, '=') orelse continue;
         const key = line[0..eq];
         const val = line[eq + 1 ..];
-        if (!knownKey(key)) continue; // ignore unknown/source lines
+        if (!knownKey(key)) continue;
         if (std.mem.eql(u8, key, "shell") and val.len == 0) continue;
         if (val.len == 0) {
             _ = try editKey(alloc, io, env, key, null);
@@ -1048,82 +993,6 @@ fn runCommandTo(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.En
 
     std.debug.print("climux: config: unknown command '{s}'\n", .{verb});
     return usageErr("");
-}
-
-fn bindKeyCommand(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, args: []const []const u8, unbind: bool) !u8 {
-    var table: Table = .prefix;
-    var i: usize = 0;
-    while (i < args.len) : (i += 1) {
-        const t = args[i];
-        if (std.mem.eql(u8, t, "-n")) { table = .root; continue; }
-        if (std.mem.eql(u8, t, "-T") or std.mem.eql(u8, t, "-t")) {
-            i += 1;
-            if (i >= args.len) return usageErr("bind-key -T <table> <key> <action>");
-            table = parseTableName(args[i]) orelse {
-                std.debug.print("climux: config: unknown key table '{s}'\n", .{args[i]});
-                return 1;
-            };
-            continue;
-        }
-        if (t.len > 0 and t[0] == '-') continue;
-        const key = parseKeyToken(t) orelse {
-            std.debug.print("climux: config: bad key '{s}'\n", .{t});
-            return 1;
-        };
-        const prefix: []const u8 = switch (table) { .prefix => "bind_", .root => "bindn_", .copy_mode => "bindc_" };
-        var kbuf: [7]u8 = undefined;
-        @memcpy(kbuf[0..prefix.len], prefix);
-        kbuf[prefix.len] = key;
-        const k = kbuf[0 .. prefix.len + 1];
-        if (unbind) return editKey(alloc, io, env, k, null);
-        i += 1;
-        if (i >= args.len) return usageErr("bind-key <key> <action>");
-        return editKey(alloc, io, env, k, args[i]);
-    }
-    if (unbind) return usageErr("unbind-key <key>");
-    return usageErr("bind-key <key> <action>");
-}
-
-fn setEnvCommand(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, args: []const []const u8) !u8 {
-    var i: usize = 0;
-    var unset = false;
-    while (i < args.len and args[i].len > 0 and args[i][0] == '-') {
-        if (std.mem.indexOfScalar(u8, args[i], 'u') != null) unset = true;
-        i += 1;
-    }
-    if (i >= args.len) return usageErr("set-environment <NAME> [VALUE]");
-    const name = args[i];
-    if (!isEnvName(name)) {
-        std.debug.print("climux: config: bad env name '{s}'\n", .{name});
-        return 1;
-    }
-    var kbuf: [128]u8 = undefined;
-    const k = std.fmt.bufPrint(&kbuf, "env_{s}", .{name}) catch return 1;
-    if (unset or i + 1 >= args.len) return editKey(alloc, io, env, k, null);
-    return editKey(alloc, io, env, k, args[i + 1]);
-}
-
-fn showEnvCommand(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, out: std.Io.File) !u8 {
-    const cfg = read(alloc, io, env);
-    for (cfg.env) |e| {
-        try out.writeStreamingAll(io, e.name);
-        try out.writeStreamingAll(io, "=");
-        try out.writeStreamingAll(io, e.value);
-        try out.writeStreamingAll(io, "\n");
-    }
-    return 0;
-}
-
-fn setOptionCommand(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, args: []const []const u8) !u8 {
-    var i: usize = 0;
-    while (i < args.len and args[i].len > 0 and args[i][0] == '-') i += 1; // skip -g/-s/-w etc
-    if (i >= args.len) return usageErr("set-option <key> <value>");
-    const key = args[i];
-    if (std.mem.indexOfScalar(u8, key, '=')) |eq| {
-        return editKey(alloc, io, env, key[0..eq], key[eq + 1 ..]);
-    }
-    if (i + 1 >= args.len) return usageErr("set-option <key> <value>");
-    return editKey(alloc, io, env, key, args[i + 1]);
 }
 
 test "path precedence: CLIMUX_CONFIG > XDG > HOME, empty treated as unset" {
@@ -1504,7 +1373,7 @@ test "runCommand: no path in env: set fails, get/list print defaults" {
     const shell = try captureRun(a, io, &env, &tmp, &.{ "get", "shell" });
     try std.testing.expectEqualStrings("/bin/bash\n", shell);
     const listed = try captureRun(a, io, &env, &tmp, &.{ "list" });
-    try std.testing.expectEqualStrings("prefix=C-a\nshell=/bin/bash\nmouse=on\ncopy-on-select=off\nbase-index=1\ntheme=dark\nstatus-position=bottom\nstatus-left=\nstatus-right=\nstatus-interval=15\nscrollbar=on\ncopy-command=\n", listed);
+    try std.testing.expectEqualStrings("prefix=C-a\nshell=/bin/bash\nmouse=on\ncopy-on-select=off\nbase-index=1\ntheme=dark\nstatus-position=bottom\nstatus-left=\nstatus-right=\nstatus-interval=15\n", listed);
 }
 
 test "bind-key command lines and key tables" {

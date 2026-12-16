@@ -145,9 +145,8 @@ fn clipboardSeq(alloc: std.mem.Allocator, text: []const u8) ![]u8 {
 /// Yank text to the system clipboard: the X/Wayland helpers first (terminals
 /// like st ignore OSC 52 unless configured) and OSC 52 last, so a terminal that
 /// supports it keeps the text after the helper exits.
-fn writeClipboard(io: std.Io, alloc: std.mem.Allocator, text: []const u8, copy_cmd: []const u8) !void {
+fn writeClipboard(io: std.Io, alloc: std.mem.Allocator, text: []const u8) !void {
     copyExternal(io, text);
-    if (copy_cmd.len > 0) copyExternalCmd(io, copy_cmd, text);
     const seq = try clipboardSeq(alloc, text);
     defer alloc.free(seq);
     try pty.writeAllRaw(1, seq);
@@ -180,20 +179,6 @@ fn copyExternal(io: std.Io, text: []const u8) void {
     }
 }
 
-fn copyExternalCmd(io: std.Io, cmd: []const u8, text: []const u8) void {
-    var child = std.process.spawn(io, .{
-        .argv = &.{ "/bin/sh", "-c", cmd },
-        .stdin = .pipe,
-        .stdout = .ignore,
-        .stderr = .ignore,
-    }) catch return;
-    if (child.stdin) |in| {
-        in.writeStreamingAll(io, text) catch {};
-        in.close(io);
-        child.stdin = null;
-    }
-    _ = child.wait(io) catch {};
-}
 
 fn readExternalClipboard(io: std.Io, alloc: std.mem.Allocator) ?[]u8 {
     const tries = [_][]const []const u8{
@@ -1318,8 +1303,6 @@ const Client = struct {
     status_left: []const u8 = "",
     status_right: []const u8 = "",
     status_interval: u16 = 15,
-    scrollbar: bool = true,
-    copy_command: []const u8 = "",
     readonly: bool = false,
     got_snapshot: bool = false,
     early_err: ?[]u8 = null,
@@ -1594,21 +1577,6 @@ const Client = struct {
             var ti: usize = 0;
             while (ti < label2.len and p.x + @as(u16, @intCast(ti)) < p.x + p.w) : (ti += 1) {
                 if (p.y > 0) draw(&out, self.alloc, top, p.x + @as(u16, @intCast(ti)), cstyle, label2[ti .. ti + 1], yoff);
-            }
-        }
-        // scrollbar (copy-mode / scrolled viewport)
-        if (self.scrollbar) {
-            for (self.panes.items) |p| {
-                if (p.copy_offset == 0 or p.h < 2) continue;
-                const col = p.x + p.w -| 1;
-                var row: u16 = 0;
-                const pos = @min(@as(u32, p.h - 1), @as(u32, @intCast((@as(u32, p.h - 1) * @min(p.copy_offset, 2000)) / @max(@as(u32, @min(p.copy_offset, 2000) + p.h), 1))));
-                const thumb = p.h - 1 - @as(u16, @intCast(pos));
-                while (row < p.h) : (row += 1) {
-                    const sx = std.fmt.bufPrint(&tmp, "\x1b[{d};{d}H", .{ p.y + row + 1 + yoff, col + 1 }) catch continue;
-                    try out.appendSlice(self.alloc, sx);
-                    try out.appendSlice(self.alloc, if (row == thumb) "\x1b[0;7m▐\x1b[0m" else "\x1b[0;90m▕\x1b[0m");
-                }
             }
         }
         // status row
@@ -1969,8 +1937,6 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
     defer if (cfg.mouse) pty.writeAllRaw(1, "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l") catch {};
 
     var cl = Client{ .alloc = alloc, .name = try alloc.dupe(u8, ""), .prefix_byte = cfg.prefix, .mouse = cfg.mouse, .base_index = cfg.base_index, .theme = cfg.theme, .pane_border_status = cfg.pane_border_status, .status_top = cfg.status_position == 1, .status_left = cfg.status_left, .status_right = cfg.status_right, .status_interval = cfg.status_interval, .binds = cfg.binds, .root_binds = cfg.root_binds, .copy_binds = cfg.copy_binds };
-    cl.scrollbar = cfg.scrollbar;
-    cl.copy_command = cfg.copy_command;
     cl.readonly = readonly;
     defer {
         for (cl.panes.items) |p| { if (p.title.len > 0) alloc.free(p.title); p.grid.deinit(); }
@@ -2604,7 +2570,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                     .exit => {
                         exit_msg = alloc.dupe(u8, payload) catch "";
                     },
-                    .clipboard => writeClipboard(io, alloc, payload, cl.copy_command) catch {},
+                    .clipboard => writeClipboard(io, alloc, payload) catch {},
                     else => {},
                 }
                 if (exit_msg != null) break;
