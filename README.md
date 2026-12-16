@@ -99,6 +99,10 @@ Two files under `~/.config/climux/` (or `$XDG_CONFIG_HOME/climux/`):
    - `theme` = `dark`|`light`|`blue`|`green`|`amber`|`cyan`|`mono` (default `dark`)
    - `border-style` = `single`|`double`|`heavy`|`none`|`active-only` (default `single`)
    - `pane-border-status` = `off`|`top`|`bottom` (default `top`)
+   - `status-position` = `top`|`bottom` (default `bottom`)
+   - `status-left` = literal string (default empty = `[session] `). Tokens: `#S` session, `#W` window name, `#I` window index, `#T` UTC time (HH:MM), `#P` active pane id, `#H` hostname, `##` literal `#`
+   - `status-right` = literal string (default empty = cwd). Same tokens as `status-left`.
+   - `status-interval` = seconds `0`-`3600` (default `15`; `0` disables periodic refresh)
    - `bind_<key>` = `<action>|none` (e.g. `climux config bind x kill-pane`, `climux config unbind x`)
    - `env_<NAME>` = value for newly spawned panes (e.g. `climux config set env_EDITOR nvim`, `config get env_EDITOR`, `config unset env_EDITOR`)
 
@@ -205,7 +209,7 @@ locally instead. Middle-click paste is not implemented. Set `climux config set m
 Status row (tabs): left-press the session name to switch sessions; left-press a
 window tab to activate it; middle-press a window tab to close it; right-press a
 window tab for a Rename/Close menu (Rename opens a status-row prompt); left-press `+`
-to create a window. The active pane's cwd is shown on the right side. Pane borders show pane id/title on the border gap (`*` = active, `pane-border-status` top/bottom/off), and floating popup panes render as an overlay (position/size/border configurable via `window popup`).
+to create a window. Status-left/right are configurable (`status-left`/`status-right`, tokens `#S/#W/#I/#T/#P/#H/##`); right side defaults to the active pane's cwd, and `status-interval` controls periodic refresh. Pane borders show pane id/title on the border gap (`*` = active, `Z` = zoomed; `pane-border-status` top/bottom/off), and floating popup panes render as an overlay (position/size/border configurable via `window popup`).
 
 ## Pane shell
 

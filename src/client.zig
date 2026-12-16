@@ -276,6 +276,28 @@ fn freeSnapshot(alloc: std.mem.Allocator, s: protocol.Snapshot) void {
     if (s.links.len > 0) alloc.free(s.links);
 }
 
+extern "c" fn time(t: ?*i64) i64;
+extern "c" fn gethostname(name: [*]u8, len: usize) c_int;
+
+fn utcTime(buf: *[5]u8) []const u8 {
+    const t = time(null);
+    if (t < 0) return "--:--";
+    const total: u64 = @intCast(t);
+    const mins = (total / 60) % (24 * 60);
+    const h = mins / 60;
+    const m = mins % 60;
+    buf.* = .{ @as(u8, @intCast('0' + h / 10)), @as(u8, @intCast('0' + h % 10)), ':', @as(u8, @intCast('0' + m / 10)), @as(u8, @intCast('0' + m % 10)) };
+    return buf[0..5];
+}
+
+fn hostName(buf: []u8) []const u8 {
+    if (buf.len == 0) return "";
+    if (gethostname(buf.ptr, buf.len) != 0) return "?";
+    const n = std.mem.indexOfScalar(u8, buf, 0) orelse buf.len;
+    const dot = std.mem.indexOfScalar(u8, buf[0..n], '.') orelse n;
+    return buf[0..dot];
+}
+
 fn statusSgr(theme: []const u8) []const u8 {
     if (std.mem.eql(u8, theme, "light")) return "\x1b[0;30;47m";
     if (std.mem.eql(u8, theme, "blue")) return "\x1b[0;97;44m";
@@ -332,12 +354,12 @@ fn sgrFor(out: *std.ArrayList(u8), alloc: std.mem.Allocator, cell: vt.Cell, last
     try out.appendSlice(alloc, codes[0..cl]);
 }
 
-fn drawPaneRows(out: *std.ArrayList(u8), alloc: std.mem.Allocator, p: PaneState) !void {
+fn drawPaneRows(out: *std.ArrayList(u8), alloc: std.mem.Allocator, p: PaneState, yoff: u16) !void {
     var last: ?vt.Cell = null;
     var last_link: u16 = 0;
     var cup: [32]u8 = undefined;
     for (0..p.h) |dy| {
-        const s = std.fmt.bufPrint(&cup, "\x1b[{d};{d}H", .{ p.y + @as(u16, @intCast(dy)) + 1, p.x + 1 }) catch continue;
+        const s = std.fmt.bufPrint(&cup, "\x1b[{d};{d}H", .{ p.y + @as(u16, @intCast(dy)) + 1 + yoff, p.x + 1 }) catch continue;
         try out.appendSlice(alloc, s);
         last = null;
         if (last_link != 0) { try out.appendSlice(alloc, "\x1b]8;;\x07"); last_link = 0; }
@@ -391,7 +413,7 @@ test "drawPaneRows: CUP origin, SGR dedupe, padding" {
 
     var out = std.ArrayList(u8).empty;
     defer out.deinit(a);
-    try drawPaneRows(&out, a, .{ .id = 1, .x = 2, .y = 1, .w = 6, .h = 2, .active = true, .grid = g });
+    try drawPaneRows(&out, a, .{ .id = 1, .x = 2, .y = 1, .w = 6, .h = 2, .active = true, .grid = g }, 0);
 
     // pane origin is absolute: row y+1, col x+1
     try std.testing.expect(std.mem.indexOf(u8, out.items, "\x1b[2;3H") != null);
@@ -1252,6 +1274,10 @@ const Client = struct {
     mouse: bool = true,
     theme: []const u8 = "dark",
     pane_border_status: u8 = 1,
+    status_top: bool = false,
+    status_left: []const u8 = "",
+    status_right: []const u8 = "",
+    status_interval: u16 = 15,
     got_snapshot: bool = false,
     early_err: ?[]u8 = null,
     menu: ?Menu = null,
@@ -1331,7 +1357,8 @@ const Client = struct {
     }
 
     fn hitWindowTab(self: *const Client, x: u16, y: u16) ?u16 {
-        if (y != self.rows) return null;
+        const srow: u16 = if (self.status_top) 0 else self.rows;
+        if (y != srow) return null;
         var tab_x: u16 = @intCast(@min(self.name.len + 3, @as(usize, std.math.maxInt(u16))));
         var wi: u16 = 0;
         while (wi < self.win_count) : (wi += 1) {
@@ -1366,21 +1393,21 @@ const Client = struct {
         return if (self.panes.items.len > 0) self.panes.items[0] else null;
     }
     /// Place the cursor at (cx, cy) inside pane `p`, clamped to its box.
-    fn placeCursorAt(out: *std.ArrayList(u8), alloc: std.mem.Allocator, p: PaneState, cx_in: usize, cy_in: usize) !void {
+    fn placeCursorAt(out: *std.ArrayList(u8), alloc: std.mem.Allocator, p: PaneState, cx_in: usize, cy_in: usize, yoff: u16) !void {
         var tmp: [32]u8 = undefined;
         const cx: u16 = @intCast(@min(cx_in, @as(usize, @max(p.w, 1)) - 1));
         const cy: u16 = @intCast(@min(cy_in, @as(usize, @max(p.h, 1)) - 1));
-        const s = std.fmt.bufPrint(&tmp, "\x1b[{d};{d}H", .{ p.y + cy + 1, p.x + cx + 1 }) catch return;
+        const s = std.fmt.bufPrint(&tmp, "\x1b[{d};{d}H", .{ p.y + cy + 1 + yoff, p.x + cx + 1 }) catch return;
         try out.appendSlice(alloc, s);
     }
     /// Append cursor placement + show for `p`: copy cursor when a copy view is
     /// present, hidden while a copy viewport has no view, live cursor otherwise.
-    fn cursorSeq(out: *std.ArrayList(u8), alloc: std.mem.Allocator, p: PaneState) !void {
+    fn cursorSeq(out: *std.ArrayList(u8), alloc: std.mem.Allocator, p: PaneState, yoff: u16) !void {
         if (p.copy_view) |sv| {
-            try placeCursorAt(out, alloc, p, sv.cursor_col, sv.cursor_row);
+            try placeCursorAt(out, alloc, p, sv.cursor_col, sv.cursor_row, yoff);
             try out.appendSlice(alloc, "\x1b[?25h");
         } else if (p.copy_offset == 0) {
-            try placeCursorAt(out, alloc, p, p.grid.cx, p.grid.cy);
+            try placeCursorAt(out, alloc, p, p.grid.cx, p.grid.cy, yoff);
             try out.appendSlice(alloc, "\x1b[?25h");
         }
     }
@@ -1401,8 +1428,9 @@ const Client = struct {
     fn drawAll(self: *Client) !void {
         var out = std.ArrayList(u8).empty;
         defer out.deinit(self.alloc);
+        const yoff: u16 = if (self.status_top) 1 else 0;
         try out.appendSlice(self.alloc, "\x1b[?25l\x1b[2J\x1b[H\x1b[0m");
-        for (self.panes.items) |p| try drawPaneRows(&out, self.alloc, p);
+        for (self.panes.items) |p| try drawPaneRows(&out, self.alloc, p, yoff);
         // borders in uncovered gaps (pane-border-lines/style + indicators)
         var tmp: [32]u8 = undefined;
         const bchars = struct {
@@ -1455,10 +1483,12 @@ const Client = struct {
                 var tbuf: [96]u8 = undefined;
                 const title = if (p.title.len > 0) p.title else "";
                 const indicator: []const u8 = if (p.active) "*" else "-";
+                const zoomed = p.active and self.win < self.win_flags.items.len and (self.win_flags.items[self.win] & protocol.WindowFlags.zoomed != 0);
+                const z: []const u8 = if (zoomed) "Z" else "";
                 const label = if (title.len > 0)
-                    (std.fmt.bufPrint(&tbuf, " {d}:{s}{s} ", .{ p.id, indicator, title }) catch continue)
+                    (std.fmt.bufPrint(&tbuf, " {d}:{s}{s}{s} ", .{ p.id, indicator, z, title }) catch continue)
                 else
-                    (std.fmt.bufPrint(&tbuf, " {d}{s} ", .{ p.id, indicator }) catch continue);
+                    (std.fmt.bufPrint(&tbuf, " {d}{s}{s} ", .{ p.id, indicator, z }) catch continue);
                 var ti2: usize = 0;
                 while (ti2 < label.len and ti2 < p.w) : (ti2 += 1) {
                     const sx = std.fmt.bufPrint(&tmp, "\x1b[{d};{d}H", .{ by + 1, p.x + 1 + @as(u16, @intCast(ti2)) }) catch break;
@@ -1476,38 +1506,38 @@ const Client = struct {
             const bot = p.y + p.h;
             const left = p.x -| 1;
             const right = p.x + p.w;
-            const draw = struct { fn f(o: *std.ArrayList(u8), a: std.mem.Allocator, row: u16, col: u16, style: []const u8, ch: []const u8) void {
+            const draw = struct { fn f(o: *std.ArrayList(u8), a: std.mem.Allocator, row: u16, col: u16, style: []const u8, ch: []const u8, y_off: u16) void {
                 var b: [32]u8 = undefined;
-                const s = std.fmt.bufPrint(&b, "\x1b[{d};{d}H{s}{s}", .{ row + 1, col + 1, style, ch }) catch return;
+                const s = std.fmt.bufPrint(&b, "\x1b[{d};{d}H{s}{s}", .{ row + 1 + y_off, col + 1, style, ch }) catch return;
                 o.appendSlice(a, s) catch {};
             } }.f;
             // top/bottom
             var x: u16 = p.x;
             while (x < p.x + p.w and x < self.cols) : (x += 1) {
                 const bstyle = borderAccent(self.theme, p.active);
-                if (p.y > 0) draw(&out, self.alloc, top, x, bstyle, bc.h);
-                if (bot < self.rows) draw(&out, self.alloc, bot, x, bstyle, bc.h);
+                if (p.y > 0) draw(&out, self.alloc, top, x, bstyle, bc.h, yoff);
+                if (bot < self.rows) draw(&out, self.alloc, bot, x, bstyle, bc.h, yoff);
             }
             // sides
             var yy2: u16 = p.y;
             while (yy2 < p.y + p.h and yy2 < self.rows) : (yy2 += 1) {
                 const bstyle2 = borderAccent(self.theme, p.active);
-                if (p.x > 0) draw(&out, self.alloc, yy2, left, bstyle2, bc.v);
-                if (right < self.cols) draw(&out, self.alloc, yy2, right, bstyle2, bc.v);
+                if (p.x > 0) draw(&out, self.alloc, yy2, left, bstyle2, bc.v, yoff);
+                if (right < self.cols) draw(&out, self.alloc, yy2, right, bstyle2, bc.v, yoff);
             }
             // corners
             const cstyle = borderAccent(self.theme, true);
-            if (p.y > 0 and p.x > 0) draw(&out, self.alloc, top, left, cstyle, "┌");
-            if (p.y > 0 and right < self.cols) draw(&out, self.alloc, top, right, cstyle, "┐");
-            if (bot < self.rows and p.x > 0) draw(&out, self.alloc, bot, left, cstyle, "└");
-            if (bot < self.rows and right < self.cols) draw(&out, self.alloc, bot, right, cstyle, "┘");
+            if (p.y > 0 and p.x > 0) draw(&out, self.alloc, top, left, cstyle, "┌", yoff);
+            if (p.y > 0 and right < self.cols) draw(&out, self.alloc, top, right, cstyle, "┐", yoff);
+            if (bot < self.rows and p.x > 0) draw(&out, self.alloc, bot, left, cstyle, "└", yoff);
+            if (bot < self.rows and right < self.cols) draw(&out, self.alloc, bot, right, cstyle, "┘", yoff);
             // title
             var tbuf2: [64]u8 = undefined;
             const t = if (p.title.len > 0) p.title else "popup";
             const label2 = std.fmt.bufPrint(&tbuf2, " {s} ", .{t}) catch " popup ";
             var ti: usize = 0;
             while (ti < label2.len and p.x + @as(u16, @intCast(ti)) < p.x + p.w) : (ti += 1) {
-                if (p.y > 0) draw(&out, self.alloc, top, p.x + @as(u16, @intCast(ti)), cstyle, label2[ti .. ti + 1]);
+                if (p.y > 0) draw(&out, self.alloc, top, p.x + @as(u16, @intCast(ti)), cstyle, label2[ti .. ti + 1], yoff);
             }
         }
         // scrollbar (copy-mode / scrolled viewport)
@@ -1518,21 +1548,80 @@ const Client = struct {
             const pos = @min(@as(u32, p.h - 1), @as(u32, @intCast((@as(u32, p.h - 1) * @min(p.copy_offset, 2000)) / @max(@as(u32, @min(p.copy_offset, 2000) + p.h), 1))));
             const thumb = p.h - 1 - @as(u16, @intCast(pos));
             while (row < p.h) : (row += 1) {
-                const sx = std.fmt.bufPrint(&tmp, "\x1b[{d};{d}H", .{ p.y + row + 1, col + 1 }) catch continue;
+                const sx = std.fmt.bufPrint(&tmp, "\x1b[{d};{d}H", .{ p.y + row + 1 + yoff, col + 1 }) catch continue;
                 try out.appendSlice(self.alloc, sx);
                 try out.appendSlice(self.alloc, if (row == thumb) "\x1b[0;7m▐\x1b[0m" else "\x1b[0;90m▕\x1b[0m");
             }
         }
         // status row
-        const srow = self.rows + 1;
+        const srow: u16 = if (self.status_top) 1 else self.rows + 1;
         const st = statusSgr(self.theme);
         const s = std.fmt.bufPrint(&tmp, "\x1b[{d};1H{s}", .{ srow, st }) catch "";
         try out.appendSlice(self.alloc, s);
         var line: [512]u8 = undefined;
-        // session name
-        const name_text = std.fmt.bufPrint(&line, "[{s}] ", .{self.name}) catch "[?] ";
-        try out.appendSlice(self.alloc, name_text);
-        var col_used: usize = name_text.len;
+        // session name / status-left
+        var col_used: usize = 0;
+        if (self.status_left.len > 0) {
+            var i: usize = 0;
+            while (i < self.status_left.len) {
+                if (i + 1 < self.status_left.len and self.status_left[i] == '#') {
+                    const tok = self.status_left[i + 1];
+                    if (tok == 'S') {
+                        try out.appendSlice(self.alloc, self.name);
+                        col_used += self.name.len;
+                        i += 2;
+                        continue;
+                    } else if (tok == 'W') {
+                        const wname: []const u8 = if (self.win < self.win_names.items.len) self.win_names.items[self.win] else "";
+                        try out.appendSlice(self.alloc, wname);
+                        col_used += wname.len;
+                        i += 2;
+                        continue;
+                    } else if (tok == 'I') {
+                        var ibuf: [8]u8 = undefined;
+                        const is = std.fmt.bufPrint(&ibuf, "{d}", .{self.win + self.base_index}) catch "0";
+                        try out.appendSlice(self.alloc, is);
+                        col_used += is.len;
+                        i += 2;
+                        continue;
+                    } else if (tok == 'T') {
+                        var tbuf2: [5]u8 = undefined;
+                        const ts = utcTime(&tbuf2);
+                        try out.appendSlice(self.alloc, ts);
+                        col_used += ts.len;
+                        i += 2;
+                        continue;
+                    } else if (tok == 'P') {
+                        var pbuf: [8]u8 = undefined;
+                        const pid: u32 = if (self.activePane()) |ap| ap.id else 0;
+                        const ps = std.fmt.bufPrint(&pbuf, "{d}", .{pid}) catch "0";
+                        try out.appendSlice(self.alloc, ps);
+                        col_used += ps.len;
+                        i += 2;
+                        continue;
+                    } else if (tok == 'H') {
+                        var hbuf: [64]u8 = undefined;
+                        const hn = hostName(&hbuf);
+                        try out.appendSlice(self.alloc, hn);
+                        col_used += hn.len;
+                        i += 2;
+                        continue;
+                    } else if (tok == '#') {
+                        try out.append(self.alloc, '#');
+                        col_used += 1;
+                        i += 2;
+                        continue;
+                    }
+                }
+                try out.append(self.alloc, self.status_left[i]);
+                col_used += 1;
+                i += 1;
+            }
+        } else {
+            const name_text = std.fmt.bufPrint(&line, "[{s}] ", .{self.name}) catch "[?] ";
+            try out.appendSlice(self.alloc, name_text);
+            col_used = name_text.len;
+        }
         // window tabs: active is normal video, others inverse
         var widx: u16 = 0;
         while (widx < self.win_count) : (widx += 1) {
@@ -1565,53 +1654,125 @@ const Client = struct {
         col_used += plus.len;
         const in_copy = blk: { for (self.panes.items) |p| { if (p.copy_view != null) break :blk true; } break :blk false; };
         const mode_label: []const u8 = if (in_copy) "[copy] " else "";
-        if (self.cwd.len > 0 and col_used + 1 < self.cols) {
+        const mode_draw: []const u8 = if (in_copy) "\x1b[1m[copy]\x1b[22m " else "";
+        var rbuf: [256]u8 = undefined;
+        var rlen: usize = 0;
+        const right_src: []const u8 = if (self.status_right.len > 0) self.status_right else self.cwd;
+        if (self.status_right.len > 0) {
+            var i: usize = 0;
+            while (i < right_src.len and rlen < rbuf.len) {
+                if (i + 1 < right_src.len and right_src[i] == '#') {
+                    const tok = right_src[i + 1];
+                    if (tok == 'S') {
+                        const n = @min(self.name.len, rbuf.len - rlen);
+                        @memcpy(rbuf[rlen..][0..n], self.name[0..n]);
+                        rlen += n;
+                        i += 2;
+                        continue;
+                    } else if (tok == 'W') {
+                        const wname: []const u8 = if (self.win < self.win_names.items.len) self.win_names.items[self.win] else "";
+                        const n = @min(wname.len, rbuf.len - rlen);
+                        @memcpy(rbuf[rlen..][0..n], wname[0..n]);
+                        rlen += n;
+                        i += 2;
+                        continue;
+                    } else if (tok == 'I') {
+                        var ibuf: [8]u8 = undefined;
+                        const is = std.fmt.bufPrint(&ibuf, "{d}", .{self.win + self.base_index}) catch "0";
+                        const n = @min(is.len, rbuf.len - rlen);
+                        @memcpy(rbuf[rlen..][0..n], is[0..n]);
+                        rlen += n;
+                        i += 2;
+                        continue;
+                    } else if (tok == 'T') {
+                        var tbuf2: [5]u8 = undefined;
+                        const ts = utcTime(&tbuf2);
+                        const n = @min(ts.len, rbuf.len - rlen);
+                        @memcpy(rbuf[rlen..][0..n], ts[0..n]);
+                        rlen += n;
+                        i += 2;
+                        continue;
+                    } else if (tok == 'P') {
+                        var pbuf: [8]u8 = undefined;
+                        const pid: u32 = if (self.activePane()) |ap| ap.id else 0;
+                        const ps = std.fmt.bufPrint(&pbuf, "{d}", .{pid}) catch "0";
+                        const n = @min(ps.len, rbuf.len - rlen);
+                        @memcpy(rbuf[rlen..][0..n], ps[0..n]);
+                        rlen += n;
+                        i += 2;
+                        continue;
+                    } else if (tok == 'H') {
+                        var hbuf: [64]u8 = undefined;
+                        const hn = hostName(&hbuf);
+                        const n = @min(hn.len, rbuf.len - rlen);
+                        @memcpy(rbuf[rlen..][0..n], hn[0..n]);
+                        rlen += n;
+                        i += 2;
+                        continue;
+                    } else if (tok == '#') {
+                        if (rlen < rbuf.len) {
+                            rbuf[rlen] = '#';
+                            rlen += 1;
+                        }
+                        i += 2;
+                        continue;
+                    }
+                }
+                rbuf[rlen] = right_src[i];
+                rlen += 1;
+                i += 1;
+            }
+        } else {
+            const n = @min(self.cwd.len, rbuf.len);
+            @memcpy(rbuf[0..n], self.cwd[0..n]);
+            rlen = n;
+        }
+        const right = rbuf[0..rlen];
+        if (right.len > 0 and col_used + 1 < self.cols) {
             const avail: usize = @as(usize, self.cols) - col_used;
-            const want = mode_label.len + @min(self.cwd.len, if (avail > mode_label.len + 1) avail - mode_label.len - 1 else 0);
-            _ = want;
-            const show_len: usize = @min(self.cwd.len, if (avail > mode_label.len + 1) avail - mode_label.len - 1 else 0);
+            const show_len: usize = @min(right.len, if (avail > mode_label.len + 1) avail - mode_label.len - 1 else 0);
             const pad = avail - mode_label.len - show_len;
             for (0..pad) |_| try out.append(self.alloc, ' ');
-            try out.appendSlice(self.alloc, mode_label);
-            try out.appendSlice(self.alloc, self.cwd[self.cwd.len - show_len ..]);
+            try out.appendSlice(self.alloc, mode_draw);
+            try out.appendSlice(self.alloc, right[right.len - show_len ..]);
         } else if (col_used < self.cols) {
             const avail: usize = @as(usize, self.cols) - col_used;
             if (mode_label.len > 0 and avail > mode_label.len) {
                 const pad = avail - mode_label.len;
                 for (0..pad) |_| try out.append(self.alloc, ' ');
-                try out.appendSlice(self.alloc, mode_label);
+                try out.appendSlice(self.alloc, mode_draw);
             } else {
                 for (0..avail) |_| try out.append(self.alloc, ' ');
             }
         }
         try out.appendSlice(self.alloc, "\x1b[0m");
         if (self.search_mode) {
-            const stp = statusSgr(self.theme);
-            const sr = std.fmt.bufPrint(&tmp, "\x1b[{d};1H{s}/", .{ srow, stp }) catch "";
+            const msg = "\x1b[0;1m";
+            const sr = std.fmt.bufPrint(&tmp, "\x1b[{d};1H{s}/", .{ srow, msg }) catch "";
             try out.appendSlice(self.alloc, sr);
             try out.appendSlice(self.alloc, self.search_query.items);
             const used: usize = 1 + self.search_query.items.len;
             if (used < self.cols) for (used..self.cols) |_| try out.append(self.alloc, ' ');
             try out.appendSlice(self.alloc, "\x1b[0m");
         } else if (self.rename_mode) {
-            const stp = statusSgr(self.theme);
-            const sr = std.fmt.bufPrint(&tmp, "\x1b[{d};1H{s}rename: ", .{ srow, stp }) catch "";
+            const msg = "\x1b[0;1m";
+            const sr = std.fmt.bufPrint(&tmp, "\x1b[{d};1H{s}rename: ", .{ srow, msg }) catch "";
             try out.appendSlice(self.alloc, sr);
             try out.appendSlice(self.alloc, self.rename_query.items);
             const used: usize = 8 + self.rename_query.items.len;
             if (used < self.cols) for (used..self.cols) |_| try out.append(self.alloc, ' ');
             try out.appendSlice(self.alloc, "\x1b[0m");
         } else if (self.command_mode) {
-            const stp = statusSgr(self.theme);
-            const sr = std.fmt.bufPrint(&tmp, "\x1b[{d};1H{s}:", .{ srow, stp }) catch "";
+            const msg = "\x1b[0;1m";
+            const sr = std.fmt.bufPrint(&tmp, "\x1b[{d};1H{s}:", .{ srow, msg }) catch "";
             try out.appendSlice(self.alloc, sr);
             try out.appendSlice(self.alloc, self.command_query.items);
             const used: usize = 1 + self.command_query.items.len;
             if (used < self.cols) for (used..self.cols) |_| try out.append(self.alloc, ' ');
             try out.appendSlice(self.alloc, "\x1b[0m");
         } else if (self.pane_pick_mode) {
-            const stp = statusSgr(self.theme);
-            const sr = std.fmt.bufPrint(&tmp, "\x1b[{d};1H{s}display-panes (press pane id)", .{ srow, stp }) catch "";
+            const msg = "\x1b[0;1m";
+            const sr = std.fmt.bufPrint(&tmp, "\x1b[{d};1H{s}display-panes (press pane id)", .{ srow, msg }) catch "";
             try out.appendSlice(self.alloc, sr);
             const used: usize = 30;
             if (used < self.cols) for (used..self.cols) |_| try out.append(self.alloc, ' ');
@@ -1633,7 +1794,7 @@ const Client = struct {
             const cs = std.fmt.bufPrint(&tmp, "\x1b[{d};{d}H\x1b[?25h", .{ srow, cur_col }) catch "";
             try out.appendSlice(self.alloc, cs);
         } else if (self.activePane()) |ap| {
-            try cursorSeq(&out, self.alloc, ap);
+            try cursorSeq(&out, self.alloc, ap, yoff);
         }
         try pty.writeAllRaw(1, out.items);
     }
@@ -1642,9 +1803,10 @@ const Client = struct {
             if (p.id != id) continue;
             var out = std.ArrayList(u8).empty;
             defer out.deinit(self.alloc);
+            const yoff: u16 = if (self.status_top) 1 else 0;
             try out.appendSlice(self.alloc, "\x1b[?25l");
-            try drawPaneRows(&out, self.alloc, p);
-            try cursorSeq(&out, self.alloc, p);
+            try drawPaneRows(&out, self.alloc, p, yoff);
+            try cursorSeq(&out, self.alloc, p, yoff);
             try pty.writeAllRaw(1, out.items);
             return;
         }
@@ -1748,7 +1910,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
     if (cfg.mouse) pty.writeAllRaw(1, "\x1b[?1000h\x1b[?1002h\x1b[?1006h") catch {};
     defer if (cfg.mouse) pty.writeAllRaw(1, "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l") catch {};
 
-    var cl = Client{ .alloc = alloc, .name = try alloc.dupe(u8, ""), .prefix_byte = cfg.prefix, .mouse = cfg.mouse, .base_index = cfg.base_index, .theme = cfg.theme, .pane_border_status = cfg.pane_border_status, .binds = cfg.binds, .root_binds = cfg.root_binds, .copy_binds = cfg.copy_binds };
+    var cl = Client{ .alloc = alloc, .name = try alloc.dupe(u8, ""), .prefix_byte = cfg.prefix, .mouse = cfg.mouse, .base_index = cfg.base_index, .theme = cfg.theme, .pane_border_status = cfg.pane_border_status, .status_top = cfg.status_position == 1, .status_left = cfg.status_left, .status_right = cfg.status_right, .status_interval = cfg.status_interval, .binds = cfg.binds, .root_binds = cfg.root_binds, .copy_binds = cfg.copy_binds };
     defer {
         for (cl.panes.items) |p| { if (p.title.len > 0) alloc.free(p.title); p.grid.deinit(); }
         cl.panes.deinit(alloc);
@@ -1778,7 +1940,12 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
             .{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 },
             .{ .fd = pipefds[0], .events = std.posix.POLL.IN, .revents = 0 },
         };
-        _ = std.posix.poll(&pfds, -1) catch continue;
+        const timeout_ms: i32 = if (cl.status_interval == 0) -1 else @as(i32, @min(cl.status_interval, @as(u16, 3600))) * 1000;
+        const prc = std.posix.poll(&pfds, timeout_ms) catch continue;
+        if (prc == 0) {
+            if (cl.got_snapshot) cl.drawAll() catch {};
+            continue;
+        }
         // WINCH
         if (pfds[2].revents & std.posix.POLL.IN != 0) {
             var b: [64]u8 = undefined;
@@ -1902,7 +2069,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                                 (std.fmt.bufPrint(&tbuf, " {d}{s} ", .{ wi + 1, mark }) catch " ? ");
                             plus_x +|= @intCast(@min(t.len, @as(usize, std.math.maxInt(u16))));
                         }
-                        const on_status = m.ev.y == cl.rows;
+                        const on_status = m.ev.y == (if (cl.status_top) @as(u16, 0) else cl.rows);
                         const hit_tab = if (on_status) cl.hitWindowTab(m.ev.x, m.ev.y) else null;
                         if (m.ev.kind == mouse_press and on_status and m.ev.x >= 1 and m.ev.x <= name_end) {
                             cl.openSessionMenu(sock_path, m.ev.x, m.ev.y) catch {};
@@ -1928,8 +2095,10 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                         } else if (m.ev.kind == mouse_press and on_status and m.ev.x >= plus_x and m.ev.x < plus_x +| 3) {
                             const one = [_]u8{@intFromEnum(protocol.Action.new_window)};
                             sendFrame(alloc, fd, .action, &one) catch {};
-                        } else {
-                            try sendMouse(alloc, fd, m.ev);
+                        } else if (!on_status) {
+                            var ev = m.ev;
+                            if (cl.status_top) ev.y -|= 1;
+                            try sendMouse(alloc, fd, ev);
                         }
                     }
                     mi += m.len;

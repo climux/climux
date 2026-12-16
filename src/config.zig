@@ -24,6 +24,10 @@ pub const Config = struct {
     theme: []const u8 = "dark",
     border_style: u8 = 1,
     pane_border_status: u8 = 1, // 0 off, 1 top, 2 bottom
+    status_position: u8 = 0, // 0 bottom, 1 top
+    status_left: []const u8 = "", // empty = "[#S] " default
+    status_right: []const u8 = "", // empty = show cwd
+    status_interval: u16 = 15, // seconds; 0 disables periodic refresh
     binds: [256]?BindAction = [_]?BindAction{null} ** 256, // prefix table
     root_binds: [256]?BindAction = [_]?BindAction{null} ** 256, // root table (-n)
     copy_binds: [256]?BindAction = [_]?BindAction{null} ** 256, // copy-mode table
@@ -108,6 +112,10 @@ const Raw = struct {
     theme: ?[]const u8 = null,
     border_style: ?[]const u8 = null,
     pane_border_status: ?[]const u8 = null,
+    status_position: ?[]const u8 = null,
+    status_left: ?[]const u8 = null,
+    status_right: ?[]const u8 = null,
+    status_interval: ?[]const u8 = null,
 };
 
 fn parseRaw(out: []const u8) Raw {
@@ -142,6 +150,18 @@ fn parseRaw(out: []const u8) Raw {
         } else if (std.mem.startsWith(u8, line, "pane-border-status=")) {
             const v = line["pane-border-status=".len..];
             if (v.len > 0) raw.pane_border_status = v;
+        } else if (std.mem.startsWith(u8, line, "status-position=")) {
+            const v = line["status-position=".len..];
+            if (v.len > 0) raw.status_position = v;
+        } else if (std.mem.startsWith(u8, line, "status-left=")) {
+            const v = line["status-left=".len..];
+            if (v.len > 0) raw.status_left = v;
+        } else if (std.mem.startsWith(u8, line, "status-right=")) {
+            const v = line["status-right=".len..];
+            if (v.len > 0) raw.status_right = v;
+        } else if (std.mem.startsWith(u8, line, "status-interval=")) {
+            const v = line["status-interval=".len..];
+            if (v.len > 0) raw.status_interval = v;
         }
     }
     return raw;
@@ -160,6 +180,12 @@ fn parsePaneBorderStatus(v: []const u8) ?u8 {
     if (std.mem.eql(u8, v, "off")) return 0;
     if (std.mem.eql(u8, v, "top")) return 1;
     if (std.mem.eql(u8, v, "bottom")) return 2;
+    return null;
+}
+
+fn parseStatusPosition(v: []const u8) ?u8 {
+    if (std.mem.eql(u8, v, "bottom")) return 0;
+    if (std.mem.eql(u8, v, "top")) return 1;
     return null;
 }
 
@@ -391,6 +417,14 @@ fn applyKv(cfg: *Config, key: []const u8, v: []const u8) void {
         cfg.border_style = parseBorderStyle(v) orelse cfg.border_style;
     } else if (std.mem.eql(u8, key, "pane-border-status")) {
         cfg.pane_border_status = parsePaneBorderStatus(v) orelse cfg.pane_border_status;
+    } else if (std.mem.eql(u8, key, "status-position")) {
+        cfg.status_position = parseStatusPosition(v) orelse cfg.status_position;
+    } else if (std.mem.eql(u8, key, "status-left")) {
+        cfg.status_left = v;
+    } else if (std.mem.eql(u8, key, "status-right")) {
+        cfg.status_right = v;
+    } else if (std.mem.eql(u8, key, "status-interval")) {
+        cfg.status_interval = std.fmt.parseInt(u16, v, 10) catch cfg.status_interval;
     }
 }
 
@@ -528,6 +562,8 @@ pub fn read(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Enviro
     const def = Config{};
     if (cfg.shell.ptr != def.shell.ptr) cfg.shell = alloc.dupe(u8, cfg.shell) catch def.shell;
     if (cfg.theme.ptr != def.theme.ptr) cfg.theme = alloc.dupe(u8, cfg.theme) catch def.theme;
+    if (cfg.status_left.ptr != def.status_left.ptr) cfg.status_left = alloc.dupe(u8, cfg.status_left) catch def.status_left;
+    if (cfg.status_right.ptr != def.status_right.ptr) cfg.status_right = alloc.dupe(u8, cfg.status_right) catch def.status_right;
     const env_entries = parseEnvEntries(alloc, merged);
     if (env_entries.len > 0) {
         if (cfg.env.len > 0) alloc.free(cfg.env);
@@ -650,6 +686,10 @@ fn knownKey(key: []const u8) bool {
         std.mem.eql(u8, key, "theme") or
         std.mem.eql(u8, key, "border-style") or
         std.mem.eql(u8, key, "pane-border-status") or
+        std.mem.eql(u8, key, "status-position") or
+        std.mem.eql(u8, key, "status-left") or
+        std.mem.eql(u8, key, "status-right") or
+        std.mem.eql(u8, key, "status-interval") or
         isBindKey(key) or
         isEnvKey(key);
 }
@@ -670,6 +710,15 @@ fn validValue(key: []const u8, v: []const u8) bool {
     if (std.mem.eql(u8, key, "theme")) return validTheme(v);
     if (std.mem.eql(u8, key, "border-style")) return parseBorderStyle(v) != null;
     if (std.mem.eql(u8, key, "pane-border-status")) return parsePaneBorderStatus(v) != null;
+    if (std.mem.eql(u8, key, "status-position")) return parseStatusPosition(v) != null;
+    if (std.mem.eql(u8, key, "status-left") or std.mem.eql(u8, key, "status-right")) {
+        for (v) |b| if (b < 0x20 or b == 0x7f) return false;
+        return shellSafe(v);
+    }
+    if (std.mem.eql(u8, key, "status-interval")) {
+        const n = std.fmt.parseInt(u16, v, 10) catch return false;
+        return n <= 3600;
+    }
     if (isBindKey(key)) return parseActionName(v) != null or isNoneAction(v);
     if (isEnvKey(key)) {
         for (v) |b| if (b == 0 or b == '\n' or b == '\r') return false;
@@ -679,7 +728,7 @@ fn validValue(key: []const u8, v: []const u8) bool {
 }
 
 fn unknownKey(key: []const u8) u8 {
-    std.debug.print("climux: config: unknown key '{s}' (known: prefix, shell, mouse, copy-on-select, base-index, ambiguous-width, theme, border-style, pane-border-status, bind_<key>, bindn_<key>, bindc_<key>, env_<NAME>)\n", .{key});
+    std.debug.print("climux: config: unknown key '{s}' (known: prefix, shell, mouse, copy-on-select, base-index, ambiguous-width, theme, border-style, pane-border-status, status-position, status-left, status-right, status-interval, bind_<key>, bindn_<key>, bindc_<key>, env_<NAME>)\n", .{key});
     return 1;
 }
 
@@ -694,6 +743,8 @@ fn invalidValue(key: []const u8, v: []const u8) void {
         std.debug.print("climux: config: invalid 'ambiguous-width' value '{s}' (expected wide|narrow)\n", .{v});
     } else if (std.mem.eql(u8, key, "theme")) {
         std.debug.print("climux: config: invalid 'theme' value '{s}' (expected dark|light|blue|green|amber|mono|cyan)\n", .{v});
+    } else if (std.mem.eql(u8, key, "status-position")) {
+        std.debug.print("climux: config: invalid 'status-position' value '{s}' (expected top|bottom)\n", .{v});
     } else if (std.mem.startsWith(u8, key, "bind_") or std.mem.startsWith(u8, key, "bind-")) {
         std.debug.print("climux: config: invalid bind action '{s}' for '{s}' (or 'none')\n", .{ v, key });
     } else if (isEnvKey(key)) {
@@ -770,6 +821,18 @@ fn show(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Ma
             try out.writeStreamingAll(io, if (cfg.ambiguous_wide) "wide" else "narrow");
         } else if (std.mem.eql(u8, k, "theme")) {
             try out.writeStreamingAll(io, cfg.theme);
+        } else if (std.mem.eql(u8, k, "border-style")) {
+            try out.writeStreamingAll(io, switch (cfg.border_style) { 0 => "none", 2 => "double", 3 => "heavy", 4 => "active-only", else => "single" });
+        } else if (std.mem.eql(u8, k, "pane-border-status")) {
+            try out.writeStreamingAll(io, switch (cfg.pane_border_status) { 0 => "off", 2 => "bottom", else => "top" });
+        } else if (std.mem.eql(u8, k, "status-position")) {
+            try out.writeStreamingAll(io, if (cfg.status_position == 1) "top" else "bottom");
+        } else if (std.mem.eql(u8, k, "status-left")) {
+            try out.writeStreamingAll(io, cfg.status_left);
+        } else if (std.mem.eql(u8, k, "status-right")) {
+            try out.writeStreamingAll(io, cfg.status_right);
+        } else if (std.mem.eql(u8, k, "status-interval")) {
+            try out.writeStreamingAll(io, std.fmt.bufPrint(&nbuf, "{d}", .{cfg.status_interval}) catch "15");
         } else if (isBindKey(k)) {
             const table: Table = if (std.mem.startsWith(u8, k, "bindn")) .root else if (std.mem.startsWith(u8, k, "bindc")) .copy_mode else .prefix;
             const bt = bindTableConst(&cfg, table);
@@ -816,6 +879,14 @@ fn show(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Ma
         try out.writeStreamingAll(io, if (cfg.ambiguous_wide) "wide" else "narrow");
         try out.writeStreamingAll(io, "\ntheme=");
         try out.writeStreamingAll(io, cfg.theme);
+        try out.writeStreamingAll(io, "\nstatus-position=");
+        try out.writeStreamingAll(io, if (cfg.status_position == 1) "top" else "bottom");
+        try out.writeStreamingAll(io, "\nstatus-left=");
+        try out.writeStreamingAll(io, cfg.status_left);
+        try out.writeStreamingAll(io, "\nstatus-right=");
+        try out.writeStreamingAll(io, cfg.status_right);
+        try out.writeStreamingAll(io, "\nstatus-interval=");
+        try out.writeStreamingAll(io, std.fmt.bufPrint(&nbuf, "{d}", .{cfg.status_interval}) catch "15");
         for (cfg.env) |e| {
             try out.writeStreamingAll(io, "\nenv_");
             try out.writeStreamingAll(io, e.name);
@@ -1436,7 +1507,7 @@ test "runCommand: no path in env: set fails, get/list print defaults" {
     const shell = try captureRun(a, io, &env, &tmp, &.{ "get", "shell" });
     try std.testing.expectEqualStrings("/bin/bash\n", shell);
     const listed = try captureRun(a, io, &env, &tmp, &.{ "list" });
-    try std.testing.expectEqualStrings("prefix=C-a\nshell=/bin/bash\nmouse=on\ncopy-on-select=off\nbase-index=1\nambiguous-width=narrow\ntheme=dark\n", listed);
+    try std.testing.expectEqualStrings("prefix=C-a\nshell=/bin/bash\nmouse=on\ncopy-on-select=off\nbase-index=1\nambiguous-width=narrow\ntheme=dark\nstatus-position=bottom\nstatus-left=\nstatus-right=\nstatus-interval=15\n", listed);
 }
 
 test "bind-key command lines and key tables" {
