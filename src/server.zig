@@ -92,6 +92,9 @@ const Session = struct {
     border_drag: bool = false,
     marked_pane: ?u32 = null,
     border_style: u8 = 1,
+    last_search: ?[]u8 = null,
+    last_search_dir: u8 = 0,
+    last_search_wrap: bool = true,
 };
 const Client = struct {
     fd: i32,
@@ -781,6 +784,7 @@ pub const Server = struct {
             cl.attached = false;
         }
         if (sess.paste_buf) |b| s.alloc.free(b);
+        if (sess.last_search) |b| s.alloc.free(b);
         for (s.sessions.items, 0..) |ss, i| {
             if (ss == sess) { _ = s.sessions.swapRemove(i); break; }
         }
@@ -802,10 +806,41 @@ pub const Server = struct {
             if (ss == sess) { _ = s.sessions.swapRemove(idx); break; }
         }
         if (sess.paste_buf) |b| s.alloc.free(b);
+        if (sess.last_search) |b| s.alloc.free(b);
         for (s.clients.items) |cl| {
             if (!attachedTo(cl, sess)) continue;
             s.sendText(cl.fd, .exit, "session killed");
             cl.attached = false;
+        }
+    }
+
+    fn applySearch(s: *Server, sess: *Session, query: []const u8, forward: bool, wrap: bool) void {
+        const pane = if (sess.copy) |cp| s.findPane(cp.pane) else s.activePane(sess);
+        const p = pane orelse return;
+        const g = p.grid;
+        const hlen: usize = if (g.history) |h| h.len else 0;
+        if (sess.copy == null or sess.copy.?.pane != p.id) {
+            const c0 = initialCopyCursor(g);
+            sess.copy = .{ .pane = p.id, .offset = 0, .cursor = c0, .want_col = c0.col, .anchor = null };
+        }
+        if (sess.copy) |*cp| {
+            const start = if (forward) cp.cursor else (cp.anchor orelse cp.cursor);
+            if (searchPane(g, query, start, forward, wrap)) |found| {
+                var qlen: usize = 0;
+                var it2: std.unicode.Utf8Iterator = .{ .bytes = query, .i = 0 };
+                while (it2.nextCodepoint()) |_| qlen += 1;
+                cp.anchor = found;
+                cp.cursor = .{ .line = found.line, .col = @min(found.col + qlen -| 1, if (g.cols > 0) g.cols - 1 else 0) };
+                cp.want_col = cp.cursor.col;
+                if (found.line < hlen) {
+                    const top = hlen - @min(cp.offset, hlen);
+                    const bot = top + g.rows;
+                    if (found.line < top or found.line >= bot) cp.offset = @min(hlen - found.line, hlen);
+                } else {
+                    cp.offset = 0;
+                }
+                s.sendSnapshot(sess) catch {};
+            }
         }
     }
 
@@ -1010,6 +1045,11 @@ pub const Server = struct {
                     else if (cp.cursor.line > top_id + g.rows - 1) cp.offset -|= cp.cursor.line - (top_id + g.rows - 1);
                     s.sendSnapshot(sess) catch {};
                 }
+            },
+            .copy_search_next, .copy_search_prev => {
+                const q = sess.last_search orelse return;
+                const forward = (act == .copy_search_next) == (sess.last_search_dir == 0);
+                s.applySearch(sess, q, forward, sess.last_search_wrap);
             },
             .copy_page_up, .copy_page_down, .copy_home, .copy_end => {
                 const cp = if (sess.copy) |*cp| cp else return;
@@ -1623,6 +1663,54 @@ pub const Server = struct {
                         s.sendText(cl.fd, .result, out.items);
                         cl.close_after = true;
                     },
+                    .list_clients => {
+                        var out = std.ArrayList(u8).empty;
+                        for (s.clients.items) |ccl| {
+                            if (!ccl.attached) continue;
+                            const sname = ccl.session_name orelse "(none)";
+                            var tmp: [128]u8 = undefined;
+                            const line = std.fmt.bufPrint(&tmp, "{s}: fd={d} size={d}x{d}{s}\n", .{ sname, ccl.fd, ccl.cols, ccl.rows, if (ccl.readonly) " (readonly)" else "" }) catch "";
+                            try out.appendSlice(s.alloc, line);
+                        }
+                        s.sendText(cl.fd, .result, out.items);
+                        cl.close_after = true;
+                    },
+                    .show_buffer => {
+                        const name = if (h.name.len > 0) h.name else "default";
+                        const sess = s.findSession(name) orelse { s.sendText(cl.fd, .err, "no such session"); cl.close_after = true; return; };
+                        s.sendText(cl.fd, .result, sess.paste_buf orelse "");
+                        cl.close_after = true;
+                    },
+                    .clear_buffer => {
+                        const name = if (h.name.len > 0) h.name else "default";
+                        const sess = s.findSession(name) orelse { s.sendText(cl.fd, .err, "no such session"); cl.close_after = true; return; };
+                        if (sess.paste_buf) |b| { s.alloc.free(b); sess.paste_buf = null; }
+                        s.sendText(cl.fd, .result, "ok");
+                        cl.close_after = true;
+                    },
+                    .detach_session => {
+                        const name = if (h.name.len > 0) h.name else "default";
+                        const sess = s.findSession(name) orelse { s.sendText(cl.fd, .err, "no such session"); cl.close_after = true; return; };
+                        for (s.clients.items) |ccl| {
+                            if (!attachedTo(ccl, sess)) continue;
+                            s.sendText(ccl.fd, .exit, "detached");
+                            ccl.attached = false;
+                            ccl.close_after = true;
+                        }
+                        sess.copy = null;
+                        s.recomputeSize(sess);
+                        s.relayout(sess) catch {};
+                        s.sendText(cl.fd, .result, "ok");
+                        cl.close_after = true;
+                    },
+                    .set_buffer => {
+                        const name = if (h.name.len > 0) h.name else "default";
+                        const sess = s.findSession(name) orelse { s.sendText(cl.fd, .err, "no such session"); cl.close_after = true; return; };
+                        if (sess.paste_buf) |b| s.alloc.free(b);
+                        sess.paste_buf = if (h.dir.len > 0) (s.alloc.dupe(u8, h.dir) catch null) else null;
+                        s.sendText(cl.fd, .result, "ok");
+                        cl.close_after = true;
+                    },
                     .has_session => {
                         if (s.findSession(h.name) == null) s.sendText(cl.fd, .err, "no such session") else s.sendText(cl.fd, .result, "ok");
                         cl.close_after = true;
@@ -2154,36 +2242,11 @@ pub const Server = struct {
                 if (query.len == 0) return;
                 if (cl.session_name) |name| {
                     if (s.findSession(name)) |sess| {
-                        const pane = if (sess.copy) |cp| s.findPane(cp.pane) else s.activePane(sess);
-                        const p = pane orelse return;
-                        const g = p.grid;
-                        const hlen: usize = if (g.history) |h| h.len else 0;
-                        if (sess.copy == null or sess.copy.?.pane != p.id) {
-                            const c0 = initialCopyCursor(g);
-                            sess.copy = .{ .pane = p.id, .offset = 0, .cursor = c0, .want_col = c0.col, .anchor = null };
-                        }
-                        if (sess.copy) |*cp| {
-                            const start = if (forward) cp.cursor else (cp.anchor orelse cp.cursor);
-                            if (searchPane(g, query, start, forward, wrap)) |found| {
-                                var qlen: usize = 0;
-                                var it2: std.unicode.Utf8Iterator = .{ .bytes = query, .i = 0 };
-                                while (it2.nextCodepoint()) |_| qlen += 1;
-                                cp.anchor = found;
-                                cp.cursor = .{ .line = found.line, .col = @min(found.col + qlen -| 1, if (g.cols > 0) g.cols - 1 else 0) };
-                                cp.want_col = cp.cursor.col;
-                                // place line in view
-                                if (found.line < hlen) {
-                                    const top = hlen - @min(cp.offset, hlen);
-                                    const bot = top + g.rows;
-                                    if (found.line < top or found.line >= bot) {
-                                        cp.offset = @min(hlen - found.line, hlen);
-                                    }
-                                } else {
-                                    cp.offset = 0;
-                                }
-                                s.sendSnapshot(sess) catch {};
-                            }
-                        }
+                        if (sess.last_search) |b| s.alloc.free(b);
+                        sess.last_search = s.alloc.dupe(u8, query) catch null;
+                        sess.last_search_dir = dir & 1;
+                        sess.last_search_wrap = wrap;
+                        s.applySearch(sess, query, forward, wrap);
                     }
                 }
             },

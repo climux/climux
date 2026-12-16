@@ -100,6 +100,8 @@ pub const Action = enum(u8) {
     paste_buffer = 74, // paste last yank buffer into active pane
     copy_prev_prompt = 75,
     copy_next_prompt = 76,
+    copy_search_next = 77,
+    copy_search_prev = 78,
 };
 
 pub const HelloMode = enum(u8) { attach = 0, command = 1 };
@@ -126,6 +128,11 @@ pub const CmdKind = enum(u8) {
     prev_window = 19,
     switch_client = 20,
     do_action = 21, // name=target session, dir=action payload bytes
+    list_clients = 22,
+    show_buffer = 23,
+    clear_buffer = 24,
+    detach_session = 25,
+    set_buffer = 26,
 };
 
 /// Semantic mouse event carried by Tag.mouse:

@@ -515,6 +515,8 @@ const CopyInput = struct {
                 'L' => return .copy_bottom,
                 'p' => return .copy_prev_prompt,
                 'P' => return .copy_next_prompt,
+                'n' => return .copy_search_next,
+                'N' => return .copy_search_prev,
                 'y', '\r' => return .copy_yank,
                 0x1b => {
                     self.state = .esc;
@@ -603,6 +605,8 @@ test "CopyInput maps copy-mode keys and escape forms" {
     try std.testing.expectEqual(protocol.Action.copy_toggle_line, copyAction("V").?);
     try std.testing.expectEqual(protocol.Action.copy_yank, copyAction("y").?);
     try std.testing.expectEqual(protocol.Action.copy_yank, copyAction("\r").?);
+    try std.testing.expectEqual(protocol.Action.copy_search_next, copyAction("n").?);
+    try std.testing.expectEqual(protocol.Action.copy_search_prev, copyAction("N").?);
     try std.testing.expectEqual(protocol.Action.copy_up, copyAction("\x1b[A").?);
     try std.testing.expectEqual(protocol.Action.copy_up, copyAction("\x1bOA").?);
     try std.testing.expectEqual(protocol.Action.copy_down, copyAction("\x1b[B").?);

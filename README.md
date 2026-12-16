@@ -180,6 +180,7 @@ active.
 | `v` | start, extend or clear a character-wise selection |
 | `V` | start, extend or clear a line-wise selection |
 | `Ctrl-V` | start, extend or clear a rectangle selection |
+| `n`, `N` | repeat last search next / previous |
 | `y` | yank the selection to the system clipboard and exit |
 | `q`, `Esc` | exit copy mode |
 
@@ -195,9 +196,9 @@ Search: `prefix /` opens a prompt; Enter selects a match; in copy mode `n`/`N` r
 `prefix :` opens a `:` prompt on the status row. Type a climux command without
 the leading `climux` and press Enter; Esc cancels.
 
-Examples: `window close|rename|move|sync|remain|last|respawn|monitor|rotate|layout|popup`,
-`pane respawn|mark|swap|swap-marked|break|join|rotate|pipe|resize|zoom|clear|last|select`,
-`session close|rename ...`, `config set shell /bin/bash`.
+Examples: `window close|rename|move|sync|remain|last|respawn|monitor|rotate|layout|popup|move`,
+`pane respawn|mark|swap|swap-marked|break|join|rotate|pipe|resize|zoom|clear|last|select|copy-mode|copy-exit|paste|search-next`,
+`session close|rename|clients|detach|buffer|buffer-set|buffer-clear ...`, `config set shell /bin/bash`.
 Popup/layout examples: `window popup -w 80 -h 20 -x 2 -y 1`, `window layout tiled` (or a layout string like `V500(1,2)`).
 
 ## Mouse
