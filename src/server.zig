@@ -693,6 +693,9 @@ pub const Server = struct {
             if (w.bell) f |= protocol.WindowFlags.bell;
             if (w.silence) f |= protocol.WindowFlags.silence;
             if (w.zoomed) f |= protocol.WindowFlags.zoomed;
+            if (w.sync) f |= protocol.WindowFlags.sync;
+            if (w.remain_on_exit != 0) f |= protocol.WindowFlags.remain;
+            if (w.remain_on_exit == 2) f |= protocol.WindowFlags.remain_failed;
             try wflags.append(s.alloc, f);
         }
         const payload = try protocol.snapshotPayload(s.alloc, .{
@@ -1846,9 +1849,17 @@ pub const Server = struct {
                         var out = std.ArrayList(u8).empty;
                         for (t.sess.windows.items, 0..) |w, i| {
                             var pane_count: usize = 0;
-                            for (s.panes.items) |p| { if (p.session == t.sess and p.window == w and !p.dead) pane_count += 1; }
-                            var tmp: [192]u8 = undefined;
-                            const line = std.fmt.bufPrint(&tmp, "{d}: {s}{s}{s} ({d} panes)\n", .{ i, if (w.name.len > 0) w.name else "(unnamed)", if (i == t.sess.active_win) " (active)" else "", if (w.zoomed) " (zoomed)" else "", pane_count }) catch "";
+                            var dead_count: usize = 0;
+                            for (s.panes.items) |p| {
+                                if (p.session == t.sess and p.window == w) {
+                                    if (p.dead) dead_count += 1 else pane_count += 1;
+                                }
+                            }
+                            var tmp: [256]u8 = undefined;
+                            const line = if (dead_count > 0)
+                                (std.fmt.bufPrint(&tmp, "{d}: {s}{s}{s}{s}{s}{s} ({d} panes, {d} dead)\n", .{ i, if (w.name.len > 0) w.name else "(unnamed)", if (i == t.sess.active_win) " (active)" else "", if (w.zoomed) " (zoomed)" else "", if (w.sync) " (sync)" else "", if (w.remain_on_exit != 0) " (remain)" else "", if (w.popup != null) " (popup)" else "", pane_count, dead_count }) catch "")
+                            else
+                                (std.fmt.bufPrint(&tmp, "{d}: {s}{s}{s}{s}{s}{s} ({d} panes)\n", .{ i, if (w.name.len > 0) w.name else "(unnamed)", if (i == t.sess.active_win) " (active)" else "", if (w.zoomed) " (zoomed)" else "", if (w.sync) " (sync)" else "", if (w.remain_on_exit != 0) " (remain)" else "", if (w.popup != null) " (popup)" else "", pane_count }) catch "");
                             try out.appendSlice(s.alloc, line);
                         }
                         s.sendText(cl.fd, .result, out.items);
@@ -1862,10 +1873,12 @@ pub const Server = struct {
                         for (t.sess.windows.items, 0..) |w, i| { if (w == win) { win_idx = i; break; } }
                         var idx: usize = 0;
                         for (s.panes.items) |p| {
-                            if (p.session != t.sess or p.window != win or p.dead) continue;
+                            if (p.session != t.sess or p.window != win) continue;
                             var tmp: [256]u8 = undefined;
                             const title = p.grid.title;
-                            const line = std.fmt.bufPrint(&tmp, "{d}.{d}: pid={d} id={d} {d}x{d}{s}{s}{s}\n", .{ win_idx, idx, p.pid, p.id, p.grid.cols, p.grid.rows, if (p.id == win.active_pane) " (active)" else "", if (title.len > 0) " " else "", if (title.len > 0) title else "" }) catch "";
+                            const marked = if (t.sess.marked_pane) |mp| mp == p.id else false;
+                            const zoomed = win.zoomed and p.id == win.active_pane;
+                            const line = std.fmt.bufPrint(&tmp, "{d}.{d}: pid={d} id={d} {d}x{d}{s}{s}{s}{s}{s}{s}{s}\n", .{ win_idx, idx, p.pid, p.id, p.grid.cols, p.grid.rows, if (p.id == win.active_pane) " (active)" else "", if (p.dead) " (dead)" else "", if (zoomed) " (zoomed)" else "", if (marked) " (marked)" else "", if (p.pipe_fd >= 0) " (pipe)" else "", if (title.len > 0) " " else "", if (title.len > 0) title else "" }) catch "";
                             try out.appendSlice(s.alloc, line);
                             idx += 1;
                         }

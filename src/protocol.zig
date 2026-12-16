@@ -294,6 +294,9 @@ pub const WindowFlags = struct {
     pub const bell: u8 = 2;
     pub const silence: u8 = 4;
     pub const zoomed: u8 = 8;
+    pub const sync: u8 = 16;
+    pub const remain: u8 = 32;
+    pub const remain_failed: u8 = 64;
 };
 
 pub const Snapshot = struct {

@@ -73,7 +73,7 @@ Flags:
   `default`). `-d` detaches other attached clients; `-r` attaches read-only
   (input/control disabled).
 - `server start` runs the daemon in the foreground; `server kill` stops it.
-- `version` prints the build version (git tag).
+- `version` (or `--version` / `-V` / `-v`) prints the build version (git tag).
 - Session names are 1–64 printable, non-space bytes.
 - `TARGET` is `session[:win[.pane]]` (window/pane indices are 0-based).
 
@@ -104,6 +104,7 @@ Two files under `~/.config/climux/` (or `$XDG_CONFIG_HOME/climux/`):
    - `status-right` = literal string (default empty = cwd). Same tokens as `status-left`.
    - `status-interval` = seconds `0`-`3600` (default `15`; `0` disables periodic refresh)
    - `search-wrap` = `on`|`off` (default `off`)
+   - `scrollbar` = `on`|`off` (default `on`; copy-mode scrollbar)
    - `copy-command` = shell command to pipe yanked text to (default empty; also runs system clipboard helpers/OSC52)
    - `bind_<key>` = `<action>|none` (e.g. `climux config bind x kill-pane`, `climux config unbind x`)
    - `env_<NAME>` = value for newly spawned panes (e.g. `climux config set env_EDITOR nvim`, `config get env_EDITOR`, `config unset env_EDITOR`)
@@ -214,7 +215,7 @@ window tab to activate it; middle-press a window tab to close it; right-press a
 window tab for a Rename/Close menu (Rename opens a status-row prompt); right-click
 empty status opens the main menu; mouse wheel on status switches windows; middle-click
 empty status or left-press `+` creates a window. Status-left/right are configurable
-(`status-left`/`status-right`, tokens `#S/#W/#I/#T/#P/#H/#F/##`); right side defaults to the active pane's cwd, and `status-interval` controls periodic refresh. Pane borders show pane id/title on the border gap (`*` = active, `Z` = zoomed; `pane-border-status` top/bottom/off), and floating popup panes render as an overlay (position/size/border configurable via `window popup`).
+(`status-left`/`status-right`, tokens `#S/#W/#I/#T/#P/#H/#F/##`); right side defaults to the active pane's cwd, and `status-interval` controls periodic refresh. Tabs show `index:name` plus state markers (`!` bell, `#` activity, `~` silence, `Z` zoomed, `S` sync, `R` remain, `X` remain-failed); status shows a mode indicator (`[copy]`/`[RO]`/`[zoom]`/`[mouse]`). Pane borders show pane id/title on the border gap (`*` = active, `Z` = zoomed; `pane-border-status` top/bottom/off), and floating popup panes render as an overlay (position/size/border configurable via `window popup`).
 
 ## Pane shell
 

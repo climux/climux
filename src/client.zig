@@ -1339,7 +1339,9 @@ const Client = struct {
     status_right: []const u8 = "",
     status_interval: u16 = 15,
     search_wrap: bool = false,
+    scrollbar: bool = true,
     copy_command: []const u8 = "",
+    readonly: bool = false,
     got_snapshot: bool = false,
     early_err: ?[]u8 = null,
     menu: ?Menu = null,
@@ -1616,16 +1618,18 @@ const Client = struct {
             }
         }
         // scrollbar (copy-mode / scrolled viewport)
-        for (self.panes.items) |p| {
-            if (p.copy_offset == 0 or p.h < 2) continue;
-            const col = p.x + p.w -| 1;
-            var row: u16 = 0;
-            const pos = @min(@as(u32, p.h - 1), @as(u32, @intCast((@as(u32, p.h - 1) * @min(p.copy_offset, 2000)) / @max(@as(u32, @min(p.copy_offset, 2000) + p.h), 1))));
-            const thumb = p.h - 1 - @as(u16, @intCast(pos));
-            while (row < p.h) : (row += 1) {
-                const sx = std.fmt.bufPrint(&tmp, "\x1b[{d};{d}H", .{ p.y + row + 1 + yoff, col + 1 }) catch continue;
-                try out.appendSlice(self.alloc, sx);
-                try out.appendSlice(self.alloc, if (row == thumb) "\x1b[0;7m▐\x1b[0m" else "\x1b[0;90m▕\x1b[0m");
+        if (self.scrollbar) {
+            for (self.panes.items) |p| {
+                if (p.copy_offset == 0 or p.h < 2) continue;
+                const col = p.x + p.w -| 1;
+                var row: u16 = 0;
+                const pos = @min(@as(u32, p.h - 1), @as(u32, @intCast((@as(u32, p.h - 1) * @min(p.copy_offset, 2000)) / @max(@as(u32, @min(p.copy_offset, 2000) + p.h), 1))));
+                const thumb = p.h - 1 - @as(u16, @intCast(pos));
+                while (row < p.h) : (row += 1) {
+                    const sx = std.fmt.bufPrint(&tmp, "\x1b[{d};{d}H", .{ p.y + row + 1 + yoff, col + 1 }) catch continue;
+                    try out.appendSlice(self.alloc, sx);
+                    try out.appendSlice(self.alloc, if (row == thumb) "\x1b[0;7m▐\x1b[0m" else "\x1b[0;90m▕\x1b[0m");
+                }
             }
         }
         // status row
@@ -1713,11 +1717,13 @@ const Client = struct {
             const flag: u8 = if (widx < self.win_flags.items.len) self.win_flags.items[widx] else 0;
             const mark: []const u8 = if (flag & protocol.WindowFlags.bell != 0) "!" else if (flag & protocol.WindowFlags.activity != 0) "#" else if (flag & protocol.WindowFlags.silence != 0) "~" else "";
             const zmark: []const u8 = if (flag & protocol.WindowFlags.zoomed != 0) "Z" else "";
+            const smark: []const u8 = if (flag & protocol.WindowFlags.sync != 0) "S" else "";
+            const rmark: []const u8 = if (flag & protocol.WindowFlags.remain_failed != 0) "X" else if (flag & protocol.WindowFlags.remain != 0) "R" else "";
             const wnum = @as(u16, widx) + self.base_index;
             const t = if (wname.len > 0)
-                (std.fmt.bufPrint(&tbuf, " {s}{s}{s} ", .{ wname, mark, zmark }) catch " ? ")
+                (std.fmt.bufPrint(&tbuf, " {d}:{s}{s}{s}{s}{s} ", .{ wnum, wname, mark, zmark, smark, rmark }) catch " ? ")
             else
-                (std.fmt.bufPrint(&tbuf, " {d}{s}{s} ", .{ wnum, mark, zmark }) catch " ? ");
+                (std.fmt.bufPrint(&tbuf, " {d}{s}{s}{s}{s} ", .{ wnum, mark, zmark, smark, rmark }) catch " ? ");
             if (widx == self.win) {
                 try out.appendSlice(self.alloc, "\x1b[0m");
                 try out.appendSlice(self.alloc, t);
@@ -1734,8 +1740,9 @@ const Client = struct {
         col_used += plus.len;
         const in_copy = blk: { for (self.panes.items) |p| { if (p.copy_view != null) break :blk true; } break :blk false; };
         const mouse_on = if (self.activePane()) |ap| ap.mouse_mode != 0 else false;
-        const mode_label: []const u8 = if (in_copy) "[copy] " else if (mouse_on) "[mouse] " else "";
-        const mode_draw: []const u8 = if (in_copy) "\x1b[1m[copy]\x1b[22m " else if (mouse_on) "\x1b[2m[mouse]\x1b[22m " else "";
+        const zoomed = if (self.win < self.win_flags.items.len) (self.win_flags.items[self.win] & protocol.WindowFlags.zoomed != 0) else false;
+        const mode_label: []const u8 = if (in_copy) "[copy] " else if (self.readonly) "[RO] " else if (zoomed) "[zoom] " else if (mouse_on) "[mouse] " else "";
+        const mode_draw: []const u8 = if (in_copy) "\x1b[1m[copy]\x1b[22m " else if (self.readonly) "\x1b[1m[RO]\x1b[22m " else if (zoomed) "\x1b[1m[zoom]\x1b[22m " else if (mouse_on) "\x1b[2m[mouse]\x1b[22m " else "";
         var rbuf: [256]u8 = undefined;
         var rlen: usize = 0;
         const right_src: []const u8 = if (self.status_right.len > 0) self.status_right else self.cwd;
@@ -1999,7 +2006,9 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
 
     var cl = Client{ .alloc = alloc, .name = try alloc.dupe(u8, ""), .prefix_byte = cfg.prefix, .mouse = cfg.mouse, .base_index = cfg.base_index, .theme = cfg.theme, .pane_border_status = cfg.pane_border_status, .status_top = cfg.status_position == 1, .status_left = cfg.status_left, .status_right = cfg.status_right, .status_interval = cfg.status_interval, .binds = cfg.binds, .root_binds = cfg.root_binds, .copy_binds = cfg.copy_binds };
     cl.search_wrap = cfg.search_wrap;
+    cl.scrollbar = cfg.scrollbar;
     cl.copy_command = cfg.copy_command;
+    cl.readonly = readonly;
     defer {
         for (cl.panes.items) |p| { if (p.title.len > 0) alloc.free(p.title); p.grid.deinit(); }
         cl.panes.deinit(alloc);

@@ -30,6 +30,10 @@ pub fn main(init: std.process.Init) void {
     var raw = std.ArrayList([]const u8).empty;
     defer raw.deinit(alloc);
     while (it.next()) |a| raw.append(alloc, a) catch oom();
+    if (raw.items.len == 1 and (std.mem.eql(u8, raw.items[0], "--version") or std.mem.eql(u8, raw.items[0], "-V") or std.mem.eql(u8, raw.items[0], "-v"))) {
+        std.debug.print("{s}\n", .{version});
+        std.process.exit(0);
+    }
 
     // Global socket options (-L name, -S path) before command; tmux-style.
     var socket_name: ?[]const u8 = null;
