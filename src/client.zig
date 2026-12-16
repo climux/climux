@@ -1436,14 +1436,26 @@ const Client = struct {
         const plus = " + ";
         try out.appendSlice(self.alloc, plus);
         col_used += plus.len;
+        const in_copy = blk: { for (self.panes.items) |p| { if (p.copy_view != null) break :blk true; } break :blk false; };
+        const mode_label: []const u8 = if (in_copy) "[copy] " else "";
         if (self.cwd.len > 0 and col_used + 1 < self.cols) {
             const avail: usize = @as(usize, self.cols) - col_used;
-            const show_len: usize = @min(self.cwd.len, if (avail > 1) avail - 1 else 0);
-            const pad = avail - show_len;
+            const want = mode_label.len + @min(self.cwd.len, if (avail > mode_label.len + 1) avail - mode_label.len - 1 else 0);
+            _ = want;
+            const show_len: usize = @min(self.cwd.len, if (avail > mode_label.len + 1) avail - mode_label.len - 1 else 0);
+            const pad = avail - mode_label.len - show_len;
             for (0..pad) |_| try out.append(self.alloc, ' ');
+            try out.appendSlice(self.alloc, mode_label);
             try out.appendSlice(self.alloc, self.cwd[self.cwd.len - show_len ..]);
         } else if (col_used < self.cols) {
-            for (col_used..self.cols) |_| try out.append(self.alloc, ' ');
+            const avail: usize = @as(usize, self.cols) - col_used;
+            if (mode_label.len > 0 and avail > mode_label.len) {
+                const pad = avail - mode_label.len;
+                for (0..pad) |_| try out.append(self.alloc, ' ');
+                try out.appendSlice(self.alloc, mode_label);
+            } else {
+                for (0..avail) |_| try out.append(self.alloc, ' ');
+            }
         }
         try out.appendSlice(self.alloc, "\x1b[0m");
         if (self.search_mode) {
