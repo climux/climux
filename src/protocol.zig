@@ -79,6 +79,15 @@ pub const Action = enum(u8) {
     display_popup = 53, // payload: [w u16][h u16][cmd bytes] (empty cmd = shell)
     close_popup = 54,
     toggle_popup = 55,
+    copy_line_start = 56,
+    copy_line_end = 57,
+    copy_word_next = 58,
+    copy_word_prev = 59,
+    copy_word_end = 60,
+    copy_top = 61,
+    copy_middle = 62,
+    copy_bottom = 63,
+    copy_toggle_rect = 64,
 };
 
 pub const HelloMode = enum(u8) { attach = 0, command = 1 };

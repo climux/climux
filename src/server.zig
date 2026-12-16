@@ -66,6 +66,7 @@ const Copy = struct {
     cursor: Pos,
     anchor: ?Pos = null,
     linewise: bool = false,
+    rect: bool = false,
 };
 const Session = struct {
     name: []u8,
@@ -830,23 +831,92 @@ pub const Server = struct {
                 moveCopyCursor(cp, g, act == .copy_up);
                 s.sendSnapshot(sess) catch {};
             },
-            .copy_toggle, .copy_toggle_line => {
+            .copy_toggle, .copy_toggle_line, .copy_toggle_rect => {
                 const cp = if (sess.copy) |*cp| cp else return;
                 const want_line = act == .copy_toggle_line;
+                const want_rect = act == .copy_toggle_rect;
                 if (cp.anchor == null) {
                     cp.anchor = cp.cursor;
                     cp.linewise = want_line;
-                } else if (posEq(cp.anchor.?, cp.cursor) and cp.linewise == want_line) {
+                    cp.rect = want_rect;
+                } else if (posEq(cp.anchor.?, cp.cursor) and cp.linewise == want_line and cp.rect == want_rect) {
                     cp.anchor = null;
                     cp.linewise = false;
+                    cp.rect = false;
                 } else {
                     cp.anchor = cp.cursor;
                     cp.linewise = want_line;
+                    cp.rect = want_rect;
                 }
                 s.sendSnapshot(sess) catch {};
             },
             .copy_yank => {
                 s.yankCopy(sess);
+            },
+            .copy_line_start, .copy_line_end, .copy_word_next, .copy_word_prev, .copy_word_end, .copy_top, .copy_middle, .copy_bottom => {
+                const cp = if (sess.copy) |*cp| cp else return;
+                const pane = s.findPane(cp.pane) orelse { sess.copy = null; return; };
+                const g = pane.grid;
+                const hlen: usize = if (g.history) |h| h.len else 0;
+                const top_id = hlen - @min(cp.offset, hlen);
+                switch (act) {
+                    .copy_line_start => cp.cursor.col = 0,
+                    .copy_line_end => {
+                        cp.cursor.col = 0;
+                        var x: usize = 0;
+                        while (x < g.cols) : (x += 1) {
+                            if (isWordCell(absCell(g, cp.cursor.line, x))) cp.cursor.col = x;
+                        }
+                    },
+                    .copy_word_next, .copy_word_prev, .copy_word_end => {
+                        const total = totalLines(g);
+                        if (act == .copy_word_prev) {
+                            // move left to start of previous word
+                            var line = cp.cursor.line;
+                            var col = cp.cursor.col;
+                            var steps: usize = 0;
+                            while (steps < 100000) : (steps += 1) {
+                                if (col == 0) {
+                                    if (line == 0) break;
+                                    line -= 1;
+                                    col = g.cols - 1;
+                                } else col -= 1;
+                                const cell = absCell(g, line, col);
+                                const prev_space = col == 0 or !isWordCell(absCell(g, line, col - 1));
+                                if (isWordCell(cell) and prev_space) { cp.cursor.line = line; cp.cursor.col = col; break; }
+                                if (line == 0 and col == 0) { cp.cursor.line = 0; cp.cursor.col = 0; break; }
+                            }
+                        } else {
+                            // next/end: scan forward
+                            var line = cp.cursor.line;
+                            var col = cp.cursor.col;
+                            const want_end = act == .copy_word_end;
+                            var seen_space = false;
+                            var steps: usize = 0;
+                            while (steps < 100000) : (steps += 1) {
+                                col += 1;
+                                if (col >= g.cols) { col = 0; if (line + 1 < total) line += 1 else break; }
+                                const cell = absCell(g, line, col);
+                                const word = isWordCell(cell);
+                                if (!word) { seen_space = true; continue; }
+                                if (want_end) {
+                                    const next_is_word = (col + 1 < g.cols) and isWordCell(absCell(g, line, col + 1));
+                                    if (!next_is_word) { cp.cursor.line = line; cp.cursor.col = col; break; }
+                                } else if (seen_space or !isWordCell(absCell(g, cp.cursor.line, cp.cursor.col))) {
+                                    cp.cursor.line = line; cp.cursor.col = col; break;
+                                }
+                            }
+                        }
+                        // keep view following cursor
+                        if (cp.cursor.line < top_id) cp.offset = @min(cp.offset + (top_id - cp.cursor.line), hlen)
+                        else if (cp.cursor.line > top_id + g.rows - 1) cp.offset -|= cp.cursor.line - (top_id + g.rows - 1);
+                    },
+                    .copy_top => { cp.cursor.line = top_id; },
+                    .copy_middle => { cp.cursor.line = top_id + g.rows / 2; },
+                    .copy_bottom => { cp.cursor.line = top_id + g.rows - 1; },
+                    else => {},
+                }
+                s.sendSnapshot(sess) catch {};
             },
             .copy_page_up, .copy_page_down, .copy_home, .copy_end => {
                 const cp = if (sess.copy) |*cp| cp else return;

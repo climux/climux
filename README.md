@@ -163,8 +163,12 @@ active.
 | `PgUp` / `b`, `PgDn` / `f` / Space | scroll one page |
 | `Home` / `g` | oldest retained line |
 | `End` / `G` | live bottom |
+| `0` / `^`, `$` | line start / line end (last non-blank) |
+| `w`, `b`, `e` | next word / previous word / word end |
+| `H`, `M`, `L` | viewport top / middle / bottom |
 | `v` | start, extend or clear a character-wise selection |
 | `V` | start, extend or clear a line-wise selection |
+| `Ctrl-V` | start, extend or clear a rectangle selection |
 | `y` | yank the selection to the system clipboard and exit |
 | `q`, `Esc` | exit copy mode |
 
