@@ -528,6 +528,12 @@ fn runPaneSearchNext(ctx: *cli.Context) !u8 {
     const payload = [_]u8{@intFromEnum(protocol.Action.copy_search_next)};
     return try client.runAction(a.alloc, a.sock_path, t, &payload);
 }
+fn runPaneSearchPrev(ctx: *cli.Context) !u8 {
+    const a = getApp(ctx);
+    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else "default";
+    const payload = [_]u8{@intFromEnum(protocol.Action.copy_search_prev)};
+    return try client.runAction(a.alloc, a.sock_path, t, &payload);
+}
 fn runWindowRespawn(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
     const t = if (ctx.positionals.len > 0) ctx.positionals[0] else "default";
@@ -737,6 +743,7 @@ const pane_copy_mode = cli.Command{ .name = "copy-mode", .about = "Enter copy mo
 const pane_paste = cli.Command{ .name = "paste", .about = "Paste last copy buffer: pane paste [TARGET]", .run = runPanePaste };
 const pane_copy_exit = cli.Command{ .name = "copy-exit", .about = "Exit copy mode: pane copy-exit [TARGET]", .run = runPaneCopyExit };
 const pane_search_next = cli.Command{ .name = "search-next", .about = "Repeat last copy-mode search: pane search-next [TARGET]", .run = runPaneSearchNext };
+const pane_search_prev = cli.Command{ .name = "search-prev", .about = "Repeat last copy-mode search backward: pane search-prev [TARGET]", .run = runPaneSearchPrev };
 
 const pane_swap = cli.Command{ .name = "swap", .about = "Swap pane: pane swap [-U|-D] [TARGET]", .run = runPaneSwap };
 const pane_resize = cli.Command{ .name = "resize", .about = "Resize pane: pane resize [-L|-R|-U|-D] [PCT] [TARGET]", .run = runPaneResize };
@@ -751,7 +758,7 @@ const pane_send = cli.Command{ .name = "send", .about = "Send text: pane send TA
 const pane_capture = cli.Command{ .name = "capture", .about = "Capture pane text: pane capture [TARGET]", .run = runPaneCapture };
 
 const window_cmd = cli.Command{ .name = "window", .about = "Manage windows", .run = runWindow, .on_unknown_command = unknownWindow, .commands = &.{ &window_new, &window_list, &window_kill, &window_select, &window_rename, &window_next, &window_prev, &window_last, &window_respawn, &window_monitor, &window_remain, &window_sync, &window_rotate, &window_layout, &window_popup, &window_move } };
-const pane_cmd = cli.Command{ .name = "pane", .about = "Manage panes", .run = runPane, .on_unknown_command = unknownPane, .commands = &.{ &pane_list, &pane_kill, &pane_select, &pane_send, &pane_capture, &pane_swap, &pane_resize, &pane_split, &pane_break, &pane_respawn, &pane_last, &pane_zoom, &pane_pipe, &pane_mark, &pane_swap_marked, &pane_join, &pane_clear, &pane_copy_mode, &pane_paste, &pane_copy_exit, &pane_search_next } };
+const pane_cmd = cli.Command{ .name = "pane", .about = "Manage panes", .run = runPane, .on_unknown_command = unknownPane, .commands = &.{ &pane_list, &pane_kill, &pane_select, &pane_send, &pane_capture, &pane_swap, &pane_resize, &pane_split, &pane_break, &pane_respawn, &pane_last, &pane_zoom, &pane_pipe, &pane_mark, &pane_swap_marked, &pane_join, &pane_clear, &pane_copy_mode, &pane_paste, &pane_copy_exit, &pane_search_next, &pane_search_prev } };
 
 const root = cli.Command{
     .name = "climux",

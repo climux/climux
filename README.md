@@ -197,7 +197,7 @@ Search: `prefix /` opens a prompt; Enter selects a match; in copy mode `n`/`N` r
 the leading `climux` and press Enter; Esc cancels.
 
 Examples: `window close|rename|move|sync|remain|last|respawn|monitor|rotate|layout|popup|move`,
-`pane respawn|mark|swap|swap-marked|break|join|rotate|pipe|resize|zoom|clear|last|select|copy-mode|copy-exit|paste|search-next`,
+`pane respawn|mark|swap|swap-marked|break|join|rotate|pipe|resize|zoom|clear|last|select|copy-mode|copy-exit|paste|search-next|search-prev`,
 `session close|rename|clients|detach|buffer|buffer-set|buffer-clear ...`, `config set shell /bin/bash`.
 Popup/layout examples: `window popup -w 80 -h 20 -x 2 -y 1`, `window layout tiled` (or a layout string like `V500(1,2)`).
 

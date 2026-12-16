@@ -498,7 +498,20 @@ pub const Grid = struct {
             'D' => g.cx = g.cx -| @as(usize, @intCast(@max(0, p0))),
             'E' => { const bot = if (g.origin_mode) g.scroll_bottom else g.rows - 1; g.cy = @min(bot, g.cy + @as(usize, @intCast(@max(0, p0)))); g.cx = 0; },
             'F' => { const top = if (g.origin_mode) g.scroll_top else 0; const nup: usize = @intCast(@max(0, p0)); g.cy = if (g.cy >= top + nup) g.cy - nup else top; g.cx = 0; },
-            'G' => g.cx = @min(g.cols - 1, @as(usize, @intCast(@max(0, p0))) -| 1),
+            'G', '`' => g.cx = @min(g.cols - 1, @as(usize, @intCast(@max(0, p0))) -| 1),
+            'a' => g.cx = @min(g.cols - 1, g.cx + @as(usize, @intCast(@max(0, p0)))),
+            'e' => { const bot = if (g.origin_mode) g.scroll_bottom else g.rows - 1; g.cy = @min(bot, g.cy + @as(usize, @intCast(@max(0, p0)))); },
+            'I' => {
+                var count: usize = @intCast(@max(0, p0));
+                while (count > 0) : (count -= 1) g.cx = @min(g.cols - 1, (g.cx / 8 + 1) * 8);
+            },
+            'Z' => {
+                var count: usize = @intCast(@max(0, p0));
+                while (count > 0) : (count -= 1) {
+                    if (g.cx == 0) break;
+                    g.cx = (g.cx - 1) / 8 * 8;
+                }
+            },
             'd' => {
                 const rr: usize = @as(usize, @intCast(@max(0, p0))) -| 1;
                 g.cy = if (g.origin_mode) @min(g.scroll_bottom, g.scroll_top + rr) else @min(g.rows - 1, rr);
@@ -628,7 +641,7 @@ pub const Grid = struct {
                             1 => {}, // DECCKM - cursor key mode; client forwards raw keys, no-op
                             2026 => g.sync_update = on, // tracked for DECRQM; rendering is snapshot-atomic
                             12 => g.cursor_blink = on,
-                            4, 45, 69, 1007, 1034, 1042, 2006 => {}, // recognized (DEC parity), no-op behavior
+                            3, 4, 5, 40, 45, 69, 80, 1007, 1016, 1034, 1042, 2006, 2027, 2031 => {}, // recognized (DEC parity), no-op behavior
                             // Mouse tracking: button/drag/motion and the
                             // encodings are each mutually exclusive.
                             9, 1000, 1002, 1003, 1005, 1006, 1015 => {
@@ -701,14 +714,19 @@ pub const Grid = struct {
                 const mode: i32 = if (n > 0) params[0] else 0;
                 const set: bool = switch (mode) {
                     1 => false, // DECCKM
+                    3 => false, // DECCOLM (80/132 columns, not implemented)
                     4 => false, // IRM (not implemented)
+                    5 => false, // DECSCNM reverse video (not implemented)
+                    40 => false, // allow 80/132 mode (not implemented)
                     6 => g.origin_mode,
                     7 => g.autowrap,
                     12 => g.cursor_blink,
                     25 => g.cursor_visible,
                     45 => false, // reverse video mode (not implemented)
                     69 => false, // DECLRMM
+                    80 => false, // SIXEL scrolling (not implemented)
                     47, 1047, 1049 => g.alt,
+                    1048 => false, // save/restore cursor action (not a latched mode)
                     1004 => g.focus_events,
                     1007 => false, // alternate scroll
                     1034 => false,
@@ -716,6 +734,8 @@ pub const Grid = struct {
                     2004 => g.bracketed_paste,
                     2006 => false, // synchronized output not parsed
                     2026 => g.sync_update,
+                    2027 => false, // grapheme cluster mode (not implemented)
+                    2031 => false, // color scheme notifications (not implemented)
                     9 => (g.mouse_mode & mouse_x10) != 0,
                     1000 => (g.mouse_mode & mouse_button) != 0,
                     1002 => (g.mouse_mode & mouse_drag) != 0,
@@ -723,6 +743,7 @@ pub const Grid = struct {
                     1005 => (g.mouse_mode & mouse_utf8) != 0,
                     1006 => (g.mouse_mode & mouse_sgr) != 0,
                     1015 => (g.mouse_mode & mouse_urxvt) != 0,
+                    1016 => false, // SGR-pixels mouse mode (not implemented)
                     else => {
                         const s = std.fmt.bufPrint(&tmp, "\x1b[?{d};0$y", .{mode}) catch "";
                         try resp.appendSlice(alloc, s);
@@ -871,6 +892,13 @@ pub const Grid = struct {
         if (std.mem.eql(u8, p, "$q q")) {
             var tmp: [24]u8 = undefined;
             const s = std.fmt.bufPrint(&tmp, "\x1bP1$r{d} q\x1b\\", .{g.cursor_style}) catch return;
+            try resp.appendSlice(alloc, s);
+            return;
+        }
+        // DECRQSS scroll region (DECSTBM)
+        if (std.mem.eql(u8, p, "$q r")) {
+            var tmp: [32]u8 = undefined;
+            const s = std.fmt.bufPrint(&tmp, "\x1bP1$r{d};{d}r\x1b\\", .{ g.scroll_top + 1, g.scroll_bottom + 1 }) catch return;
             try resp.appendSlice(alloc, s);
             return;
         }
@@ -1413,6 +1441,13 @@ test "DA1 and DECRQM reply truthfully, DA2 stays silent" {
     try g.feed("\x1b[?999$p", &resp);
     try std.testing.expectEqualStrings("\x1b[?999;0$y", resp.items);
     resp.clearRetainingCapacity();
+    // recognized but unimplemented modes -> reset (2)
+    try g.feed("\x1b[?2027$p", &resp);
+    try std.testing.expectEqualStrings("\x1b[?2027;2$y", resp.items);
+    resp.clearRetainingCapacity();
+    try g.feed("\x1b[?2031$p", &resp);
+    try std.testing.expectEqualStrings("\x1b[?2031;2$y", resp.items);
+    resp.clearRetainingCapacity();
     try g.feed("\x1b[>c", &resp); // DA2: no xterm version, ever
     try std.testing.expectEqualStrings("", resp.items);
     resp.clearRetainingCapacity();
@@ -1471,6 +1506,10 @@ test "OSC color queries and DECRQSS cursor style reply" {
     // DECRQM ?12 tracked
     try g.feed("\x1b[?12$p", &resp);
     try std.testing.expectEqualStrings("\x1b[?12;1$y", resp.items);
+    resp.clearRetainingCapacity();
+    // DECRQSS scroll region (default full screen)
+    try g.feed("\x1bP$q r\x1b\\", &resp);
+    try std.testing.expectEqualStrings("\x1bP1$r1;5r\x1b\\", resp.items);
 }
 
 test "alt-screen cursor slot is independent of DECSC and CSI s/u" {
