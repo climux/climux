@@ -186,9 +186,10 @@ pub fn build(b: *std.Build) void {
     // and reading its source code will allow you to master it.
 }
 
-/// forkpty lives in libutil on BSD (it is in libc/libSystem on Linux/macOS).
+/// forkpty lives in libutil on BSD (not Darwin; macOS has it in libSystem).
 fn linkPlatformLibs(step: *std.Build.Step.Compile, target: std.Build.ResolvedTarget) void {
-    if (target.result.os.tag.isBSD()) {
+    const tag = target.result.os.tag;
+    if (tag.isBSD() and !tag.isDarwin()) {
         step.root_module.linkSystemLibrary("util", .{});
     }
 }
