@@ -249,6 +249,13 @@ fn runSessionRename(ctx: *cli.Context) !u8 {
     if (ctx.positionals.len != 2) { std.debug.print("climux: session rename needs OLD NEW\n", .{}); return 1; }
     return try client.runCommandWithDir(a.alloc, a.sock_path, .rename_session, ctx.positionals[0], ctx.positionals[1]);
 }
+
+fn runSessionDisplay(ctx: *cli.Context) !u8 {
+    const a = getApp(ctx);
+    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else "default";
+    const msg = if (ctx.positionals.len > 1) ctx.positionals[1] else "";
+    return try client.runCommandWithDir(a.alloc, a.sock_path, .display_message, t, msg);
+}
 fn runWindowList(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
     const t = if (ctx.positionals.len > 0) ctx.positionals[0] else "default";
@@ -359,7 +366,7 @@ const session_cmd = cli.Command{
     .about = "Manage sessions",
     .run = runSession,
     .on_unknown_command = unknownSession,
-    .commands = &.{ &session_new, &session_list, &session_kill, &session_has, &session_rename },
+    .commands = &.{ &session_new, &session_list, &session_kill, &session_has, &session_rename, &session_display },
 };
 
 const attach_cmd = cli.Command{
@@ -393,6 +400,7 @@ const version_cmd = cli.Command{ .name = "version", .about = "Print version", .r
 
 const session_has = cli.Command{ .name = "has", .about = "Exit 0 if session exists", .run = runSessionHas };
 const session_rename = cli.Command{ .name = "rename", .about = "Rename session: session rename OLD NEW", .run = runSessionRename };
+const session_display = cli.Command{ .name = "display", .about = "Display message/info: session display [TARGET] [MSG]", .run = runSessionDisplay };
 
 fn unknownWindow(cmd: *const cli.Command, name: []const u8) anyerror!u8 {
     std.debug.print("climux: unknown command 'window {s}'\n", .{name});
