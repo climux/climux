@@ -2487,10 +2487,14 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                         'p' => try actions.append(alloc, @intFromEnum(protocol.Action.prev_window)),
                         'x' => try actions.append(alloc, @intFromEnum(protocol.Action.kill_pane)),
                         '&' => try actions.append(alloc, @intFromEnum(protocol.Action.kill_window)),
+                        '!' => try actions.append(alloc, @intFromEnum(protocol.Action.break_pane)),
                         'z' => try actions.append(alloc, @intFromEnum(protocol.Action.zoom_toggle)),
                         ' ' => try actions.append(alloc, @intFromEnum(protocol.Action.layout_next)),
                         'P' => try actions.append(alloc, @intFromEnum(protocol.Action.toggle_popup)),
                         'o' => try actions.append(alloc, @intFromEnum(protocol.Action.rotate_panes)),
+                        '{' => try actions.append(alloc, @intFromEnum(protocol.Action.swap_pane_up)),
+                        '}' => try actions.append(alloc, @intFromEnum(protocol.Action.swap_pane_down)),
+                        ';' => try actions.append(alloc, @intFromEnum(protocol.Action.last_pane)),
                         ',' => {
                             cl.rename_mode = true;
                             cl.rename_win = cl.win;

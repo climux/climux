@@ -901,6 +901,14 @@ pub const Server = struct {
                         try out.appendSlice(s.alloc, v);
                     } else if (std.mem.eql(u8, key, "session_name")) {
                         try out.appendSlice(s.alloc, sess.name);
+                    } else if (std.mem.eql(u8, key, "host") or std.mem.eql(u8, key, "host_short")) {
+                        var hb: [std.posix.HOST_NAME_MAX]u8 = undefined;
+                        const hn = std.posix.gethostname(&hb) catch "";
+                        const dot = std.mem.indexOfScalar(u8, hn, '.') orelse hn.len;
+                        try out.appendSlice(s.alloc, if (std.mem.eql(u8, key, "host_short")) hn[0..dot] else hn);
+                    } else if (std.mem.eql(u8, key, "pid")) {
+                        var b: [16]u8 = undefined;
+                        try out.appendSlice(s.alloc, std.fmt.bufPrint(&b, "{d}", .{pty.myPid()}) catch "0");
                     } else if (std.mem.eql(u8, key, "window_name")) {
                         try out.appendSlice(s.alloc, if (win) |w| w.name else "");
                     } else if (std.mem.eql(u8, key, "window_index")) {
@@ -916,9 +924,24 @@ pub const Server = struct {
                         var b: [16]u8 = undefined;
                         const v = if (pane) |p| std.fmt.bufPrint(&b, "{d}", .{p.grid.rows}) catch "0" else "0";
                         try out.appendSlice(s.alloc, v);
+                    } else if (std.mem.eql(u8, key, "cursor_x")) {
+                        var b: [16]u8 = undefined;
+                        const v = if (pane) |p| std.fmt.bufPrint(&b, "{d}", .{p.grid.cx}) catch "0" else "0";
+                        try out.appendSlice(s.alloc, v);
+                    } else if (std.mem.eql(u8, key, "cursor_y")) {
+                        var b: [16]u8 = undefined;
+                        const v = if (pane) |p| std.fmt.bufPrint(&b, "{d}", .{p.grid.cy}) catch "0" else "0";
+                        try out.appendSlice(s.alloc, v);
                     } else if (std.mem.eql(u8, key, "window_count")) {
                         var b: [16]u8 = undefined;
                         try out.appendSlice(s.alloc, std.fmt.bufPrint(&b, "{d}", .{sess.windows.items.len}) catch "0");
+                    } else if (std.mem.eql(u8, key, "window_panes")) {
+                        var n: usize = 0;
+                        if (win) |w| {
+                            for (s.panes.items) |p| { if (p.session == sess and p.window == w) n += 1; }
+                        }
+                        var b: [16]u8 = undefined;
+                        try out.appendSlice(s.alloc, std.fmt.bufPrint(&b, "{d}", .{n}) catch "0");
                     } else if (std.mem.eql(u8, key, "window_zoomed") or std.mem.eql(u8, key, "window_zoomed_flag")) {
                         const z = if (win) |w| w.zoomed else false;
                         try out.appendSlice(s.alloc, if (z) "1" else "0");
@@ -932,6 +955,9 @@ pub const Server = struct {
                     } else if (std.mem.eql(u8, key, "pane_dead")) {
                         const d = if (pane) |p| p.dead else false;
                         try out.appendSlice(s.alloc, if (d) "1" else "0");
+                    } else if (std.mem.eql(u8, key, "pane_marked") or std.mem.eql(u8, key, "pane_marked_set")) {
+                        const m = if (pane) |p| (if (sess.marked_pane) |mp| mp == p.id else false) else false;
+                        try out.appendSlice(s.alloc, if (m) "1" else "0");
                     } else if (std.mem.eql(u8, key, "pane_in_mode")) {
                         const v = if (sess.copy) |cp| (if (pane) |p| cp.pane == p.id else false) else false;
                         try out.appendSlice(s.alloc, if (v) "1" else "0");
@@ -939,6 +965,11 @@ pub const Server = struct {
                         var b: [16]u8 = undefined;
                         const v = if (pane) |p| std.fmt.bufPrint(&b, "{d}", .{p.pid}) catch "0" else "0";
                         try out.appendSlice(s.alloc, v);
+                    } else if (std.mem.eql(u8, key, "pane_current_command")) {
+                        if (pane) |p| {
+                            var cb: [64]u8 = undefined;
+                            try out.appendSlice(s.alloc, pty.readComm(p.pid, &cb));
+                        }
                     } else if (std.mem.eql(u8, key, "session_attached")) {
                         var attached: usize = 0;
                         for (s.clients.items) |ccl| { if (attachedTo(ccl, sess)) attached += 1; }

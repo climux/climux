@@ -319,6 +319,28 @@ pub fn readCwd(alloc: std.mem.Allocator, pid: i32) ?[]u8 {
         else => return null,
     }
 }
+
+pub fn readComm(pid: i32, buf: []u8) []const u8 {
+    if (pid <= 0) return "";
+    switch (builtin.os.tag) {
+        .linux => {
+            var path_buf: [64]u8 = undefined;
+            const path = std.fmt.bufPrint(&path_buf, "/proc/{d}/comm", .{pid}) catch return "";
+            var z: [64]u8 = undefined;
+            if (path.len >= z.len) return "";
+            @memcpy(z[0..path.len], path);
+            z[path.len] = 0;
+            const fd = std.posix.openatZ(std.posix.AT.FDCWD, @ptrCast(z[0..path.len :0]), .{ .ACCMODE = .RDONLY }, 0) catch return "";
+            defer closeFd(fd);
+            const n = std.posix.read(fd, buf) catch return "";
+            var s: []const u8 = buf[0..n];
+            while (s.len > 0 and (s[s.len - 1] == '\n' or s[s.len - 1] == 0)) s = s[0 .. s.len - 1];
+            return s;
+        },
+        // shortcut: non-Linux comm name not read
+        else => return "",
+    }
+}
 pub fn myPid() i32 { return getpid(); }
 pub fn sleepMs(ms: i32) void {
     _ = std.posix.poll(&[_]std.posix.pollfd{}, ms) catch {};

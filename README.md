@@ -145,10 +145,13 @@ Prefix key: `Ctrl-A` (configurable with `prefix=C-<letter>`).
 | `prefix s` | session selector |
 | `prefix x` | kill pane |
 | `prefix &` | kill window |
+| `prefix !` | break pane into its own window |
 | `prefix z` | zoom active pane (toggle full window) |
 | `prefix Space` | cycle layout preset (tiled/even-h/even-v/main-h/main-v) |
 | `prefix P` | toggle floating popup pane (display-popup) |
 | `prefix o` | rotate panes |
+| `prefix {` / `prefix }` | swap pane up/down |
+| `prefix ;` | last pane |
 | `prefix q` | display pane numbers (press id to select) |
 | `prefix [` | enter copy mode (scrollback; `q`/Esc exits) |
 | `prefix ]` | paste last yanked buffer into active pane |
@@ -197,7 +200,7 @@ the leading `climux` and press Enter; Esc cancels.
 
 Examples: `window close|rename|move|swap|sync|remain|last|respawn|monitor|rotate|layout|popup|new|id`,
 `pane respawn|mark|swap|swap-marked|break|join|rotate|pipe|resize|zoom|clear|last|select|id|split|copy-mode|copy-exit|paste|search-next|search-prev` (`pane list` shows cwd),
-`session close|rename|clients|detach|display|buffer|buffer-set|buffer-clear ...` (`display` expands `#{pane_id}`, `#{pane_pid}`, `#{pane_dead}`, `#{session_name}`, `#{session_attached}`, `#{window_name}`, `#{window_index}`, `#{window_count}`, `#{window_zoomed}`, `#{pane_title}`, `#{pane_width}`, `#{pane_height}`, `#{pane_in_mode}`, `#{history_size}`, `#{cwd}`/`#{pane_current_path}`), `config set shell /bin/bash`.
+`session close|rename|clients|detach|display|buffer|buffer-set|buffer-clear ...` (`display` expands `#{pane_id}`, `#{pane_pid}`, `#{pane_current_command}`, `#{pane_dead}`, `#{pane_marked}`, `#{session_name}`, `#{session_attached}`, `#{host}`/`#{host_short}`, `#{pid}`, `#{window_name}`, `#{window_index}`, `#{window_count}`, `#{window_panes}`, `#{window_zoomed}`, `#{pane_title}`, `#{pane_width}`, `#{pane_height}`, `#{cursor_x}`, `#{cursor_y}`, `#{pane_in_mode}`, `#{history_size}`, `#{cwd}`/`#{pane_current_path}`), `config set shell /bin/bash`.
 Popup/layout examples: `window popup -w 80 -h 20 -x 2 -y 1`, `window layout tiled` (or a layout string like `V500(1,2)`).
 Split/new examples: `pane split -h -p 30 -c /tmp` (or `-v`, `-b` before, `-f` full window), `window new -n work -c /tmp`, `window swap 0 2`. Resize: `pane resize -L 10` or `pane resize -Z` (toggle zoom).
 
