@@ -2214,13 +2214,6 @@ pub const Server = struct {
                         s.sendText(cl.fd, .result, sess.paste_buf orelse "");
                         cl.close_after = true;
                     },
-                    .clear_buffer => {
-                        const name = if (h.name.len > 0) h.name else "default";
-                        const sess = s.findSession(name) orelse { s.sendText(cl.fd, .err, "no such session"); cl.close_after = true; return; };
-                        if (sess.paste_buf) |b| { s.alloc.free(b); sess.paste_buf = null; }
-                        s.sendText(cl.fd, .result, "ok");
-                        cl.close_after = true;
-                    },
                     .detach_session => {
                         const name = if (h.name.len > 0) h.name else "default";
                         const sess = s.findSession(name) orelse { s.sendText(cl.fd, .err, "no such session"); cl.close_after = true; return; };
@@ -2233,14 +2226,6 @@ pub const Server = struct {
                         sess.copy = null;
                         s.recomputeSize(sess);
                         s.relayout(sess) catch {};
-                        s.sendText(cl.fd, .result, "ok");
-                        cl.close_after = true;
-                    },
-                    .set_buffer => {
-                        const name = if (h.name.len > 0) h.name else "default";
-                        const sess = s.findSession(name) orelse { s.sendText(cl.fd, .err, "no such session"); cl.close_after = true; return; };
-                        if (sess.paste_buf) |b| s.alloc.free(b);
-                        sess.paste_buf = if (h.dir.len > 0) (s.alloc.dupe(u8, h.dir) catch null) else null;
                         s.sendText(cl.fd, .result, "ok");
                         cl.close_after = true;
                     },

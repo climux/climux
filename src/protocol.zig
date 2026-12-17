@@ -136,9 +136,7 @@ pub const CmdKind = enum(u8) {
     do_action = 21, // name=target session, dir=action payload bytes
     list_clients = 22,
     show_buffer = 23,
-    clear_buffer = 24,
     detach_session = 25,
-    set_buffer = 26,
 };
 
 /// Semantic mouse event carried by Tag.mouse:

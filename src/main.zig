@@ -310,22 +310,10 @@ fn runSessionBuffer(ctx: *cli.Context) !u8 {
     const t = if (ctx.positionals.len > 0) ctx.positionals[0] else "default";
     return try client.runCommand(a.alloc, a.sock_path, .show_buffer, t);
 }
-fn runSessionBufferClear(ctx: *cli.Context) !u8 {
-    const a = getApp(ctx);
-    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else "default";
-    return try client.runCommand(a.alloc, a.sock_path, .clear_buffer, t);
-}
 fn runSessionDetach(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
     const t = if (ctx.positionals.len > 0) ctx.positionals[0] else "default";
     return try client.runCommand(a.alloc, a.sock_path, .detach_session, t);
-}
-fn runSessionBufferSet(ctx: *cli.Context) !u8 {
-    const a = getApp(ctx);
-    if (ctx.positionals.len < 1) { std.debug.print("climux: session buffer-set needs TEXT [TARGET]\n", .{}); return 1; }
-    const text = ctx.positionals[0];
-    const t = if (ctx.positionals.len > 1) ctx.positionals[1] else "default";
-    return try client.runCommandWithDir(a.alloc, a.sock_path, .set_buffer, t, text);
 }
 fn runWindowList(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
@@ -743,7 +731,7 @@ const session_cmd = cli.Command{
     .about = "Manage sessions",
     .run = runSession,
     .on_unknown_command = unknownSession,
-    .commands = &.{ &session_new, &session_list, &session_kill, &session_has, &session_rename, &session_display, &session_name_cmd, &session_clients, &session_buffer, &session_buffer_clear, &session_detach, &session_buffer_set },
+    .commands = &.{ &session_new, &session_list, &session_kill, &session_has, &session_rename, &session_display, &session_name_cmd, &session_clients, &session_buffer, &session_detach },
 };
 
 const attach_cmd = cli.Command{
@@ -799,9 +787,7 @@ const session_display = cli.Command{ .name = "display", .about = "Display messag
 const session_name_cmd = cli.Command{ .name = "name", .about = "Print session name: session name [TARGET]", .run = runSessionName };
 const session_clients = cli.Command{ .name = "clients", .about = "List attached clients", .run = runSessionClients };
 const session_buffer = cli.Command{ .name = "buffer", .about = "Show last paste buffer: session buffer [TARGET]", .run = runSessionBuffer };
-const session_buffer_clear = cli.Command{ .name = "buffer-clear", .about = "Clear last paste buffer: session buffer-clear [TARGET]", .run = runSessionBufferClear };
 const session_detach = cli.Command{ .name = "detach", .about = "Detach attached clients: session detach [TARGET]", .run = runSessionDetach };
-const session_buffer_set = cli.Command{ .name = "buffer-set", .about = "Set paste buffer: session buffer-set TEXT [TARGET]", .run = runSessionBufferSet };
 
 fn unknownWindow(cmd: *const cli.Command, name: []const u8) anyerror!u8 {
     std.debug.print("climux: unknown command 'window {s}'\n", .{name});
