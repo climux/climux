@@ -458,17 +458,20 @@ const CopyInput = struct {
     fn feed(self: *CopyInput, b: u8) ?protocol.Action {
         switch (self.state) {
             .normal => switch (b) {
-                'q' => return .copy_exit,
+                'q', 0x03 => return .copy_exit, // q / Ctrl-C
                 'k' => return .copy_up,
                 'j' => return .copy_down,
                 'b' => return .copy_page_up,
                 'f', ' ' => return .copy_page_down,
+                0x15 => return .copy_half_page_up, // Ctrl-U
+                0x04 => return .copy_half_page_down, // Ctrl-D
                 'g' => return .copy_home,
                 'G' => return .copy_end,
                 'h' => return .copy_left,
                 'l' => return .copy_right,
                 'v' => return .copy_toggle,
                 'V' => return .copy_toggle_line,
+                'o' => return .copy_other_end,
                 0x16 => return .copy_toggle_rect, // Ctrl-V
                 '0', '^' => return .copy_line_start,
                 '$' => return .copy_line_end,
@@ -557,17 +560,21 @@ fn copyAction(seq: []const u8) ?protocol.Action {
 
 test "CopyInput maps copy-mode keys and escape forms" {
     try std.testing.expectEqual(protocol.Action.copy_exit, copyAction("q").?);
+    try std.testing.expectEqual(protocol.Action.copy_exit, copyAction("\x03").?);
     try std.testing.expectEqual(protocol.Action.copy_up, copyAction("k").?);
     try std.testing.expectEqual(protocol.Action.copy_down, copyAction("j").?);
     try std.testing.expectEqual(protocol.Action.copy_page_up, copyAction("b").?);
     try std.testing.expectEqual(protocol.Action.copy_page_down, copyAction("f").?);
     try std.testing.expectEqual(protocol.Action.copy_page_down, copyAction(" ").?);
+    try std.testing.expectEqual(protocol.Action.copy_half_page_up, copyAction("\x15").?);
+    try std.testing.expectEqual(protocol.Action.copy_half_page_down, copyAction("\x04").?);
     try std.testing.expectEqual(protocol.Action.copy_home, copyAction("g").?);
     try std.testing.expectEqual(protocol.Action.copy_end, copyAction("G").?);
     try std.testing.expectEqual(protocol.Action.copy_left, copyAction("h").?);
     try std.testing.expectEqual(protocol.Action.copy_right, copyAction("l").?);
     try std.testing.expectEqual(protocol.Action.copy_toggle, copyAction("v").?);
     try std.testing.expectEqual(protocol.Action.copy_toggle_line, copyAction("V").?);
+    try std.testing.expectEqual(protocol.Action.copy_other_end, copyAction("o").?);
     try std.testing.expectEqual(protocol.Action.copy_yank, copyAction("y").?);
     try std.testing.expectEqual(protocol.Action.copy_yank, copyAction("\r").?);
     try std.testing.expectEqual(protocol.Action.copy_search_next, copyAction("n").?);
@@ -1314,6 +1321,9 @@ const Client = struct {
     menu_owned_labels: std.ArrayList([]u8) = .empty,
     search_mode: bool = false,
     search_query: std.ArrayList(u8) = .empty,
+    search_active: bool = false,
+    search_matches: u16 = 0,
+    search_reverse: bool = false,
     pane_pick_mode: bool = false,
     rename_mode: bool = false,
     rename_win: u16 = 0,
@@ -1678,11 +1688,24 @@ const Client = struct {
         const plus = " + ";
         try out.appendSlice(self.alloc, plus);
         col_used += plus.len;
-        const in_copy = blk: { for (self.panes.items) |p| { if (p.copy_view != null) break :blk true; } break :blk false; };
+        var copy_off: u16 = 0;
+        const in_copy = blk: { for (self.panes.items) |p| { if (p.copy_view != null) { copy_off = p.copy_offset; break :blk true; } } break :blk false; };
         const mouse_on = if (self.activePane()) |ap| ap.mouse_mode != 0 else false;
         const zoomed = if (self.win < self.win_flags.items.len) (self.win_flags.items[self.win] & protocol.WindowFlags.zoomed != 0) else false;
-        const mode_label: []const u8 = if (in_copy) "[copy] " else if (self.readonly) "[RO] " else if (zoomed) "[zoom] " else if (mouse_on) "[mouse] " else "";
-        const mode_draw: []const u8 = if (in_copy) "\x1b[1m[copy]\x1b[22m " else if (self.readonly) "\x1b[1m[RO]\x1b[22m " else if (zoomed) "\x1b[1m[zoom]\x1b[22m " else if (mouse_on) "\x1b[2m[mouse]\x1b[22m " else "";
+        var cbuf: [32]u8 = undefined;
+        var cdraw: [48]u8 = undefined;
+        const copy_label: []const u8 = if (in_copy) blk: {
+            if (self.search_active) break :blk (std.fmt.bufPrint(&cbuf, "[copy +{d} {d}m] ", .{ copy_off, self.search_matches }) catch "[copy] ");
+            if (copy_off > 0) break :blk (std.fmt.bufPrint(&cbuf, "[copy +{d}] ", .{copy_off}) catch "[copy] ");
+            break :blk "[copy] ";
+        } else "[copy] ";
+        const copy_draw: []const u8 = if (in_copy) blk: {
+            if (self.search_active) break :blk (std.fmt.bufPrint(&cdraw, "\x1b[1m[copy +{d} {d}m]\x1b[22m ", .{ copy_off, self.search_matches }) catch "\x1b[1m[copy]\x1b[22m ");
+            if (copy_off > 0) break :blk (std.fmt.bufPrint(&cdraw, "\x1b[1m[copy +{d}]\x1b[22m ", .{copy_off}) catch "\x1b[1m[copy]\x1b[22m ");
+            break :blk "\x1b[1m[copy]\x1b[22m ";
+        } else "\x1b[1m[copy]\x1b[22m ";
+        const mode_label: []const u8 = if (in_copy) copy_label else if (self.readonly) "[RO] " else if (zoomed) "[zoom] " else if (mouse_on) "[mouse] " else "";
+        const mode_draw: []const u8 = if (in_copy) copy_draw else if (self.readonly) "\x1b[1m[RO]\x1b[22m " else if (zoomed) "\x1b[1m[zoom]\x1b[22m " else if (mouse_on) "\x1b[2m[mouse]\x1b[22m " else "";
         var rbuf: [256]u8 = undefined;
         var rlen: usize = 0;
         const right_src: []const u8 = if (self.status_right.len > 0) self.status_right else self.cwd;
@@ -1774,10 +1797,19 @@ const Client = struct {
         try out.appendSlice(self.alloc, "\x1b[0m");
         if (self.search_mode) {
             const msg = "\x1b[0;1m";
-            const sr = std.fmt.bufPrint(&tmp, "\x1b[{d};1H{s}/", .{ srow, msg }) catch "";
+            const prefix_ch: u8 = if (self.search_reverse) '?' else '/';
+            const sr = std.fmt.bufPrint(&tmp, "\x1b[{d};1H{s}{c}", .{ srow, msg, prefix_ch }) catch "";
             try out.appendSlice(self.alloc, sr);
             try out.appendSlice(self.alloc, self.search_query.items);
-            const used: usize = 1 + self.search_query.items.len;
+            var used: usize = 1 + self.search_query.items.len;
+            if (self.search_active) {
+                var mbuf: [32]u8 = undefined;
+                const ms = if (self.search_matches == 0) "  [no matches]" else std.fmt.bufPrint(&mbuf, "  [{d} matches]", .{self.search_matches}) catch "  [matches]";
+                if (used + ms.len <= self.cols) {
+                    try out.appendSlice(self.alloc, ms);
+                    used += ms.len;
+                }
+            }
             if (used < self.cols) for (used..self.cols) |_| try out.append(self.alloc, ' ');
             try out.appendSlice(self.alloc, "\x1b[0m");
         } else if (self.rename_mode) {
@@ -1903,6 +1935,8 @@ const Client = struct {
             self.motion_on = want_motion;
             pty.writeAllRaw(1, if (want_motion) "\x1b[?1003h" else "\x1b[?1003l") catch {};
         }
+        self.search_active = snap.search_active;
+        self.search_matches = snap.search_matches;
         self.got_snapshot = true;
         try self.drawAll();
     }
@@ -2252,7 +2286,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                         },
                         '\r', '\n' => {
                             if (cl.search_query.items.len > 0) {
-                                sendSearch(alloc, fd, 0, cl.search_query.items) catch {};
+                                sendSearch(alloc, fd, if (cl.search_reverse) 1 else 0, cl.search_query.items) catch {};
                                 cl.copy_mode = true;
                                 cl.copy_input = .{};
                             }
@@ -2365,6 +2399,13 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                     continue;
                 }
                 if (cl.copy_mode) {
+                    if (byte == '/' or byte == '?') {
+                        cl.search_mode = true;
+                        cl.search_reverse = byte == '?';
+                        cl.search_query.clearRetainingCapacity();
+                        cl.drawAll() catch {};
+                        continue;
+                    }
                     if ((byte == 'n' or byte == 'N') and cl.search_query.items.len > 0) {
                         sendSearch(alloc, fd, if (byte == 'n') 0 else 1, cl.search_query.items) catch {};
                         continue;
@@ -2400,6 +2441,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                             },
                             .search => {
                                 cl.search_mode = true;
+                                cl.search_reverse = false;
                                 cl.drawAll() catch {};
                             },
                             .command => {
@@ -2460,6 +2502,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                         ']' => try actions.append(alloc, @intFromEnum(protocol.Action.paste_buffer)),
                         '/' => {
                             cl.search_mode = true;
+                            cl.search_reverse = false;
                             cl.drawAll() catch {};
                         },
                         ':' => {
@@ -2481,7 +2524,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                             exit_msg = "";
                             break :outer;
                         },
-                        .search => { cl.search_mode = true; cl.drawAll() catch {}; },
+                        .search => { cl.search_mode = true; cl.search_reverse = false; cl.drawAll() catch {}; },
                         .command => { cl.command_mode = true; cl.command_query.clearRetainingCapacity(); cl.drawAll() catch {}; },
                         .session_menu => { cl.openSessionMenu(sock_path, 1, cl.rows) catch {}; cl.drawAll() catch {}; },
                         .pane_pick => { cl.pane_pick_mode = true; cl.drawAll() catch {}; },

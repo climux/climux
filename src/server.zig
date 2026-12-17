@@ -137,15 +137,40 @@ fn matchAt(g: *vt.Grid, abs_line: usize, col: usize, q: []const u21) bool {
     return true;
 }
 
-fn searchPane(g: *vt.Grid, query: []const u8, start: Pos, forward: bool) ?Pos {
-    var qbuf: [256]u21 = undefined;
+fn decodeQuery(query: []const u8, out: *[256]u21) usize {
     var qlen: usize = 0;
     var it: std.unicode.Utf8Iterator = .{ .bytes = query, .i = 0 };
     while (it.nextCodepoint()) |cp| {
-        if (qlen >= qbuf.len) break;
-        qbuf[qlen] = lowerCp(cp);
+        if (qlen >= out.len) break;
+        out[qlen] = lowerCp(cp);
         qlen += 1;
     }
+    return qlen;
+}
+
+fn countMatches(g: *vt.Grid, query: []const u8) u16 {
+    var qbuf: [256]u21 = undefined;
+    const qlen = decodeQuery(query, &qbuf);
+    if (qlen == 0) return 0;
+    const q = qbuf[0..qlen];
+    const total = totalLines(g);
+    if (total == 0 or g.cols < qlen) return 0;
+    var n: u16 = 0;
+    var line: usize = 0;
+    while (line < total) : (line += 1) {
+        var col: usize = 0;
+        while (col + qlen <= g.cols) : (col += 1) {
+            if (matchAt(g, line, col, q)) {
+                n +|= 1;
+            }
+        }
+    }
+    return n;
+}
+
+fn searchPane(g: *vt.Grid, query: []const u8, start: Pos, forward: bool) ?Pos {
+    var qbuf: [256]u21 = undefined;
+    const qlen = decodeQuery(query, &qbuf);
     if (qlen == 0) return null;
     const q = qbuf[0..qlen];
     const total = totalLines(g);
@@ -689,12 +714,24 @@ pub const Server = struct {
             if (w.remain_on_exit == 2) f |= protocol.WindowFlags.remain_failed;
             try wflags.append(s.alloc, f);
         }
+        var search_active = false;
+        var search_matches: u16 = 0;
+        if (sess.last_search) |q| {
+            if (sess.copy) |cp| {
+                if (s.findPane(cp.pane)) |p| {
+                    search_active = true;
+                    search_matches = countMatches(p.grid, q);
+                }
+            }
+        }
         const payload = try protocol.snapshotPayload(s.alloc, .{
             .cols = sess.cols, .rows = sess.rows,
             .active_win = @intCast(sess.active_win), .win_count = @intCast(sess.windows.items.len),
             .name = sess.name, .panes = snaps.items, .cwd = active_cwd,
             .window_names = wnames.items,
             .window_flags = wflags.items,
+            .search_active = search_active,
+            .search_matches = search_matches,
         });
         for (s.clients.items) |cl| {
             if (attachedTo(cl, sess)) s.sendFrame(cl.fd, .snapshot, payload);
@@ -846,7 +883,57 @@ pub const Server = struct {
                 return true;
             }
         }
+        s.sendSnapshot(sess) catch {};
         return false;
+    }
+
+    fn expandDisplay(s: *Server, sess: *Session, msg: []const u8, out: *std.ArrayList(u8)) !void {
+        var i: usize = 0;
+        while (i < msg.len) {
+            if (i + 2 <= msg.len and msg[i] == '#' and msg[i + 1] == '{') {
+                if (std.mem.indexOfScalarPos(u8, msg, i + 2, '}')) |end| {
+                    const key = msg[i + 2 .. end];
+                    const win = activeWindow(sess);
+                    const pane = s.activePane(sess);
+                    if (std.mem.eql(u8, key, "pane_id")) {
+                        var b: [16]u8 = undefined;
+                        const v = if (pane) |p| std.fmt.bufPrint(&b, "{d}", .{p.id}) catch "0" else "0";
+                        try out.appendSlice(s.alloc, v);
+                    } else if (std.mem.eql(u8, key, "session_name")) {
+                        try out.appendSlice(s.alloc, sess.name);
+                    } else if (std.mem.eql(u8, key, "window_name")) {
+                        try out.appendSlice(s.alloc, if (win) |w| w.name else "");
+                    } else if (std.mem.eql(u8, key, "window_index")) {
+                        var b: [16]u8 = undefined;
+                        try out.appendSlice(s.alloc, std.fmt.bufPrint(&b, "{d}", .{sess.active_win}) catch "0");
+                    } else if (std.mem.eql(u8, key, "pane_title")) {
+                        if (pane) |p| try out.appendSlice(s.alloc, p.grid.title);
+                    } else if (std.mem.eql(u8, key, "pane_width")) {
+                        var b: [16]u8 = undefined;
+                        const v = if (pane) |p| std.fmt.bufPrint(&b, "{d}", .{p.grid.cols}) catch "0" else "0";
+                        try out.appendSlice(s.alloc, v);
+                    } else if (std.mem.eql(u8, key, "pane_height")) {
+                        var b: [16]u8 = undefined;
+                        const v = if (pane) |p| std.fmt.bufPrint(&b, "{d}", .{p.grid.rows}) catch "0" else "0";
+                        try out.appendSlice(s.alloc, v);
+                    } else if (std.mem.eql(u8, key, "window_count")) {
+                        var b: [16]u8 = undefined;
+                        try out.appendSlice(s.alloc, std.fmt.bufPrint(&b, "{d}", .{sess.windows.items.len}) catch "0");
+                    } else if (std.mem.eql(u8, key, "pane_in_mode")) {
+                        const v = if (sess.copy) |cp| (if (pane) |p| cp.pane == p.id else false) else false;
+                        try out.appendSlice(s.alloc, if (v) "1" else "0");
+                    } else if (std.mem.eql(u8, key, "cwd")) {
+                        if (pane) |p| try out.appendSlice(s.alloc, s.paneCwd(p));
+                    } else {
+                        try out.appendSlice(s.alloc, msg[i .. end + 1]);
+                    }
+                    i = end + 1;
+                    continue;
+                }
+            }
+            try out.append(s.alloc, msg[i]);
+            i += 1;
+        }
     }
 
     fn activePane(s: *Server, sess: *Session) ?*Pane {
@@ -956,6 +1043,21 @@ pub const Server = struct {
                 const g = pane.grid;
                 moveCopyCursor(cp, g, act == .copy_up);
                 s.sendSnapshot(sess) catch {};
+            },
+            .copy_other_end => {
+                const cp = if (sess.copy) |*cp| cp else return;
+                if (cp.anchor) |a| {
+                    cp.anchor = cp.cursor;
+                    cp.cursor = a;
+                    cp.want_col = cp.cursor.col;
+                    const pane = s.findPane(cp.pane) orelse { sess.copy = null; return; };
+                    const g = pane.grid;
+                    const hlen: usize = if (g.history) |h| h.len else 0;
+                    const top_id = hlen - @min(cp.offset, hlen);
+                    if (cp.cursor.line < top_id) cp.offset = @min(cp.offset + (top_id - cp.cursor.line), hlen)
+                    else if (cp.cursor.line > top_id + g.rows - 1) cp.offset -|= cp.cursor.line - (top_id + g.rows - 1);
+                    s.sendSnapshot(sess) catch {};
+                }
             },
             .copy_toggle, .copy_toggle_line, .copy_toggle_rect => {
                 const cp = if (sess.copy) |*cp| cp else return;
@@ -1076,7 +1178,7 @@ pub const Server = struct {
                 const forward = (act == .copy_search_next) == (sess.last_search_dir == 0);
                 _ = s.applySearch(sess, q, forward);
             },
-            .copy_page_up, .copy_page_down, .copy_home, .copy_end => {
+            .copy_page_up, .copy_page_down, .copy_half_page_up, .copy_half_page_down, .copy_home, .copy_end => {
                 const cp = if (sess.copy) |*cp| cp else return;
                 const pane = s.findPane(cp.pane) orelse {
                     sess.copy = null;
@@ -1084,11 +1186,14 @@ pub const Server = struct {
                 };
                 const g = pane.grid;
                 const hlen: usize = if (g.history) |h| h.len else 0;
+                const half: usize = @max(g.rows / 2, 1);
                 if (g.alt) {
                     cp.offset = 0; // no scrollback on the alt screen
                 } else switch (act) {
                     .copy_page_up => cp.offset = @min(cp.offset + g.rows, hlen),
                     .copy_page_down => cp.offset -|= g.rows,
+                    .copy_half_page_up => cp.offset = @min(cp.offset + half, hlen),
+                    .copy_half_page_down => cp.offset -|= half,
                     .copy_home => cp.offset = hlen,
                     .copy_end => cp.offset = 0,
                     else => {},
@@ -1998,11 +2103,16 @@ pub const Server = struct {
                         cl.close_after = true;
                     },
                     .display_message => {
-                        // minimal: echo message; empty => basic session/window info
+                        const t = s.resolveTarget(if (h.name.len > 0) h.name else "default") orelse { s.sendText(cl.fd, .err, "no such session"); cl.close_after = true; return; };
                         if (h.dir.len > 0) {
-                            s.sendText(cl.fd, .result, h.dir);
+                            var out = std.ArrayList(u8).empty;
+                            s.expandDisplay(t.sess, h.dir, &out) catch {
+                                s.sendText(cl.fd, .result, h.dir);
+                                cl.close_after = true;
+                                return;
+                            };
+                            s.sendText(cl.fd, .result, out.items);
                         } else {
-                            const t = s.resolveTarget(if (h.name.len > 0) h.name else "default") orelse { s.sendText(cl.fd, .err, "no such session"); cl.close_after = true; return; };
                             const win = t.win;
                             const wname = if (win) |w| (if (w.name.len > 0) w.name else "(unnamed)") else "(none)";
                             var tmp: [128]u8 = undefined;

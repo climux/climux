@@ -103,6 +103,9 @@ pub const Action = enum(u8) {
     copy_search_next = 77,
     copy_search_prev = 78,
     swap_window = 79, // payload: [u16 window_index LE]
+    copy_half_page_up = 80,
+    copy_half_page_down = 81,
+    copy_other_end = 82, // swap cursor/anchor
 };
 
 pub const HelloMode = enum(u8) { attach = 0, command = 1 };
@@ -300,6 +303,8 @@ pub const Snapshot = struct {
     window_names: []const []const u8 = &.{}, // len == win_count when present
     window_flags: []const u8 = &.{}, // len == win_count when present
     links: []const []u8 = &.{}, // OSC 8 hyperlink table (global, unused when per-pane links present)
+    search_active: bool = false,
+    search_matches: u16 = 0,
 };
 
 fn w16(b: *std.ArrayList(u8), a: std.mem.Allocator, v: u16) !void {
@@ -356,6 +361,8 @@ pub fn snapshotPayload(alloc: std.mem.Allocator, s: Snapshot) ![]u8 {
     for (0..@as(usize, s.win_count)) |i| try b.append(alloc, if (i < s.window_flags.len) s.window_flags[i] else 0);
     try w16(&b, alloc, @intCast(s.links.len));
     for (s.links) |lnk| { try w16(&b, alloc, @intCast(lnk.len)); try b.appendSlice(alloc, lnk); }
+    try b.append(alloc, @intFromBool(s.search_active));
+    try w16(&b, alloc, s.search_matches);
     return b.toOwnedSlice(alloc);
 }
 
@@ -477,7 +484,13 @@ pub fn parseSnapshot(alloc: std.mem.Allocator, p: []const u8) !Snapshot {
         }
         links = arr;
     }
-    return .{ .cols = cols, .rows = rows, .active_win = aw, .win_count = wc, .name = name, .panes = panes, .cwd = cwd, .window_names = window_names, .window_flags = window_flags, .links = links };
+    var search_active = false;
+    var search_matches: u16 = 0;
+    if (r.i < r.p.len) {
+        search_active = (try r.rd8()) != 0;
+        if (r.i + 2 <= r.p.len) search_matches = try r.rd16();
+    }
+    return .{ .cols = cols, .rows = rows, .active_win = aw, .win_count = wc, .name = name, .panes = panes, .cwd = cwd, .window_names = window_names, .window_flags = window_flags, .links = links, .search_active = search_active, .search_matches = search_matches };
 }
 
 test "frame round-trip" {

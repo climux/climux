@@ -95,18 +95,13 @@ Two files under `~/.config/climux/` (or `$XDG_CONFIG_HOME/climux/`):
    - `mouse` = `on`|`off` (default `on`)
    - `copy-on-select` = `on`|`off` (default `off`)
    - `base-index` = `0`-`99` (default `1`)
-   - `ambiguous-width` = `wide`|`narrow` (default `narrow`)
-   - `theme` = `dark`|`light`|`blue`|`green`|`amber`|`cyan`|`mono` (default `dark`)
+   - `theme` = `dark`|`light` (default `dark`)
    - `border-style` = `single`|`double`|`heavy`|`none`|`active-only` (default `single`)
    - `pane-border-status` = `off`|`top`|`bottom` (default `top`)
-   - `pane-border-indicators` = `on`|`off` (default `on`; `*`/`Z` pane markers)
    - `status-position` = `top`|`bottom` (default `bottom`)
-   - `status-left` = literal string (default empty = `[session] `). Tokens: `#S` session, `#W` window name, `#I` window index, `#T` UTC time (HH:MM), `#P` active pane id, `#H` hostname, `#F` pane cwd, `##` literal `#`
+   - `status-left` = literal string (default empty = `[session] `). Tokens: `#S` session, `#W` window name, `#I` window index, `#P` active pane id, `#H` hostname, `#F` pane cwd, `##` literal `#`
    - `status-right` = literal string (default empty = cwd). Same tokens as `status-left`.
    - `status-interval` = seconds `0`-`3600` (default `15`; `0` disables periodic refresh)
-   - `search-wrap` = `on`|`off` (default `off`)
-   - `scrollbar` = `on`|`off` (default `on`; copy-mode scrollbar)
-   - `copy-command` = shell command to pipe yanked text to (default empty; also runs system clipboard helpers/OSC52)
    - `bind_<key>` = `<action>|none` (e.g. `climux config bind x kill-pane`, `climux config unbind x`)
    - `env_<NAME>` = value for newly spawned panes (e.g. `climux config set env_EDITOR nvim`, `config get env_EDITOR`, `config unset env_EDITOR`)
 
@@ -155,7 +150,7 @@ Prefix key: `Ctrl-A` (configurable with `prefix=C-<letter>`).
 | `prefix q` | display pane numbers (press id to select) |
 | `prefix [` | enter copy mode (scrollback; `q`/Esc exits) |
 | `prefix ]` | paste last yanked buffer into active pane |
-| `prefix /` | search (prompt; Enter finds, `n`/`N` next/prev in copy mode) |
+| `prefix /` | search (prompt; Enter finds, `/`/`?` or `n`/`N` next/prev in copy mode) |
 | `prefix :` | command mode (run a climux command without the `climux` prefix) |
 | `prefix Ctrl-A` | send a literal `Ctrl-A` to the pane |
 
@@ -179,28 +174,28 @@ active.
 | `w`, `b`, `e` | next word / previous word / word end |
 | `H`, `M`, `L` | viewport top / middle / bottom |
 | `p`, `P` | previous / next OSC 133 prompt mark |
+| `/`, `?` | search forward / backward |
 | `v` | start, extend or clear a character-wise selection |
 | `V` | start, extend or clear a line-wise selection |
 | `Ctrl-V` | start, extend or clear a rectangle selection |
+| `o` | swap cursor and selection anchor |
 | `n`, `N` | repeat last search next / previous |
 | `y` | yank the selection to the system clipboard and exit |
-| `q`, `Esc` | exit copy mode |
-
-A scrollbar is shown on the pane's right edge while scrolled back.
+| `q`, `Esc`, `Ctrl-C` | exit copy mode |
 While scrolled back the view stays anchored as new output arrives; at the
 bottom (offset 0) live output follows again. `y` with no selection just exits.
 Yank sends OSC 52 to the outer terminal and also pipes the text to
-`xclip`, `xsel`, `wl-copy` or `pbcopy` when one is available (and to `copy-command` if set). `prefix ]` pastes the last yank buffer.
-Search: `prefix /` opens a prompt; Enter selects a match; in copy mode `n`/`N` repeat next/prev. Literal, case-insensitive (`search-wrap` controls wrap-around).
+`xclip`, `xsel`, `wl-copy` or `pbcopy` when one is available. `prefix ]` pastes the last yank buffer.
+Search: `prefix /` opens a prompt; Enter selects a match; in copy mode `n`/`N` repeat next/prev. Literal, case-insensitive, no wrap. While a search is active the status shows scroll offset and match count (`[copy +N Mm]`) and the search prompt shows `[N matches]` / `[no matches]`.
 
 ### Command mode
 
 `prefix :` opens a `:` prompt on the status row. Type a climux command without
 the leading `climux` and press Enter; Esc cancels.
 
-Examples: `window close|rename|move|swap|sync|remain|last|respawn|monitor|rotate|layout|popup|new`,
-`pane respawn|mark|swap|swap-marked|break|join|rotate|pipe|resize|zoom|clear|last|select|split|copy-mode|copy-exit|paste|search-next|search-prev`,
-`session close|rename|clients|detach|buffer|buffer-set|buffer-clear ...`, `config set shell /bin/bash`.
+Examples: `window close|rename|move|swap|sync|remain|last|respawn|monitor|rotate|layout|popup|new|id`,
+`pane respawn|mark|swap|swap-marked|break|join|rotate|pipe|resize|zoom|clear|last|select|id|split|copy-mode|copy-exit|paste|search-next|search-prev`,
+`session close|rename|clients|detach|display|buffer|buffer-set|buffer-clear ...` (`display` expands `#{pane_id}`, `#{session_name}`, `#{window_name}`, `#{window_index}`, `#{window_count}`, `#{pane_title}`, `#{pane_width}`, `#{pane_height}`, `#{pane_in_mode}`, `#{cwd}`), `config set shell /bin/bash`.
 Popup/layout examples: `window popup -w 80 -h 20 -x 2 -y 1`, `window layout tiled` (or a layout string like `V500(1,2)`).
 Split/new examples: `pane split -h -p 30 -c /tmp` (or `-v`, `-b` before, `-f` full window), `window new -n work -c /tmp`, `window swap 0 2`.
 
@@ -217,7 +212,7 @@ window tab to activate it; middle-press a window tab to close it; right-press a
 window tab for a Rename/Close menu (Rename opens a status-row prompt); right-click
 empty status opens the main menu; mouse wheel on status switches windows; middle-click
 empty status or left-press `+` creates a window. Status-left/right are configurable
-(`status-left`/`status-right`, tokens `#S/#W/#I/#T/#P/#H/#F/##`); right side defaults to the active pane's cwd, and `status-interval` controls periodic refresh. Tabs show `index:name` plus state markers (`!` bell, `#` activity, `~` silence, `Z` zoomed, `S` sync, `R` remain, `X` remain-failed); status shows a mode indicator (`[copy]`/`[RO]`/`[zoom]`/`[mouse]`). Pane borders show pane id/title on the border gap (`*` = active, `Z` = zoomed; `pane-border-status` top/bottom/off, `pane-border-indicators` on/off), and floating popup panes render as an overlay (position/size/border configurable via `window popup`).
+(`status-left`/`status-right`, tokens `#S/#W/#I/#P/#H/#F/##`); right side defaults to the active pane's cwd, and `status-interval` controls periodic refresh. Tabs show `index:name` plus state markers (`!` bell, `#` activity, `~` silence, `Z` zoomed, `S` sync, `R` remain, `X` remain-failed); status shows a mode indicator (`[copy]`/`[copy +N]` with scroll offset, adds match count while search active/`[RO]`/`[zoom]`/`[mouse]`). Pane borders show pane id/title on the border gap (`*` = active, `Z` = zoomed; `pane-border-status` top/bottom/off), and floating popup panes render as an overlay (position/size/border configurable via `window popup`).
 
 ## Pane shell
 
