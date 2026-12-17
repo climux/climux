@@ -95,7 +95,6 @@ const Session = struct {
     copy: ?Copy = null,
     paste_buf: ?[]u8 = null,
     border_drag: bool = false,
-    marked_pane: ?u32 = null,
     border_style: u8 = 1,
     last_search: ?[]u8 = null,
     last_search_dir: u8 = 0,
@@ -764,9 +763,6 @@ pub const Server = struct {
             if (w.sync) f |= protocol.WindowFlags.sync;
             if (w.remain_on_exit != 0) f |= protocol.WindowFlags.remain;
             if (w.remain_on_exit == 2) f |= protocol.WindowFlags.remain_failed;
-            if (sess.marked_pane) |mp| {
-                for (s.panes.items) |p| { if (p.session == sess and p.window == w and p.id == mp) { f |= protocol.WindowFlags.marked; break; } }
-            }
             try wflags.append(s.alloc, f);
         }
         var search_active = false;
@@ -801,7 +797,6 @@ pub const Server = struct {
         if (sess.copy) |cp| {
             if (cp.pane == pane.id) sess.copy = null;
         }
-        if (sess.marked_pane) |mp| if (mp == pane.id) { sess.marked_pane = null; };
         // floating popup: not in the layout tree
         if (win.popup) |pop| {
             if (pop.pane_id == pane.id) {
@@ -1101,15 +1096,7 @@ pub const Server = struct {
                         const v = if (win) |w| w.activity else false;
                         try out.appendSlice(s.alloc, if (v) "1" else "0");
                     } else if (std.mem.eql(u8, key, "window_marked_flag")) {
-                        var v = false;
-                        if (win) |w| {
-                            if (sess.marked_pane) |mp| {
-                                for (s.panes.items) |p| {
-                                    if (p.session == sess and p.window == w and p.id == mp) { v = true; break; }
-                                }
-                            }
-                        }
-                        try out.appendSlice(s.alloc, if (v) "1" else "0");
+                        try out.appendSlice(s.alloc, "0");
                     } else if (std.mem.eql(u8, key, "window_bell_flag")) {
                         const v = if (win) |w| w.bell else false;
                         try out.appendSlice(s.alloc, if (v) "1" else "0");
@@ -1139,8 +1126,7 @@ pub const Server = struct {
                     } else if (std.mem.eql(u8, key, "pane_dead_status")) {
                         if (pane) |p| { if (p.dead) try out.appendSlice(s.alloc, p.grid.title); }
                     } else if (std.mem.eql(u8, key, "pane_marked") or std.mem.eql(u8, key, "pane_marked_set")) {
-                        const m = if (pane) |p| (if (sess.marked_pane) |mp| mp == p.id else false) else false;
-                        try out.appendSlice(s.alloc, if (m) "1" else "0");
+                        try out.appendSlice(s.alloc, "0");
                     } else if (std.mem.eql(u8, key, "pane_pipe")) {
                         try out.appendSlice(s.alloc, "0");
                     } else if (std.mem.eql(u8, key, "pane_in_mode")) {
@@ -1668,33 +1654,6 @@ pub const Server = struct {
                     }
                 }
             },
-            .mark_pane => {
-                if (s.activePane(sess)) |p| {
-                    sess.marked_pane = if (sess.marked_pane == p.id) null else p.id;
-                }
-            },
-            .swap_marked => {
-                const marked = sess.marked_pane orelse return;
-                const active = s.activePane(sess) orelse return;
-                if (marked == active.id) return;
-                var stack = std.ArrayList(*layout.Node).empty;
-                stack.append(s.alloc, win.tree) catch return;
-                var found_m = false;
-                var found_a = false;
-                while (stack.items.len > 0) {
-                    const n = stack.pop().?;
-                    switch (n.kind) {
-                        .leaf => |id| {
-                            if (id == marked) { n.kind = .{ .leaf = active.id }; found_m = true; } else if (id == active.id) { n.kind = .{ .leaf = marked }; found_a = true; }
-                        },
-                        .split => |sp| {
-                            stack.append(s.alloc, sp.right) catch {};
-                            stack.append(s.alloc, sp.left) catch {};
-                        },
-                    }
-                }
-                if (found_m and found_a) s.relayout(sess) catch {};
-            },
             .break_pane => {
                 const active = s.activePane(sess) orelse return;
                 if (win.popup) |pop| { if (pop.pane_id == active.id) return; }
@@ -1870,7 +1829,6 @@ pub const Server = struct {
     fn destroyPaneRaw(s: *Server, pane: *Pane, kill_child: bool) void {
         const sess = pane.session;
         if (sess.copy) |cp| if (cp.pane == pane.id) { sess.copy = null; };
-        if (sess.marked_pane) |mp| if (mp == pane.id) { sess.marked_pane = null; };
         if (pane.fd >= 0) pty.closeFd(pane.fd);
         if (kill_child and pane.pid > 0) pty.killPid(pane.pid, 9);
         for (s.panes.items, 0..) |p, i| {
@@ -2365,12 +2323,10 @@ pub const Server = struct {
                         for (t.sess.windows.items, 0..) |w, i| {
                             var pane_count: usize = 0;
                             var dead_count: usize = 0;
-                            var has_marked = false;
                             var has_copy = false;
                             for (s.panes.items) |p| {
                                 if (p.session == t.sess and p.window == w) {
                                     if (p.dead) dead_count += 1 else pane_count += 1;
-                                    if (t.sess.marked_pane) |mp| { if (mp == p.id) has_marked = true; }
                                     if (t.sess.copy) |cp| { if (cp.pane == p.id) has_copy = true; }
                                 }
                             }
@@ -2378,9 +2334,9 @@ pub const Server = struct {
                             var tmp: [384]u8 = undefined;
                             const ps: []const u8 = if (pane_count == 1) "pane" else "panes";
                             const line = if (dead_count > 0)
-                                (std.fmt.bufPrint(&tmp, "{d}: {s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s} ({d} {s}, {d} dead) [{d}x{d}]\n", .{ i, if (w.name.len > 0) w.name else "(unnamed)", if (i == t.sess.active_win) " (active)" else "", if (is_last) " (last)" else "", if (w.zoomed) " (zoomed)" else "", if (w.sync) " (sync)" else "", if (w.activity) " (activity)" else "", if (w.bell) " (bell)" else "", if (w.silence) " (silence)" else "", if (has_marked) " (marked)" else "", if (has_copy) " (copy)" else "", if (w.manual_name) " (named)" else "", if (w.remain_on_exit != 0) " (remain)" else "", pane_count, ps, dead_count, t.sess.cols, t.sess.rows }) catch "")
+                                (std.fmt.bufPrint(&tmp, "{d}: {s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s} ({d} {s}, {d} dead) [{d}x{d}]\n", .{ i, if (w.name.len > 0) w.name else "(unnamed)", if (i == t.sess.active_win) " (active)" else "", if (is_last) " (last)" else "", if (w.zoomed) " (zoomed)" else "", if (w.sync) " (sync)" else "", if (w.activity) " (activity)" else "", if (w.bell) " (bell)" else "", if (w.silence) " (silence)" else "", if (has_copy) " (copy)" else "", if (w.manual_name) " (named)" else "", if (w.remain_on_exit != 0) " (remain)" else "", pane_count, ps, dead_count, t.sess.cols, t.sess.rows }) catch "")
                             else
-                                (std.fmt.bufPrint(&tmp, "{d}: {s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s} ({d} {s}) [{d}x{d}]\n", .{ i, if (w.name.len > 0) w.name else "(unnamed)", if (i == t.sess.active_win) " (active)" else "", if (is_last) " (last)" else "", if (w.zoomed) " (zoomed)" else "", if (w.sync) " (sync)" else "", if (w.activity) " (activity)" else "", if (w.bell) " (bell)" else "", if (w.silence) " (silence)" else "", if (has_marked) " (marked)" else "", if (has_copy) " (copy)" else "", if (w.manual_name) " (named)" else "", if (w.remain_on_exit != 0) " (remain)" else "", pane_count, ps, t.sess.cols, t.sess.rows }) catch "");
+                                (std.fmt.bufPrint(&tmp, "{d}: {s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s} ({d} {s}) [{d}x{d}]\n", .{ i, if (w.name.len > 0) w.name else "(unnamed)", if (i == t.sess.active_win) " (active)" else "", if (is_last) " (last)" else "", if (w.zoomed) " (zoomed)" else "", if (w.sync) " (sync)" else "", if (w.activity) " (activity)" else "", if (w.bell) " (bell)" else "", if (w.silence) " (silence)" else "", if (has_copy) " (copy)" else "", if (w.manual_name) " (named)" else "", if (w.remain_on_exit != 0) " (remain)" else "", pane_count, ps, t.sess.cols, t.sess.rows }) catch "");
                             try out.appendSlice(s.alloc, line);
                         }
                         if (out.items.len == 0) try out.appendSlice(s.alloc, "no windows\n");
@@ -2400,7 +2356,7 @@ pub const Server = struct {
                             var tmp: [512]u8 = undefined;
                             const title = if (p.grid.title.len > 0) p.grid.title else if (!p.dead and p.pid > 0) s.paneComm(p) else "";
                             const cwd = if (!p.dead and p.pid > 0) s.paneCwd(p) else "";
-                            const marked = if (t.sess.marked_pane) |mp| mp == p.id else false;
+                            const marked = false;
                             const zoomed = win.zoomed and p.id == win.active_pane;
                             const in_copy = if (t.sess.copy) |cp| cp.pane == p.id else false;
                             const is_last = win.last_pane != 0 and p.id == win.last_pane and p.id != win.active_pane;

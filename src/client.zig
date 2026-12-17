@@ -1084,12 +1084,6 @@ fn execCommandLine(alloc: std.mem.Allocator, cl: *Client, io: std.Io, fd: i32, s
             } else if (std.mem.eql(u8, t[1], "respawn")) {
                 const one = [_]u8{@intFromEnum(protocol.Action.respawn_pane)};
                 sendFrame(alloc, fd, .action, &one) catch {};
-            } else if (std.mem.eql(u8, t[1], "mark")) {
-                const one = [_]u8{@intFromEnum(protocol.Action.mark_pane)};
-                sendFrame(alloc, fd, .action, &one) catch {};
-            } else if (std.mem.eql(u8, t[1], "swap-marked")) {
-                const one = [_]u8{@intFromEnum(protocol.Action.swap_marked)};
-                sendFrame(alloc, fd, .action, &one) catch {};
             } else if (std.mem.eql(u8, t[1], "swap")) {
                 const up = t.len >= 3 and (std.mem.eql(u8, t[2], "-U") or std.mem.eql(u8, t[2], "up"));
                 const one = [_]u8{@intFromEnum(if (up) protocol.Action.swap_pane_up else protocol.Action.swap_pane_down)};
@@ -2982,8 +2976,6 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                         'z' => try actions.append(alloc, @intFromEnum(protocol.Action.zoom_toggle)),
                         ' ' => try actions.append(alloc, @intFromEnum(protocol.Action.layout_next)),
                         'o' => try actions.append(alloc, @intFromEnum(protocol.Action.rotate_panes)),
-                        'm' => try actions.append(alloc, @intFromEnum(protocol.Action.mark_pane)),
-                        'M' => try actions.append(alloc, @intFromEnum(protocol.Action.swap_marked)),
                         'R' => try actions.append(alloc, @intFromEnum(protocol.Action.respawn_pane)),
                         's', 'w' => {
                             cl.openSessionMenu(sock_path, 1, cl.rows) catch {};
