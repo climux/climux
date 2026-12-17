@@ -47,14 +47,16 @@ pub const History = struct {
     stride: usize, // allocated line width
     cols: usize, // logical line width (<= stride)
     cap: usize,
+    max_cap: usize,
     head: usize = 0, // slot of the oldest retained line
     len: usize = 0, // retained lines, 0..cap
     total: u64 = 0, // lines ever pushed; monotonic, used for growth detection
 
     pub fn init(alloc: std.mem.Allocator, cap: usize, cols: usize) !History {
-        const c = @max(cap, 1);
+        const maxc = @max(cap, 1);
+        const c = @min(maxc, @as(usize, 64)); // grow lazily to maxc
         const w = @max(cols, 1);
-        const h = History{ .alloc = alloc, .cells = try alloc.alloc(Cell, c * w), .stride = w, .cols = w, .cap = c };
+        const h = History{ .alloc = alloc, .cells = try alloc.alloc(Cell, c * w), .stride = w, .cols = w, .cap = c, .max_cap = maxc };
         @memset(h.cells, .{});
         return h;
     }
@@ -68,7 +70,22 @@ pub const History = struct {
     pub fn line(h: *History, i: usize) []Cell {
         return h.slot(i)[0..h.cols];
     }
+    fn grow(h: *History) void {
+        if (h.cap >= h.max_cap) return;
+        const new_cap = @min(h.cap * 2, h.max_cap);
+        const cells = h.alloc.alloc(Cell, new_cap * h.stride) catch return;
+        @memset(cells, .{});
+        for (0..h.len) |i| {
+            const src = h.line(i);
+            @memcpy(cells[i * h.stride .. i * h.stride + src.len], src);
+        }
+        h.alloc.free(h.cells);
+        h.cells = cells;
+        h.cap = new_cap;
+        h.head = 0;
+    }
     pub fn push(h: *History, src: []const Cell) void {
+        if (h.len == h.cap and h.cap < h.max_cap) h.grow();
         const dst = h.slot(h.len); // when full, (head + cap) % cap == head
         @memset(dst, .{});
         const n = @min(h.cols, src.len);

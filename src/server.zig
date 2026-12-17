@@ -507,7 +507,7 @@ pub const Server = struct {
     }
     fn clampSize(v: u16, dflt: u16) u16 {
         if (v == 0) return dflt;
-        return @min(v, 1000);
+        return @min(v, 500);
     }
 
     fn newPane(s: *Server, sess: *Session, win: *Window, cols: u16, rows: u16) !*Pane {
@@ -617,8 +617,10 @@ pub const Server = struct {
 
     fn sendSnapshot(s: *Server, sess: *Session) !void {
         if (!s.anyAttached(sess)) return;
-        const placed = try s.placedFor(sess);
+        var placed = try s.placedFor(sess);
+        defer placed.deinit(s.alloc);
         var snaps = std.ArrayList(protocol.PaneSnap).empty;
+        defer snaps.deinit(s.alloc);
         var title_bufs = std.ArrayList([]u8).empty;
         defer { for (title_bufs.items) |b| s.alloc.free(b); title_bufs.deinit(s.alloc); }
         if (sess.windows.items.len > 0) {
