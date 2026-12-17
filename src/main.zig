@@ -433,6 +433,7 @@ fn runPaneResize(ctx: *cli.Context) !u8 {
     var t: []const u8 = "default";
     var dir: u8 = 3;
     var pct: u8 = 5;
+    var zoom = false;
     var i: usize = 0;
     const pos = ctx.positionals;
     while (i < pos.len) : (i += 1) {
@@ -441,11 +442,16 @@ fn runPaneResize(ctx: *cli.Context) !u8 {
         else if (std.mem.eql(u8, p, "-D")) dir = 1
         else if (std.mem.eql(u8, p, "-U")) dir = 2
         else if (std.mem.eql(u8, p, "-R")) dir = 3
+        else if (std.mem.eql(u8, p, "-Z")) { zoom = true; }
         else if ((std.mem.eql(u8, p, "-t")) and i + 1 < pos.len) { i += 1; t = pos[i]; }
         else if (p.len > 0 and p[0] != '-') {
             // could be target or percent
             if (std.fmt.parseInt(u8, p, 10)) |v| { pct = v; } else |_| { t = p; }
         }
+    }
+    if (zoom) {
+        const payload = [_]u8{@intFromEnum(protocol.Action.zoom_toggle)};
+        return try client.runAction(a.alloc, a.sock_path, t, &payload);
     }
     const payload = [_]u8{ @intFromEnum(protocol.Action.resize_pane), dir, pct };
     return try client.runAction(a.alloc, a.sock_path, t, &payload);
@@ -824,7 +830,7 @@ const pane_search_next = cli.Command{ .name = "search-next", .about = "Repeat la
 const pane_search_prev = cli.Command{ .name = "search-prev", .about = "Repeat last copy-mode search backward: pane search-prev [TARGET]", .run = runPaneSearchPrev };
 
 const pane_swap = cli.Command{ .name = "swap", .about = "Swap pane: pane swap [-U|-D] [TARGET]", .run = runPaneSwap };
-const pane_resize = cli.Command{ .name = "resize", .about = "Resize pane: pane resize [-L|-R|-U|-D] [PCT] [TARGET]", .run = runPaneResize };
+const pane_resize = cli.Command{ .name = "resize", .about = "Resize pane: pane resize [-L|-R|-U|-D|-Z] [PCT] [TARGET]", .run = runPaneResize };
 const pane_split = cli.Command{ .name = "split", .about = "Split pane: pane split [-h|-v] [-b] [-f] [-p PCT] [-c DIR] [-t TARGET] [TARGET]", .run = runPaneSplit };
 const pane_break = cli.Command{ .name = "break", .about = "Break pane to window: pane break [TARGET]", .run = runPaneBreak };
 const pane_respawn = cli.Command{ .name = "respawn", .about = "Respawn pane: pane respawn [TARGET]", .run = runPaneRespawn };

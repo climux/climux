@@ -919,10 +919,32 @@ pub const Server = struct {
                     } else if (std.mem.eql(u8, key, "window_count")) {
                         var b: [16]u8 = undefined;
                         try out.appendSlice(s.alloc, std.fmt.bufPrint(&b, "{d}", .{sess.windows.items.len}) catch "0");
+                    } else if (std.mem.eql(u8, key, "window_zoomed") or std.mem.eql(u8, key, "window_zoomed_flag")) {
+                        const z = if (win) |w| w.zoomed else false;
+                        try out.appendSlice(s.alloc, if (z) "1" else "0");
+                    } else if (std.mem.eql(u8, key, "history_size")) {
+                        var b: [16]u8 = undefined;
+                        const v = if (pane) |p| blk: {
+                            const g = p.grid;
+                            break :blk std.fmt.bufPrint(&b, "{d}", .{if (g.history) |h| h.len else 0}) catch "0";
+                        } else "0";
+                        try out.appendSlice(s.alloc, v);
+                    } else if (std.mem.eql(u8, key, "pane_dead")) {
+                        const d = if (pane) |p| p.dead else false;
+                        try out.appendSlice(s.alloc, if (d) "1" else "0");
                     } else if (std.mem.eql(u8, key, "pane_in_mode")) {
                         const v = if (sess.copy) |cp| (if (pane) |p| cp.pane == p.id else false) else false;
                         try out.appendSlice(s.alloc, if (v) "1" else "0");
-                    } else if (std.mem.eql(u8, key, "cwd")) {
+                    } else if (std.mem.eql(u8, key, "pane_pid")) {
+                        var b: [16]u8 = undefined;
+                        const v = if (pane) |p| std.fmt.bufPrint(&b, "{d}", .{p.pid}) catch "0" else "0";
+                        try out.appendSlice(s.alloc, v);
+                    } else if (std.mem.eql(u8, key, "session_attached")) {
+                        var attached: usize = 0;
+                        for (s.clients.items) |ccl| { if (attachedTo(ccl, sess)) attached += 1; }
+                        var b: [16]u8 = undefined;
+                        try out.appendSlice(s.alloc, std.fmt.bufPrint(&b, "{d}", .{attached}) catch "0");
+                    } else if (std.mem.eql(u8, key, "cwd") or std.mem.eql(u8, key, "pane_current_path")) {
                         if (pane) |p| try out.appendSlice(s.alloc, s.paneCwd(p));
                     } else {
                         try out.appendSlice(s.alloc, msg[i .. end + 1]);
@@ -2060,11 +2082,13 @@ pub const Server = struct {
                         var idx: usize = 0;
                         for (s.panes.items) |p| {
                             if (p.session != t.sess or p.window != win) continue;
-                            var tmp: [256]u8 = undefined;
+                            var tmp: [512]u8 = undefined;
                             const title = p.grid.title;
+                            const cwd = if (!p.dead and p.pid > 0) s.paneCwd(p) else "";
                             const marked = if (t.sess.marked_pane) |mp| mp == p.id else false;
                             const zoomed = win.zoomed and p.id == win.active_pane;
-                            const line = std.fmt.bufPrint(&tmp, "{d}.{d}: pid={d} id={d} {d}x{d}{s}{s}{s}{s}{s}{s}{s}\n", .{ win_idx, idx, p.pid, p.id, p.grid.cols, p.grid.rows, if (p.id == win.active_pane) " (active)" else "", if (p.dead) " (dead)" else "", if (zoomed) " (zoomed)" else "", if (marked) " (marked)" else "", if (p.pipe_fd >= 0) " (pipe)" else "", if (title.len > 0) " " else "", if (title.len > 0) title else "" }) catch "";
+                            const line = std.fmt.bufPrint(&tmp, "{d}.{d}: pid={d} id={d} {d}x{d}{s}{s}{s}{s}{s}{s}{s}{s}{s}\n", .{ win_idx, idx, p.pid, p.id, p.grid.cols, p.grid.rows, if (p.id == win.active_pane) " (active)" else "", if (p.dead) " (dead)" else "", if (zoomed) " (zoomed)" else "", if (marked) " (marked)" else "", if (p.pipe_fd >= 0) " (pipe)" else "", if (title.len > 0) " " else "", if (title.len > 0) title else "", if (cwd.len > 0) " " else "", if (cwd.len > 0) cwd else "" }) catch
+                                (std.fmt.bufPrint(&tmp, "{d}.{d}: pid={d} id={d} {d}x{d}{s}{s}{s}{s}{s}\n", .{ win_idx, idx, p.pid, p.id, p.grid.cols, p.grid.rows, if (p.id == win.active_pane) " (active)" else "", if (p.dead) " (dead)" else "", if (zoomed) " (zoomed)" else "", if (marked) " (marked)" else "", if (p.pipe_fd >= 0) " (pipe)" else "" }) catch "");
                             try out.appendSlice(s.alloc, line);
                             idx += 1;
                         }

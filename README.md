@@ -141,8 +141,10 @@ Prefix key: `Ctrl-A` (configurable with `prefix=C-<letter>`).
 | `prefix H/J/K/L` | resize pane left/down/up/right |
 | `prefix c` | new window |
 | `prefix n` / `prefix p` | next / previous window |
+| `prefix ,` | rename window |
 | `prefix s` | session selector |
 | `prefix x` | kill pane |
+| `prefix &` | kill window |
 | `prefix z` | zoom active pane (toggle full window) |
 | `prefix Space` | cycle layout preset (tiled/even-h/even-v/main-h/main-v) |
 | `prefix P` | toggle floating popup pane (display-popup) |
@@ -194,10 +196,10 @@ Search: `prefix /` opens a prompt; Enter selects a match; in copy mode `n`/`N` r
 the leading `climux` and press Enter; Esc cancels.
 
 Examples: `window close|rename|move|swap|sync|remain|last|respawn|monitor|rotate|layout|popup|new|id`,
-`pane respawn|mark|swap|swap-marked|break|join|rotate|pipe|resize|zoom|clear|last|select|id|split|copy-mode|copy-exit|paste|search-next|search-prev`,
-`session close|rename|clients|detach|display|buffer|buffer-set|buffer-clear ...` (`display` expands `#{pane_id}`, `#{session_name}`, `#{window_name}`, `#{window_index}`, `#{window_count}`, `#{pane_title}`, `#{pane_width}`, `#{pane_height}`, `#{pane_in_mode}`, `#{cwd}`), `config set shell /bin/bash`.
+`pane respawn|mark|swap|swap-marked|break|join|rotate|pipe|resize|zoom|clear|last|select|id|split|copy-mode|copy-exit|paste|search-next|search-prev` (`pane list` shows cwd),
+`session close|rename|clients|detach|display|buffer|buffer-set|buffer-clear ...` (`display` expands `#{pane_id}`, `#{pane_pid}`, `#{pane_dead}`, `#{session_name}`, `#{session_attached}`, `#{window_name}`, `#{window_index}`, `#{window_count}`, `#{window_zoomed}`, `#{pane_title}`, `#{pane_width}`, `#{pane_height}`, `#{pane_in_mode}`, `#{history_size}`, `#{cwd}`/`#{pane_current_path}`), `config set shell /bin/bash`.
 Popup/layout examples: `window popup -w 80 -h 20 -x 2 -y 1`, `window layout tiled` (or a layout string like `V500(1,2)`).
-Split/new examples: `pane split -h -p 30 -c /tmp` (or `-v`, `-b` before, `-f` full window), `window new -n work -c /tmp`, `window swap 0 2`.
+Split/new examples: `pane split -h -p 30 -c /tmp` (or `-v`, `-b` before, `-f` full window), `window new -n work -c /tmp`, `window swap 0 2`. Resize: `pane resize -L 10` or `pane resize -Z` (toggle zoom).
 
 ## Mouse
 
