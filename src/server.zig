@@ -34,6 +34,10 @@ const Pane = struct {
     dead: bool = false,
     pipe_fd: i32 = -1,
     border_style: u8 = 0, // 0 = inherit session
+    cwd_cache: []u8 = &.{},
+    cwd_cache_ts: i64 = 0,
+    comm_cache: []u8 = &.{},
+    comm_cache_ts: i64 = 0,
 };
 const Popup = struct {
     pane_id: u32,
@@ -381,14 +385,25 @@ pub const Server = struct {
     extra_env: []const pty.EnvEntry = &.{},
     exit: bool = false,
     view_scratch: std.ArrayList(vt.Cell) = .empty, // reuse per snapshot viewport
+    resp_scratch: std.ArrayList(u8) = .empty, // reuse per PTY read response
+    snap_scratch: std.ArrayList(u8) = .empty, // reuse per snapshot payload
     state_path: []const u8 = "", // empty = disabled (tests/default)
     io: std.Io = undefined,
 
-    fn sendFrame(s: *Server, fd: i32, tag: Tag, payload: []const u8) void {
-        var buf = std.ArrayList(u8).empty;
-        protocol.appendFrame(s.alloc, &buf, tag, payload) catch return;
-        defer buf.deinit(s.alloc);
-        pty.writeAll(fd, buf.items) catch {};
+    fn sendFrame(_: *Server, fd: i32, tag: Tag, payload: []const u8) void {
+        if (payload.len + 1 > protocol.max_frame) return;
+        var hdr: [5]u8 = undefined;
+        std.mem.writeInt(u32, hdr[0..4], @intCast(payload.len + 1), .little);
+        hdr[4] = @intFromEnum(tag);
+        if (payload.len <= 512) {
+            var buf: [517]u8 = undefined;
+            @memcpy(buf[0..5], &hdr);
+            if (payload.len > 0) @memcpy(buf[5..][0..payload.len], payload);
+            pty.writeAll(fd, buf[0 .. 5 + payload.len]) catch {};
+        } else {
+            pty.writeAll(fd, &hdr) catch return;
+            pty.writeAll(fd, payload) catch {};
+        }
     }
     fn sendText(s: *Server, fd: i32, tag: Tag, text: []const u8) void {
         s.sendFrame(fd, tag, text);
@@ -528,7 +543,6 @@ pub const Server = struct {
 
     fn respawnPane(s: *Server, pane: *Pane) !void {
         const cwd = if (!pane.dead and pane.pid > 0) s.paneCwd(pane) else "";
-        defer if (cwd.len > 0) s.alloc.free(cwd);
         if (pane.pipe_fd >= 0) { pty.closeFd(pane.pipe_fd); pane.pipe_fd = -1; }
         if (pane.fd >= 0) pty.closeFd(pane.fd);
         if (pane.pid > 0) pty.killPid(pane.pid, 9);
@@ -621,8 +635,6 @@ pub const Server = struct {
         defer placed.deinit(s.alloc);
         var snaps = std.ArrayList(protocol.PaneSnap).empty;
         defer snaps.deinit(s.alloc);
-        var title_bufs = std.ArrayList([]u8).empty;
-        defer { for (title_bufs.items) |b| s.alloc.free(b); title_bufs.deinit(s.alloc); }
         if (sess.windows.items.len > 0) {
             const win = sess.windows.items[@min(sess.active_win, sess.windows.items.len - 1)];
             for (placed.items) |pl| {
@@ -633,8 +645,9 @@ pub const Server = struct {
                 var cells: []vt.Cell = g.cells;
                 if (off > 0) {
                     s.view_scratch.clearRetainingCapacity();
+                    try s.view_scratch.ensureTotalCapacity(s.alloc, @as(usize, g.rows) * g.cols);
                     for (0..g.rows) |y| {
-                        for (0..g.cols) |x| try s.view_scratch.append(s.alloc, g.viewCell(x, y, off));
+                        for (0..g.cols) |x| s.view_scratch.appendAssumeCapacity(g.viewCell(x, y, off));
                     }
                     cells = s.view_scratch.items;
                 }
@@ -670,12 +683,8 @@ pub const Server = struct {
                     .copy_view = copy_view,
                     .links = g.links.items,
                     .title = if (g.title.len > 0) g.title else blk: {
-                        var cb: [64]u8 = undefined;
-                        const cmd = pty.readComm(pane.pid, &cb);
-                        if (cmd.len == 0) break :blk g.title;
-                        const dup = s.alloc.dupe(u8, cmd) catch break :blk g.title;
-                        title_bufs.append(s.alloc, dup) catch { s.alloc.free(dup); break :blk g.title; };
-                        break :blk dup;
+                        const cmd = s.paneComm(pane);
+                        break :blk if (cmd.len > 0) cmd else g.title;
                     },
                     .floating = false,
                     .border_style = if (pane.border_style != 0) pane.border_style else sess.border_style,
@@ -691,7 +700,8 @@ pub const Server = struct {
                     var cells: []vt.Cell = g.cells;
                     if (off > 0) {
                         s.view_scratch.clearRetainingCapacity();
-                        for (0..g.rows) |y| for (0..g.cols) |x| try s.view_scratch.append(s.alloc, g.viewCell(x, y, off));
+                        try s.view_scratch.ensureTotalCapacity(s.alloc, @as(usize, g.rows) * g.cols);
+                        for (0..g.rows) |y| for (0..g.cols) |x| s.view_scratch.appendAssumeCapacity(g.viewCell(x, y, off));
                         cells = s.view_scratch.items;
                     }
                     var copy_view: ?protocol.CopyView = null;
@@ -718,12 +728,8 @@ pub const Server = struct {
                         .alt = g.alt, .pending_wrap = g.pending_wrap, .saved_main = g.saved_main,
                         .copy_view = copy_view, .links = g.links.items,
                         .title = if (g.title.len > 0) g.title else blk: {
-                            var cb: [64]u8 = undefined;
-                            const cmd = pty.readComm(pane.pid, &cb);
-                            if (cmd.len == 0) break :blk g.title;
-                            const dup = s.alloc.dupe(u8, cmd) catch break :blk g.title;
-                            title_bufs.append(s.alloc, dup) catch { s.alloc.free(dup); break :blk g.title; };
-                            break :blk dup;
+                            const cmd = s.paneComm(pane);
+                            break :blk if (cmd.len > 0) cmd else g.title;
                         },
                         .floating = true, .border_style = if (pane.border_style != 0) pane.border_style else if (sess.border_style == 0) 2 else sess.border_style,
                         .dead = pane.dead,
@@ -731,12 +737,8 @@ pub const Server = struct {
                 }
             }
         }
-        var active_cwd: []const u8 = "";
-        if (sess.windows.items.len > 0) {
-            const win = sess.windows.items[@min(sess.active_win, sess.windows.items.len - 1)];
-            if (s.findPane(win.active_pane)) |ap| active_cwd = s.paneCwd(ap);
-        }
-        defer if (active_cwd.len > 0) s.alloc.free(active_cwd);
+        const awin: ?*Window = if (sess.windows.items.len > 0) sess.windows.items[@min(sess.active_win, sess.windows.items.len - 1)] else null;
+        const active_cwd: []const u8 = if (awin) |win| (if (s.findPane(win.active_pane)) |ap| s.paneCwd(ap) else "") else "";
         var wnames = std.ArrayList([]const u8).empty;
         defer wnames.deinit(s.alloc);
         var wflags = std.ArrayList(u8).empty;
@@ -745,9 +747,8 @@ pub const Server = struct {
             if (!w.manual_name) {
                 if (s.findPane(w.active_pane)) |ap| {
                     const cwd = s.paneCwd(ap);
-                    defer if (cwd.len > 0) s.alloc.free(cwd);
                     const bn = baseName(cwd);
-                    if (bn.len > 0) {
+                    if (bn.len > 0 and !std.mem.eql(u8, bn, w.name)) {
                         if (s.alloc.dupe(u8, bn)) |nn| {
                             if (w.name.len > 0) s.alloc.free(w.name);
                             w.name = nn;
@@ -779,7 +780,7 @@ pub const Server = struct {
                 }
             }
         }
-        const payload = try protocol.snapshotPayload(s.alloc, .{
+        try protocol.snapshotPayloadInto(s.alloc, &s.snap_scratch, .{
             .cols = sess.cols, .rows = sess.rows,
             .active_win = @intCast(sess.active_win), .win_count = @intCast(sess.windows.items.len),
             .name = sess.name, .panes = snaps.items, .cwd = active_cwd,
@@ -788,9 +789,8 @@ pub const Server = struct {
             .search_active = search_active,
             .search_matches = search_matches,
         });
-        defer s.alloc.free(payload);
         for (s.clients.items) |cl| {
-            if (attachedTo(cl, sess)) s.sendFrame(cl.fd, .snapshot, payload);
+            if (attachedTo(cl, sess)) s.sendFrame(cl.fd, .snapshot, s.snap_scratch.items);
         }
     }
 
@@ -810,6 +810,8 @@ pub const Server = struct {
                 if (pane.pipe_fd >= 0) { pty.closeFd(pane.pipe_fd); pane.pipe_fd = -1; }
                 if (pane.fd >= 0) pty.closeFd(pane.fd);
                 if (kill_child and pane.pid > 0) pty.killPid(pane.pid, 9);
+                if (pane.cwd_cache.len > 0) s.alloc.free(pane.cwd_cache);
+                if (pane.comm_cache.len > 0) s.alloc.free(pane.comm_cache);
                 pane.grid.deinit();
                 for (s.panes.items, 0..) |p, i| { if (p == pane) { _ = s.panes.swapRemove(i); break; } }
                 s.alloc.destroy(pane);
@@ -827,6 +829,7 @@ pub const Server = struct {
         if (pane.pipe_fd >= 0) { pty.closeFd(pane.pipe_fd); pane.pipe_fd = -1; }
         if (pane.fd >= 0) pty.closeFd(pane.fd);
         if (kill_child and pane.pid > 0) pty.killPid(pane.pid, 9);
+        if (pane.cwd_cache.len > 0) s.alloc.free(pane.cwd_cache);
         pane.grid.deinit();
         for (s.panes.items, 0..) |p, i| {
             if (p == pane) { _ = s.panes.swapRemove(i); break; }
@@ -907,6 +910,8 @@ pub const Server = struct {
             if (p.pipe_fd >= 0) pty.closeFd(p.pipe_fd);
             pty.closeFd(p.fd);
             pty.killPid(p.pid, 9);
+            if (p.cwd_cache.len > 0) s.alloc.free(p.cwd_cache);
+            if (p.comm_cache.len > 0) s.alloc.free(p.comm_cache);
             p.grid.deinit();
         }
         // clear pane list entries for this session (no per-pane cascade)
@@ -1071,11 +1076,7 @@ pub const Server = struct {
                         var b: [16]u8 = undefined;
                         try out.appendSlice(s.alloc, std.fmt.bufPrint(&b, "{d}", .{s.sessions.items.len}) catch "0");
                     } else if (std.mem.eql(u8, key, "cwd") or std.mem.eql(u8, key, "pane_current_path")) {
-                        if (pane) |p| {
-                            const cwd = s.paneCwd(p);
-                            defer if (cwd.len > 0) s.alloc.free(cwd);
-                            try out.appendSlice(s.alloc, cwd);
-                        }
+                        if (pane) |p| try out.appendSlice(s.alloc, s.paneCwd(p));
                     } else {
                         try out.appendSlice(s.alloc, msg[i .. end + 1]);
                     }
@@ -1115,7 +1116,6 @@ pub const Server = struct {
         const rows: u16 = if (full) std.math.cast(u16, sess.rows) orelse 24 else std.math.cast(u16, cur.grid.rows) orelse std.math.maxInt(u16);
         const ratio: u16 = if (pct > 0 and pct < 100) @as(u16, pct) * 10 else 500;
         const own_cwd: []const u8 = if (cwd == null) s.paneCwd(cur) else "";
-        defer if (own_cwd.len > 0) s.alloc.free(own_cwd);
         const np = s.newPaneWithCwd(sess, win, cols, rows, cwd orelse (if (own_cwd.len > 0) own_cwd else null)) catch return;
         np.window = win;
         if (full) {
@@ -1412,7 +1412,6 @@ pub const Server = struct {
                 const old_pane = s.activePane(sess);
                 sess.last_win = sess.active_win;
                 const cwd = if (old_pane) |p| s.paneCwd(p) else "";
-                defer if (cwd.len > 0) s.alloc.free(cwd);
                 _ = s.newWindow(sess, sess.cols, sess.rows, if (cwd.len > 0) cwd else null) catch return;
                 sess.active_win = sess.windows.items.len - 1;
                 if (old_pane) |p| s.sendFocus(p, false);
@@ -2029,6 +2028,7 @@ pub const Server = struct {
                 switch (h.cmd) {
                     .list_sessions => {
                         var out = std.ArrayList(u8).empty;
+                        defer out.deinit(s.alloc);
                         for (s.sessions.items) |sess| {
                             var attached: usize = 0;
                             for (s.clients.items) |ccl| { if (attachedTo(ccl, sess)) attached += 1; }
@@ -2042,6 +2042,7 @@ pub const Server = struct {
                     },
                     .list_clients => {
                         var out = std.ArrayList(u8).empty;
+                        defer out.deinit(s.alloc);
                         for (s.clients.items) |ccl| {
                             if (!ccl.attached) continue;
                             const sname = ccl.session_name orelse "(none)";
@@ -2258,6 +2259,7 @@ pub const Server = struct {
                     .list_windows => {
                         const t = s.resolveTarget(if (h.name.len > 0) h.name else "default") orelse { s.sendText(cl.fd, .err, "no such session"); cl.close_after = true; return; };
                         var out = std.ArrayList(u8).empty;
+                        defer out.deinit(s.alloc);
                         for (t.sess.windows.items, 0..) |w, i| {
                             var pane_count: usize = 0;
                             var dead_count: usize = 0;
@@ -2279,6 +2281,7 @@ pub const Server = struct {
                     .list_panes => {
                         const t = s.resolveTarget(if (h.name.len > 0) h.name else "default") orelse { s.sendText(cl.fd, .err, "no such session"); cl.close_after = true; return; };
                         var out = std.ArrayList(u8).empty;
+                        defer out.deinit(s.alloc);
                         const win = t.win orelse { s.sendText(cl.fd, .result, out.items); cl.close_after = true; return; };
                         var win_idx: usize = 0;
                         for (t.sess.windows.items, 0..) |w, i| { if (w == win) { win_idx = i; break; } }
@@ -2288,7 +2291,6 @@ pub const Server = struct {
                             var tmp: [512]u8 = undefined;
                             const title = p.grid.title;
                             const cwd = if (!p.dead and p.pid > 0) s.paneCwd(p) else "";
-                            defer if (cwd.len > 0) s.alloc.free(cwd);
                             const marked = if (t.sess.marked_pane) |mp| mp == p.id else false;
                             const zoomed = win.zoomed and p.id == win.active_pane;
                             const in_copy = if (t.sess.copy) |cp| cp.pane == p.id else false;
@@ -2311,6 +2313,7 @@ pub const Server = struct {
                         const t = s.resolveTarget(h.name) orelse { s.sendText(cl.fd, .err, "no such target"); cl.close_after = true; return; };
                         const p = t.pane orelse { s.sendText(cl.fd, .err, "no such pane"); cl.close_after = true; return; };
                         var out = std.ArrayList(u8).empty;
+                        defer out.deinit(s.alloc);
                         const g = p.grid;
                         const hlen: usize = if (g.history) |hist| hist.len else 0;
                         var li: usize = 0;
@@ -2335,6 +2338,7 @@ pub const Server = struct {
                         const t = s.resolveTarget(if (h.name.len > 0) h.name else "default") orelse { s.sendText(cl.fd, .err, "no such session"); cl.close_after = true; return; };
                         if (h.dir.len > 0) {
                             var out = std.ArrayList(u8).empty;
+                            defer out.deinit(s.alloc);
                             s.expandDisplay(t.sess, h.dir, &out) catch {
                                 s.sendText(cl.fd, .result, h.dir);
                                 cl.close_after = true;
@@ -2823,7 +2827,31 @@ pub const Server = struct {
     }
 
     fn paneCwd(s: *Server, pane: *Pane) []const u8 {
-        return pty.readCwd(s.alloc, pane.pid) orelse "";
+        const now = time(null);
+        if (pane.cwd_cache_ts != 0 and now - pane.cwd_cache_ts < 2) return pane.cwd_cache;
+        if (pty.readCwd(s.alloc, pane.pid)) |cwd| {
+            if (pane.cwd_cache.len > 0) s.alloc.free(pane.cwd_cache);
+            pane.cwd_cache = cwd;
+            pane.cwd_cache_ts = now;
+            return pane.cwd_cache;
+        }
+        pane.cwd_cache_ts = now; // avoid retry storm
+        return pane.cwd_cache;
+    }
+
+    fn paneComm(s: *Server, pane: *Pane) []const u8 {
+        const now = time(null);
+        if (pane.comm_cache_ts != 0 and now - pane.comm_cache_ts < 2) return pane.comm_cache;
+        var cb: [64]u8 = undefined;
+        const cmd = pty.readComm(pane.pid, &cb);
+        if (cmd.len > 0) {
+            if (pane.comm_cache.len > 0) s.alloc.free(pane.comm_cache);
+            pane.comm_cache = s.alloc.dupe(u8, cmd) catch pane.comm_cache;
+            pane.comm_cache_ts = now;
+            return pane.comm_cache;
+        }
+        pane.comm_cache_ts = now;
+        return pane.comm_cache;
     }
 
     fn saveState(s: *Server) void {
@@ -3129,10 +3157,10 @@ pub const Server = struct {
                         if (!is_active_win and win.monitor_bell and std.mem.indexOfScalar(u8, data, 0x07) != null) win.bell = true;
                         if (win.monitor_silence) win.silence = false;
                         win.last_output = time(null);
-                        var resp = std.ArrayList(u8).empty;
+                        s.resp_scratch.clearRetainingCapacity();
                         const total_before: u64 = if (p.grid.history) |h| h.total else 0;
                         const sync_before = p.grid.sync_update;
-                        p.grid.feed(data, &resp) catch {};
+                        p.grid.feed(data, &s.resp_scratch) catch {};
                         if (p.grid.clipboard) |clip| {
                             p.grid.clipboard = null;
                             defer p.grid.alloc.free(clip);
@@ -3147,7 +3175,7 @@ pub const Server = struct {
                                 }
                             }
                         }
-                        if (resp.items.len > 0) pty.writeAllRaw(fd, resp.items) catch {};
+                        if (s.resp_scratch.items.len > 0) pty.writeAllRaw(fd, s.resp_scratch.items) catch {};
                         if (p.pipe_fd >= 0) {
                             pty.writeAllRaw(p.pipe_fd, data) catch {
                                 pty.closeFd(p.pipe_fd);
@@ -3156,20 +3184,19 @@ pub const Server = struct {
                         }
                         // Synchronized update (?2026): suppress incremental pane_output while
                         // active; send a snapshot when sync ends so clients catch up atomically.
-                        if (s.anyAttached(sess)) {
-                            if (p.grid.sync_update) {
-                                // buffered; client will be refreshed on sync end
-                            } else if (sync_before) {
-                                s.sendSnapshot(sess) catch {};
-                            } else {
-                                var payload = std.ArrayList(u8).empty;
-                                var idb: [4]u8 = undefined;
-                                std.mem.writeInt(u32, &idb, p.id, .little);
-                                payload.appendSlice(s.alloc, &idb) catch {};
-                                payload.appendSlice(s.alloc, data) catch {};
-                                for (s.clients.items) |cl| {
-                                    if (attachedTo(cl, sess)) s.sendFrame(cl.fd, .pane_output, payload.items);
-                                }
+                        if (p.grid.sync_update) {
+                            // buffered; client will be refreshed on sync end
+                        } else if (sync_before) {
+                            s.sendSnapshot(sess) catch {};
+                        } else {
+                            var hdr: [9]u8 = undefined;
+                            std.mem.writeInt(u32, hdr[0..4], @intCast(5 + data.len), .little);
+                            hdr[4] = @intFromEnum(protocol.Tag.pane_output);
+                            std.mem.writeInt(u32, hdr[5..9], p.id, .little);
+                            for (s.clients.items) |cl| {
+                                if (!attachedTo(cl, sess)) continue;
+                                pty.writeAll(cl.fd, &hdr) catch continue;
+                                pty.writeAll(cl.fd, data) catch continue;
                             }
                         }
                     },

@@ -320,56 +320,62 @@ fn w32(b: *std.ArrayList(u8), a: std.mem.Allocator, v: u32) !void {
     var t: [4]u8 = undefined; std.mem.writeInt(u32, &t, v, .little); try b.appendSlice(a, &t);
 }
 
-pub fn snapshotPayload(alloc: std.mem.Allocator, s: Snapshot) ![]u8 {
-    var b = std.ArrayList(u8).empty;
-    try w16(&b, alloc, s.cols); try w16(&b, alloc, s.rows);
-    try w16(&b, alloc, s.active_win); try w16(&b, alloc, s.win_count);
-    try w16(&b, alloc, @intCast(s.panes.len));
-    try w16(&b, alloc, @intCast(s.name.len)); try b.appendSlice(alloc, s.name);
+pub fn snapshotPayloadInto(alloc: std.mem.Allocator, b: *std.ArrayList(u8), s: Snapshot) !void {
+    b.clearRetainingCapacity();
+    try w16(b, alloc, s.cols); try w16(b, alloc, s.rows);
+    try w16(b, alloc, s.active_win); try w16(b, alloc, s.win_count);
+    try w16(b, alloc, @intCast(s.panes.len));
+    try w16(b, alloc, @intCast(s.name.len)); try b.appendSlice(alloc, s.name);
     for (s.panes) |p| {
-        try w32(&b, alloc, p.id);
-        try w16(&b, alloc, p.x); try w16(&b, alloc, p.y); try w16(&b, alloc, p.w); try w16(&b, alloc, p.h);
+        try w32(b, alloc, p.id);
+        try w16(b, alloc, p.x); try w16(b, alloc, p.y); try w16(b, alloc, p.w); try w16(b, alloc, p.h);
         try b.append(alloc, @as(u8, @intFromBool(p.active)) | (@as(u8, if (p.dead) 2 else 0)));
-        try w16(&b, alloc, p.curx); try w16(&b, alloc, p.cury);
-        try w16(&b, alloc, p.grid_cols); try w16(&b, alloc, p.grid_rows);
-        try w32(&b, alloc, p.cur_fg); try w32(&b, alloc, p.cur_bg); try b.append(alloc, p.cur_attrs);
-        try w16(&b, alloc, p.scroll_top); try w16(&b, alloc, p.scroll_bottom);
-        try w16(&b, alloc, p.saved_cx); try w16(&b, alloc, p.saved_cy);
+        try w16(b, alloc, p.curx); try w16(b, alloc, p.cury);
+        try w16(b, alloc, p.grid_cols); try w16(b, alloc, p.grid_rows);
+        try w32(b, alloc, p.cur_fg); try w32(b, alloc, p.cur_bg); try b.append(alloc, p.cur_attrs);
+        try w16(b, alloc, p.scroll_top); try w16(b, alloc, p.scroll_bottom);
+        try w16(b, alloc, p.saved_cx); try w16(b, alloc, p.saved_cy);
         try b.append(alloc, @intFromBool(p.alt)); try b.append(alloc, @intFromBool(p.pending_wrap));
-        try w16(&b, alloc, p.copy_offset);
+        try w16(b, alloc, p.copy_offset);
         try b.append(alloc, p.mouse_mode);
         try b.append(alloc, @intFromBool(p.saved_main != null));
         if (p.saved_main) |sm| for (sm) |c| {
-            try w32(&b, alloc, @intCast(c.cp));
-            try w32(&b, alloc, c.fg); try w32(&b, alloc, c.bg); try w32(&b, alloc, c.ul); try b.append(alloc, c.attrs); try w16(&b, alloc, c.link);
+            try w32(b, alloc, @intCast(c.cp));
+            try w32(b, alloc, c.fg); try w32(b, alloc, c.bg); try w32(b, alloc, c.ul); try b.append(alloc, c.attrs); try w16(b, alloc, c.link);
         };
         for (p.cells) |c| {
-            try w32(&b, alloc, @intCast(c.cp));
-            try w32(&b, alloc, c.fg); try w32(&b, alloc, c.bg); try w32(&b, alloc, c.ul); try b.append(alloc, c.attrs); try w16(&b, alloc, c.link);
+            try w32(b, alloc, @intCast(c.cp));
+            try w32(b, alloc, c.fg); try w32(b, alloc, c.bg); try w32(b, alloc, c.ul); try b.append(alloc, c.attrs); try w16(b, alloc, c.link);
         }
         try b.append(alloc, @intFromBool(p.copy_view != null));
         if (p.copy_view) |cv| {
-            try w16(&b, alloc, cv.cursor_row); try w16(&b, alloc, cv.cursor_col);
-            try w16(&b, alloc, cv.sel_row_start); try w16(&b, alloc, cv.sel_row_end);
-            try w16(&b, alloc, cv.sel_col_start); try w16(&b, alloc, cv.sel_col_end);
+            try w16(b, alloc, cv.cursor_row); try w16(b, alloc, cv.cursor_col);
+            try w16(b, alloc, cv.sel_row_start); try w16(b, alloc, cv.sel_row_end);
+            try w16(b, alloc, cv.sel_col_start); try w16(b, alloc, cv.sel_col_end);
         }
-        try w16(&b, alloc, @intCast(p.links.len));
-        for (p.links) |lnk| { try w16(&b, alloc, @intCast(lnk.len)); try b.appendSlice(alloc, lnk); }
-        try w16(&b, alloc, @intCast(p.title.len)); try b.appendSlice(alloc, p.title);
+        try w16(b, alloc, @intCast(p.links.len));
+        for (p.links) |lnk| { try w16(b, alloc, @intCast(lnk.len)); try b.appendSlice(alloc, lnk); }
+        try w16(b, alloc, @intCast(p.title.len)); try b.appendSlice(alloc, p.title);
         try b.append(alloc, @intFromBool(p.floating));
         try b.append(alloc, p.border_style);
     }
-    try w16(&b, alloc, @intCast(s.cwd.len)); try b.appendSlice(alloc, s.cwd);
+    try w16(b, alloc, @intCast(s.cwd.len)); try b.appendSlice(alloc, s.cwd);
     for (s.window_names) |wn| {
-        try w16(&b, alloc, @intCast(wn.len));
+        try w16(b, alloc, @intCast(wn.len));
         try b.appendSlice(alloc, wn);
     }
     for (0..@as(usize, s.win_count)) |i| try b.append(alloc, if (i < s.window_flags.len) s.window_flags[i] else 0);
-    try w16(&b, alloc, @intCast(s.links.len));
-    for (s.links) |lnk| { try w16(&b, alloc, @intCast(lnk.len)); try b.appendSlice(alloc, lnk); }
+    try w16(b, alloc, @intCast(s.links.len));
+    for (s.links) |lnk| { try w16(b, alloc, @intCast(lnk.len)); try b.appendSlice(alloc, lnk); }
     try b.append(alloc, @intFromBool(s.search_active));
-    try w16(&b, alloc, s.search_matches);
-    return b.toOwnedSlice(alloc);
+    try w16(b, alloc, s.search_matches);
+}
+
+pub fn snapshotPayload(alloc: std.mem.Allocator, s: Snapshot) ![]u8 {
+    var b = std.ArrayList(u8).empty;
+    errdefer b.deinit(alloc);
+    try snapshotPayloadInto(alloc, &b, s);
+    return try b.toOwnedSlice(alloc);
 }
 
 const Reader = struct {
