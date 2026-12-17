@@ -3015,7 +3015,7 @@ pub const Server = struct {
                                 // copy into a vt.Cell slice for push
                                 const tmp = s.alloc.alloc(vt.Cell, line.len) catch continue;
                                 for (line, 0..) |cell, ci| {
-                                    tmp[ci] = .{ .cp = @intCast(cell.cp), .fg = cell.fg, .bg = cell.bg, .ul = cell.ul, .attrs = cell.attrs };
+                                    tmp[ci] = .{ .cp = @intCast(cell.cp), .fg = @intCast(cell.fg), .bg = @intCast(cell.bg), .ul = @intCast(cell.ul), .attrs = cell.attrs };
                                 }
                                 hh.push(tmp);
                             }

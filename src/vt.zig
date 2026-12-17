@@ -2,12 +2,12 @@
 //! Device-status replies are appended to a caller-provided buffer.
 const std = @import("std");
 
-pub const default_color: u32 = 0xFFFF_FFFF;
+pub const default_color: u16 = 0xFFFF;
 pub const Cell = struct {
     cp: u21 = ' ',
-    fg: u32 = default_color, // default, palette 0..255, or truecolor (rgbColor)
-    bg: u32 = default_color,
-    ul: u32 = default_color, // underline color
+    fg: u16 = default_color, // default or palette 0..255
+    bg: u16 = default_color,
+    ul: u16 = default_color,
     attrs: u8 = 0, // bit0 bold bit1 reverse bit2 underline bit3 italic bit4 dim bit5 strike
     link: u16 = 0, // index into Grid.links (0 = none)
 };
@@ -18,13 +18,13 @@ pub const attr_italic: u8 = 8;
 pub const attr_dim: u8 = 16;
 pub const attr_strike: u8 = 32;
 
-pub fn rgbColor(r: u8, g: u8, b: u8) u32 {
-    return 0x0100_0000 | (@as(u32, r) << 16) | (@as(u32, g) << 8) | @as(u32, b);
+pub fn rgbColor(r: u8, g: u8, b: u8) u16 {
+    return rgbTo256(r, g, b);
 }
-pub fn isRgb(c: u32) bool { return c & 0xFF00_0000 == 0x0100_0000; }
-pub fn rgbR(c: u32) u8 { return @intCast((c >> 16) & 0xFF); }
-pub fn rgbG(c: u32) u8 { return @intCast((c >> 8) & 0xFF); }
-pub fn rgbB(c: u32) u8 { return @intCast(c & 0xFF); }
+pub fn isRgb(_: u16) bool { return false; }
+pub fn rgbR(_: u16) u8 { return 0; }
+pub fn rgbG(_: u16) u8 { return 0; }
+pub fn rgbB(_: u16) u8 { return 0; }
 
 /// Scrollback lines retained per server pane. Constant by decision (no config key).
 pub const history_cap: usize = 2000;
@@ -121,8 +121,20 @@ pub const History = struct {
     }
 };
 
+fn rgbTo256(r: u8, g: u8, b: u8) u16 {
+    if (r == g and g == b) {
+        if (r < 8) return 16;
+        if (r > 248) return 231;
+        return @intCast(232 + (@as(u16, r) - 8) * 24 / 247);
+    }
+    const ri: u16 = @as(u16, r) * 5 / 255;
+    const gi: u16 = @as(u16, g) * 5 / 255;
+    const bi: u16 = @as(u16, b) * 5 / 255;
+    return 16 + 36 * ri + 6 * gi + bi;
+}
+
 const State = enum { ground, esc, csi, osc, osc_esc, dcs, dcs_esc, esc_skip, hash_skip };
-const SgrState = struct { fg: u32, bg: u32, ul: u32, attrs: u8 };
+const SgrState = struct { fg: u16, bg: u16, ul: u16, attrs: u8 };
 
 pub const Grid = struct {
     alloc: std.mem.Allocator,
@@ -136,9 +148,9 @@ pub const Grid = struct {
     alt_cy: usize = 0,
     cx: usize = 0,
     cy: usize = 0,
-    cur_fg: u32 = default_color,
-    cur_bg: u32 = default_color,
-    cur_ul: u32 = default_color,
+    cur_fg: u16 = default_color,
+    cur_bg: u16 = default_color,
+    cur_ul: u16 = default_color,
     cur_attrs: u8 = 0,
     scroll_top: usize = 0,
     scroll_bottom: usize,
@@ -430,7 +442,7 @@ pub const Grid = struct {
                 38, 48, 58 => {
                     const target: u8 = if (v == 38) 0 else if (v == 48) 1 else 2;
                     if (i + 2 < n and ps[i + 1] == 5) {
-                        const idx: u32 = @intCast(@max(0, @min(255, ps[i + 2])));
+                        const idx: u16 = @intCast(@max(0, @min(255, ps[i + 2])));
                         g.setColor(target, idx);
                         i += 2;
                     } else if (i + 4 < n and ps[i + 1] == 2) {
@@ -451,7 +463,7 @@ pub const Grid = struct {
             }
         }
     }
-    fn setColor(g: *Grid, target: u8, color: u32) void {
+    fn setColor(g: *Grid, target: u8, color: u16) void {
         switch (target) {
             0 => g.cur_fg = color,
             1 => g.cur_bg = color,

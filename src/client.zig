@@ -342,12 +342,8 @@ fn sgrFor(out: *std.ArrayList(u8), alloc: std.mem.Allocator, cell: vt.Cell, last
     var cl: usize = 0;
     const add = struct { fn f(buf: *[160]u8, n: *usize, s: []const u8) void { if (n.* + s.len <= buf.len) { @memcpy(buf[n.*..][0..s.len], s); n.* += s.len; } } }.f;
     const addColor = struct {
-        fn f(buf: *[160]u8, n: *usize, base: u8, color: u32) void {
+        fn f(buf: *[160]u8, n: *usize, base: u8, color: u16) void {
             if (color == vt.default_color) return;
-            if (vt.isRgb(color)) {
-                if (std.fmt.bufPrint(buf[n.*..], ";{d};2;{d};{d};{d}", .{ base, vt.rgbR(color), vt.rgbG(color), vt.rgbB(color) })) |s| { n.* += s.len; } else |_| {}
-                return;
-            }
             if (base != 58 and color < 8) {
                 if (std.fmt.bufPrint(buf[n.*..], ";{d}", .{@as(u32, base - 8) + color})) |s| { n.* += s.len; } else |_| {}
             } else if (base != 58 and color < 16) {
