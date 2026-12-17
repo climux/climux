@@ -18,7 +18,6 @@ pub const Tag = enum(u8) {
     err = 24, // text
     clipboard = 25,
     mouse = 28, // client->server: [u8 kind][u8 button][u8 mods][u16 x][u16 y]
-    pane_input = 29, // server->pane: [u32 pane_id][bytes] addressed input
     search = 30, // client->server: [u8 dir][query bytes] dir:0=next 1=prev
     _,
 };

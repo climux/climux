@@ -121,18 +121,6 @@ pub const History = struct {
     }
 };
 
-fn rgbTo256(r: u8, g: u8, b: u8) u16 {
-    if (r == g and g == b) {
-        if (r < 8) return 16;
-        if (r > 248) return 231;
-        return @intCast(232 + (@as(u16, r) - 8) * 24 / 247);
-    }
-    const ri: u16 = @as(u16, r) * 5 / 255;
-    const gi: u16 = @as(u16, g) * 5 / 255;
-    const bi: u16 = @as(u16, b) * 5 / 255;
-    return 16 + 36 * ri + 6 * gi + bi;
-}
-
 const State = enum { ground, esc, csi, osc, osc_esc, dcs, dcs_esc, esc_skip, hash_skip };
 const SgrState = struct { fg: u32, bg: u32, ul: u32, attrs: u8 };
 

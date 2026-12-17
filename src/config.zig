@@ -71,12 +71,6 @@ pub fn parsePrefix(v: []const u8) ?u8 {
     return ch - 'a' + 1;
 }
 
-/// Session names: 1-64 printable non-space bytes (same rule as main.zig).
-pub fn validName(name: []const u8) bool {
-    if (name.len == 0 or name.len > 64) return false;
-    for (name) |b| if (b < 0x21 or b == 0x7f) return false;
-    return true;
-}
 
 /// Pane shell: an absolute path with no control bytes.
 pub fn validShell(v: []const u8) bool {
