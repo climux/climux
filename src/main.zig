@@ -379,8 +379,9 @@ fn runWindowSelect(ctx: *cli.Context) !u8 {
 }
 fn runWindowRename(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
-    if (ctx.positionals.len != 2) { std.debug.print("climux: window rename needs TARGET NEW-NAME\n", .{}); return 1; }
-    return try client.runCommandWithDir(a.alloc, a.sock_path, .rename_window, ctx.positionals[0], ctx.positionals[1]);
+    if (ctx.positionals.len < 1 or ctx.positionals.len > 2) { std.debug.print("climux: window rename needs TARGET [NEW-NAME]\n", .{}); return 1; }
+    const new_name = if (ctx.positionals.len == 2) ctx.positionals[1] else "";
+    return try client.runCommandWithDir(a.alloc, a.sock_path, .rename_window, ctx.positionals[0], new_name);
 }
 fn runWindowNext(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
@@ -793,11 +794,11 @@ fn runServerPath(ctx: *cli.Context) !u8 {
 fn runServerStatus(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
     const fd = pty.connectUnix(a.sock_path) catch {
-        std.debug.print("not running\n", .{});
+        std.debug.print("not running {s}\n", .{a.sock_path});
         return 1;
     };
     pty.closeFd(fd);
-    std.debug.print("running\n", .{});
+    std.debug.print("running {s}\n", .{a.sock_path});
     return 0;
 }
 
@@ -847,7 +848,7 @@ const window_kill = cli.Command{ .name = "kill", .about = "Kill window: window k
 const window_select = cli.Command{ .name = "select", .about = "Select window: window select TARGET", .run = runWindowSelect };
 const window_id = cli.Command{ .name = "id", .about = "Print active window index: window id [TARGET]", .run = runWindowId };
 const window_name_cmd = cli.Command{ .name = "name", .about = "Print active window name: window name [TARGET]", .run = runWindowName };
-const window_rename = cli.Command{ .name = "rename", .about = "Rename window: window rename TARGET NEW-NAME", .run = runWindowRename };
+const window_rename = cli.Command{ .name = "rename", .about = "Rename window: window rename TARGET [NEW-NAME]", .run = runWindowRename };
 const window_next = cli.Command{ .name = "next", .about = "Next window: window next [SESSION]", .run = runWindowNext };
 const window_prev = cli.Command{ .name = "prev", .about = "Previous window: window prev [SESSION]", .run = runWindowPrev };
 const window_last = cli.Command{ .name = "last", .about = "Select last window: window last [SESSION]", .run = runWindowLast };

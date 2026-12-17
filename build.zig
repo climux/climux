@@ -103,6 +103,7 @@ pub fn build(b: *std.Build) void {
 
     const options = b.addOptions();
     options.addOption([]const u8, "version", version);
+    mod.addOptions("build_options", options);
     exe.root_module.addOptions("build_options", options);
 
     const args_dep = b.dependency("args", .{

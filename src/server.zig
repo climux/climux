@@ -388,6 +388,7 @@ pub const Server = struct {
     resp_scratch: std.ArrayList(u8) = .empty, // reuse per PTY read response
     snap_scratch: std.ArrayList(u8) = .empty, // reuse per snapshot payload
     state_path: []const u8 = "", // empty = disabled (tests/default)
+    sock_path: []const u8 = "",
     io: std.Io = undefined,
 
     fn sendFrame(_: *Server, fd: i32, tag: Tag, payload: []const u8) void {
@@ -986,23 +987,50 @@ pub const Server = struct {
                         var b: [16]u8 = undefined;
                         const v = if (pane) |p| std.fmt.bufPrint(&b, "{d}", .{p.id}) catch "0" else "0";
                         try out.appendSlice(s.alloc, v);
-                    } else if (std.mem.eql(u8, key, "session_name")) {
+                    } else if (std.mem.eql(u8, key, "pane_index")) {
+                        var b: [16]u8 = undefined;
+                        var idx: usize = 0;
+                        if (pane) |p| {
+                            if (win) |w| {
+                                for (s.panes.items) |pp| {
+                                    if (pp.session == sess and pp.window == w) {
+                                        if (pp.id == p.id) break;
+                                        idx += 1;
+                                    }
+                                }
+                            }
+                        }
+                        try out.appendSlice(s.alloc, std.fmt.bufPrint(&b, "{d}", .{idx}) catch "0");
+                    } else if (std.mem.eql(u8, key, "session_name") or std.mem.eql(u8, key, "client_session")) {
                         try out.appendSlice(s.alloc, sess.name);
                     } else if (std.mem.eql(u8, key, "host") or std.mem.eql(u8, key, "host_short")) {
                         var hb: [std.posix.HOST_NAME_MAX]u8 = undefined;
                         const hn = std.posix.gethostname(&hb) catch "";
                         const dot = std.mem.indexOfScalar(u8, hn, '.') orelse hn.len;
                         try out.appendSlice(s.alloc, if (std.mem.eql(u8, key, "host_short")) hn[0..dot] else hn);
-                    } else if (std.mem.eql(u8, key, "pid")) {
+                    } else if (std.mem.eql(u8, key, "pid") or std.mem.eql(u8, key, "server_pid")) {
                         var b: [16]u8 = undefined;
                         try out.appendSlice(s.alloc, std.fmt.bufPrint(&b, "{d}", .{pty.myPid()}) catch "0");
+                    } else if (std.mem.eql(u8, key, "version")) {
+                        try out.appendSlice(s.alloc, @import("build_options").version);
+                    } else if (std.mem.eql(u8, key, "socket_path")) {
+                        try out.appendSlice(s.alloc, s.sock_path);
                     } else if (std.mem.eql(u8, key, "window_name")) {
                         try out.appendSlice(s.alloc, if (win) |w| w.name else "");
-                    } else if (std.mem.eql(u8, key, "window_index")) {
+                    } else if (std.mem.eql(u8, key, "window_index") or std.mem.eql(u8, key, "window_id")) {
                         var b: [16]u8 = undefined;
                         try out.appendSlice(s.alloc, std.fmt.bufPrint(&b, "{d}", .{sess.active_win}) catch "0");
+                    } else if (std.mem.eql(u8, key, "window_width")) {
+                        var b: [16]u8 = undefined;
+                        try out.appendSlice(s.alloc, std.fmt.bufPrint(&b, "{d}", .{sess.cols}) catch "0");
+                    } else if (std.mem.eql(u8, key, "window_height")) {
+                        var b: [16]u8 = undefined;
+                        try out.appendSlice(s.alloc, std.fmt.bufPrint(&b, "{d}", .{sess.rows}) catch "0");
                     } else if (std.mem.eql(u8, key, "pane_title")) {
-                        if (pane) |p| try out.appendSlice(s.alloc, p.grid.title);
+                        if (pane) |p| {
+                            if (p.grid.title.len > 0) try out.appendSlice(s.alloc, p.grid.title)
+                            else try out.appendSlice(s.alloc, s.paneComm(p));
+                        }
                     } else if (std.mem.eql(u8, key, "pane_width")) {
                         var b: [16]u8 = undefined;
                         const v = if (pane) |p| std.fmt.bufPrint(&b, "{d}", .{p.grid.cols}) catch "0" else "0";
@@ -1011,6 +1039,26 @@ pub const Server = struct {
                         var b: [16]u8 = undefined;
                         const v = if (pane) |p| std.fmt.bufPrint(&b, "{d}", .{p.grid.rows}) catch "0" else "0";
                         try out.appendSlice(s.alloc, v);
+                    } else if (std.mem.eql(u8, key, "pane_left")) {
+                        var b: [16]u8 = undefined;
+                        const v = if (pane) |p| std.fmt.bufPrint(&b, "{d}", .{p.rect.x}) catch "0" else "0";
+                        try out.appendSlice(s.alloc, v);
+                    } else if (std.mem.eql(u8, key, "pane_top")) {
+                        var b: [16]u8 = undefined;
+                        const v = if (pane) |p| std.fmt.bufPrint(&b, "{d}", .{p.rect.y}) catch "0" else "0";
+                        try out.appendSlice(s.alloc, v);
+                    } else if (std.mem.eql(u8, key, "pane_at_left")) {
+                        const v = if (pane) |p| p.rect.x == 0 else false;
+                        try out.appendSlice(s.alloc, if (v) "1" else "0");
+                    } else if (std.mem.eql(u8, key, "pane_at_top")) {
+                        const v = if (pane) |p| p.rect.y == 0 else false;
+                        try out.appendSlice(s.alloc, if (v) "1" else "0");
+                    } else if (std.mem.eql(u8, key, "pane_at_right")) {
+                        const v = if (pane) |p| (p.rect.x + p.rect.w >= sess.cols) else false;
+                        try out.appendSlice(s.alloc, if (v) "1" else "0");
+                    } else if (std.mem.eql(u8, key, "pane_at_bottom")) {
+                        const v = if (pane) |p| (p.rect.y + p.rect.h >= sess.rows) else false;
+                        try out.appendSlice(s.alloc, if (v) "1" else "0");
                     } else if (std.mem.eql(u8, key, "cursor_x")) {
                         var b: [16]u8 = undefined;
                         const v = if (pane) |p| std.fmt.bufPrint(&b, "{d}", .{p.grid.cx}) catch "0" else "0";
@@ -1019,7 +1067,16 @@ pub const Server = struct {
                         var b: [16]u8 = undefined;
                         const v = if (pane) |p| std.fmt.bufPrint(&b, "{d}", .{p.grid.cy}) catch "0" else "0";
                         try out.appendSlice(s.alloc, v);
-                    } else if (std.mem.eql(u8, key, "window_count")) {
+                    } else if (std.mem.eql(u8, key, "cursor_flag")) {
+                        const v = if (pane) |p| p.grid.cursor_visible else false;
+                        try out.appendSlice(s.alloc, if (v) "1" else "0");
+                    } else if (std.mem.eql(u8, key, "wrap_flag")) {
+                        const v = if (pane) |p| p.grid.autowrap else false;
+                        try out.appendSlice(s.alloc, if (v) "1" else "0");
+                    } else if (std.mem.eql(u8, key, "mouse_any_flag")) {
+                        const v = if (pane) |p| p.grid.mouse_mode != 0 else false;
+                        try out.appendSlice(s.alloc, if (v) "1" else "0");
+                     } else if (std.mem.eql(u8, key, "window_count") or std.mem.eql(u8, key, "session_windows")) {
                         var b: [16]u8 = undefined;
                         try out.appendSlice(s.alloc, std.fmt.bufPrint(&b, "{d}", .{sess.windows.items.len}) catch "0");
                     } else if (std.mem.eql(u8, key, "window_panes")) {
@@ -1029,9 +1086,15 @@ pub const Server = struct {
                         }
                         var b: [16]u8 = undefined;
                         try out.appendSlice(s.alloc, std.fmt.bufPrint(&b, "{d}", .{n}) catch "0");
-                    } else if (std.mem.eql(u8, key, "window_zoomed") or std.mem.eql(u8, key, "window_zoomed_flag")) {
+                    } else if (std.mem.eql(u8, key, "window_zoomed") or std.mem.eql(u8, key, "window_zoomed_flag") or std.mem.eql(u8, key, "pane_zoomed")) {
                         const z = if (win) |w| w.zoomed else false;
                         try out.appendSlice(s.alloc, if (z) "1" else "0");
+                    } else if (std.mem.eql(u8, key, "window_active")) {
+                        const a = if (win) |w| (if (sess.windows.items.len > sess.active_win) sess.windows.items[sess.active_win] == w else false) else false;
+                        try out.appendSlice(s.alloc, if (a) "1" else "0");
+                    } else if (std.mem.eql(u8, key, "window_last_flag")) {
+                        const l = if (win) |w| (if (sess.windows.items.len > sess.last_win) sess.windows.items[sess.last_win] == w else false) else false;
+                        try out.appendSlice(s.alloc, if (l) "1" else "0");
                     } else if (std.mem.eql(u8, key, "window_idle")) {
                         var b: [16]u8 = undefined;
                         const v: i64 = if (win) |w| blk: {
@@ -1039,8 +1102,24 @@ pub const Server = struct {
                             break :blk if (w.last_output > 0 and now >= w.last_output) now - w.last_output else 0;
                         } else 0;
                         try out.appendSlice(s.alloc, std.fmt.bufPrint(&b, "{d}", .{v}) catch "0");
-                    } else if (std.mem.eql(u8, key, "window_activity")) {
+                    } else if (std.mem.eql(u8, key, "window_activity") or std.mem.eql(u8, key, "window_activity_flag")) {
                         const v = if (win) |w| w.activity else false;
+                        try out.appendSlice(s.alloc, if (v) "1" else "0");
+                    } else if (std.mem.eql(u8, key, "window_marked_flag")) {
+                        var v = false;
+                        if (win) |w| {
+                            if (sess.marked_pane) |mp| {
+                                for (s.panes.items) |p| {
+                                    if (p.session == sess and p.window == w and p.id == mp) { v = true; break; }
+                                }
+                            }
+                        }
+                        try out.appendSlice(s.alloc, if (v) "1" else "0");
+                    } else if (std.mem.eql(u8, key, "window_bell_flag")) {
+                        const v = if (win) |w| w.bell else false;
+                        try out.appendSlice(s.alloc, if (v) "1" else "0");
+                    } else if (std.mem.eql(u8, key, "window_silence_flag")) {
+                        const v = if (win) |w| w.silence else false;
                         try out.appendSlice(s.alloc, if (v) "1" else "0");
                     } else if (std.mem.eql(u8, key, "history_size")) {
                         var b: [16]u8 = undefined;
@@ -1049,20 +1128,58 @@ pub const Server = struct {
                             break :blk std.fmt.bufPrint(&b, "{d}", .{if (g.history) |h| h.len else 0}) catch "0";
                         } else "0";
                         try out.appendSlice(s.alloc, v);
+                    } else if (std.mem.eql(u8, key, "history_limit")) {
+                        var b: [16]u8 = undefined;
+                        const v = std.fmt.bufPrint(&b, "{d}", .{vt.history_cap}) catch "0";
+                        try out.appendSlice(s.alloc, v);
+                    } else if (std.mem.eql(u8, key, "pane_active")) {
+                        const a = if (pane) |p| (if (win) |w| w.active_pane == p.id else false) else false;
+                        try out.appendSlice(s.alloc, if (a) "1" else "0");
+                    } else if (std.mem.eql(u8, key, "pane_last")) {
+                        const v = if (pane) |p| (if (win) |w| w.last_pane == p.id and w.last_pane != 0 else false) else false;
+                        try out.appendSlice(s.alloc, if (v) "1" else "0");
                     } else if (std.mem.eql(u8, key, "pane_dead")) {
                         const d = if (pane) |p| p.dead else false;
                         try out.appendSlice(s.alloc, if (d) "1" else "0");
+                    } else if (std.mem.eql(u8, key, "pane_dead_status")) {
+                        if (pane) |p| { if (p.dead) try out.appendSlice(s.alloc, p.grid.title); }
                     } else if (std.mem.eql(u8, key, "pane_marked") or std.mem.eql(u8, key, "pane_marked_set")) {
                         const m = if (pane) |p| (if (sess.marked_pane) |mp| mp == p.id else false) else false;
                         try out.appendSlice(s.alloc, if (m) "1" else "0");
+                    } else if (std.mem.eql(u8, key, "pane_pipe")) {
+                        const v = if (pane) |p| p.pipe_fd >= 0 else false;
+                        try out.appendSlice(s.alloc, if (v) "1" else "0");
                     } else if (std.mem.eql(u8, key, "pane_in_mode")) {
                         const v = if (sess.copy) |cp| (if (pane) |p| cp.pane == p.id else false) else false;
                         try out.appendSlice(s.alloc, if (v) "1" else "0");
+                    } else if (std.mem.eql(u8, key, "pane_mode")) {
+                        const v = if (sess.copy) |cp| (if (pane) |p| cp.pane == p.id else false) else false;
+                        try out.appendSlice(s.alloc, if (v) "copy-mode" else "normal");
+                    } else if (std.mem.eql(u8, key, "selection_present")) {
+                        const v = if (sess.copy) |cp| blk: {
+                            if (pane) |p| { if (cp.pane != p.id) break :blk false; } else break :blk false;
+                            if (cp.anchor) |a| break :blk !(a.line == cp.cursor.line and a.col == cp.cursor.col);
+                            break :blk false;
+                        } else false;
+                        try out.appendSlice(s.alloc, if (v) "1" else "0");
+                    } else if (std.mem.eql(u8, key, "scroll_position") or std.mem.eql(u8, key, "copy_scroll_offset")) {
+                        const v: usize = if (sess.copy) |cp| (if (pane) |p| (if (cp.pane == p.id) cp.offset else 0) else 0) else 0;
+                        var b: [16]u8 = undefined;
+                        try out.appendSlice(s.alloc, std.fmt.bufPrint(&b, "{d}", .{v}) catch "0");
+                    } else if (std.mem.eql(u8, key, "search_query") or std.mem.eql(u8, key, "search_string")) {
+                        if (sess.last_search) |q| try out.appendSlice(s.alloc, q);
+                    } else if (std.mem.eql(u8, key, "search_present")) {
+                        try out.appendSlice(s.alloc, if (sess.last_search != null) "1" else "0");
+                    } else if (std.mem.eql(u8, key, "alternate_on") or std.mem.eql(u8, key, "pane_in_alternate_screen")) {
+                        const v = if (pane) |p| p.grid.alt else false;
+                        try out.appendSlice(s.alloc, if (v) "1" else "0");
+                    } else if (std.mem.eql(u8, key, "pane_synchronized") or std.mem.eql(u8, key, "window_sync_flag")) {
+                        try out.appendSlice(s.alloc, if (win) |w| (if (w.sync) "1" else "0") else "0");
                     } else if (std.mem.eql(u8, key, "pane_pid")) {
                         var b: [16]u8 = undefined;
                         const v = if (pane) |p| std.fmt.bufPrint(&b, "{d}", .{p.pid}) catch "0" else "0";
                         try out.appendSlice(s.alloc, v);
-                    } else if (std.mem.eql(u8, key, "pane_current_command")) {
+                    } else if (std.mem.eql(u8, key, "pane_current_command") or std.mem.eql(u8, key, "pane_start_command")) {
                         if (pane) |p| {
                             var cb: [64]u8 = undefined;
                             try out.appendSlice(s.alloc, pty.readComm(p.pid, &cb));
@@ -1072,11 +1189,24 @@ pub const Server = struct {
                         for (s.clients.items) |ccl| { if (attachedTo(ccl, sess)) attached += 1; }
                         var b: [16]u8 = undefined;
                         try out.appendSlice(s.alloc, std.fmt.bufPrint(&b, "{d}", .{attached}) catch "0");
+                    } else if (std.mem.eql(u8, key, "session_many_attached")) {
+                        var attached: usize = 0;
+                        for (s.clients.items) |ccl| { if (attachedTo(ccl, sess)) attached += 1; }
+                        try out.appendSlice(s.alloc, if (attached > 1) "1" else "0");
+                    } else if (std.mem.eql(u8, key, "session_activity")) {
+                        var b: [16]u8 = undefined;
+                        var latest: i64 = 0;
+                        for (sess.windows.items) |w| { if (w.last_output > latest) latest = w.last_output; }
+                        const now = time(null);
+                        const v: i64 = if (latest > 0 and now >= latest) now - latest else 0;
+                        try out.appendSlice(s.alloc, std.fmt.bufPrint(&b, "{d}", .{v}) catch "0");
                     } else if (std.mem.eql(u8, key, "session_count")) {
                         var b: [16]u8 = undefined;
                         try out.appendSlice(s.alloc, std.fmt.bufPrint(&b, "{d}", .{s.sessions.items.len}) catch "0");
-                    } else if (std.mem.eql(u8, key, "cwd") or std.mem.eql(u8, key, "pane_current_path")) {
+                    } else if (std.mem.eql(u8, key, "cwd") or std.mem.eql(u8, key, "pane_current_path") or std.mem.eql(u8, key, "pane_path")) {
                         if (pane) |p| try out.appendSlice(s.alloc, s.paneCwd(p));
+                    } else if (std.mem.eql(u8, key, "pane_current_path_short")) {
+                        if (pane) |p| try out.appendSlice(s.alloc, baseName(s.paneCwd(p)));
                     } else {
                         try out.appendSlice(s.alloc, msg[i .. end + 1]);
                     }
@@ -1208,6 +1338,15 @@ pub const Server = struct {
                     return;
                 };
                 const g = pane.grid;
+                if (act == .copy_down and cp.offset == 0 and cp.anchor == null) {
+                    const hlen: usize = if (g.history) |h| h.len else 0;
+                    const total = hlen + g.rows;
+                    if (cp.cursor.line >= (if (total > 0) total - 1 else 0)) {
+                        sess.copy = null;
+                        s.sendSnapshot(sess) catch {};
+                        return;
+                    }
+                }
                 moveCopyCursor(cp, g, act == .copy_up);
                 s.sendSnapshot(sess) catch {};
             },
@@ -2032,11 +2171,25 @@ pub const Server = struct {
                         for (s.sessions.items) |sess| {
                             var attached: usize = 0;
                             for (s.clients.items) |ccl| { if (attachedTo(ccl, sess)) attached += 1; }
+                            const is_current = if (cl.session_name) |sn| std.mem.eql(u8, sn, sess.name) else false;
                             try out.appendSlice(s.alloc, sess.name);
-                            var tmp: [96]u8 = undefined;
-                            const line = std.fmt.bufPrint(&tmp, ": {d} windows (attached={d})\n", .{ sess.windows.items.len, attached }) catch "";
+                            var tmp: [160]u8 = undefined;
+                            const ws: []const u8 = if (sess.windows.items.len == 1) "window" else "windows";
+                            const line = if (attached > 1 and is_current)
+                                (std.fmt.bufPrint(&tmp, ": {d} {s} (attached:{d}, current) [{d}x{d}]\n", .{ sess.windows.items.len, ws, attached, sess.cols, sess.rows }) catch "")
+                            else if (attached > 1)
+                                (std.fmt.bufPrint(&tmp, ": {d} {s} (attached:{d}) [{d}x{d}]\n", .{ sess.windows.items.len, ws, attached, sess.cols, sess.rows }) catch "")
+                            else if (attached == 1 and is_current)
+                                (std.fmt.bufPrint(&tmp, ": {d} {s} (attached, current) [{d}x{d}]\n", .{ sess.windows.items.len, ws, sess.cols, sess.rows }) catch "")
+                            else if (attached == 1)
+                                (std.fmt.bufPrint(&tmp, ": {d} {s} (attached) [{d}x{d}]\n", .{ sess.windows.items.len, ws, sess.cols, sess.rows }) catch "")
+                            else if (is_current)
+                                (std.fmt.bufPrint(&tmp, ": {d} {s} (current) [{d}x{d}]\n", .{ sess.windows.items.len, ws, sess.cols, sess.rows }) catch "")
+                            else
+                                (std.fmt.bufPrint(&tmp, ": {d} {s} [{d}x{d}]\n", .{ sess.windows.items.len, ws, sess.cols, sess.rows }) catch "");
                             try out.appendSlice(s.alloc, line);
                         }
+                        if (out.items.len == 0) try out.appendSlice(s.alloc, "no sessions\n");
                         s.sendText(cl.fd, .result, out.items);
                         cl.close_after = true;
                     },
@@ -2046,10 +2199,12 @@ pub const Server = struct {
                         for (s.clients.items) |ccl| {
                             if (!ccl.attached) continue;
                             const sname = ccl.session_name orelse "(none)";
-                            var tmp: [128]u8 = undefined;
-                            const line = std.fmt.bufPrint(&tmp, "{s}: fd={d} size={d}x{d}{s}\n", .{ sname, ccl.fd, ccl.cols, ccl.rows, if (ccl.readonly) " (readonly)" else "" }) catch "";
+                            const is_current = ccl == cl;
+                            var tmp: [160]u8 = undefined;
+                            const line = std.fmt.bufPrint(&tmp, "{s}: fd={d} [{d}x{d}]{s}{s}\n", .{ sname, ccl.fd, ccl.cols, ccl.rows, if (ccl.readonly) " (readonly)" else "", if (is_current) " (current)" else "" }) catch "";
                             try out.appendSlice(s.alloc, line);
                         }
+                        if (out.items.len == 0) try out.appendSlice(s.alloc, "no clients\n");
                         s.sendText(cl.fd, .result, out.items);
                         cl.close_after = true;
                     },
@@ -2247,11 +2402,10 @@ pub const Server = struct {
                     .rename_window => {
                         const t = s.resolveTarget(h.name) orelse { s.sendText(cl.fd, .err, "no such target"); cl.close_after = true; return; };
                         const win = t.win orelse { s.sendText(cl.fd, .err, "no such window"); cl.close_after = true; return; };
-                        if (h.dir.len == 0) { s.sendText(cl.fd, .err, "missing name"); cl.close_after = true; return; }
                         const nn = s.alloc.dupe(u8, h.dir) catch { s.sendText(cl.fd, .err, "oom"); cl.close_after = true; return; };
                         if (win.name.len > 0) s.alloc.free(win.name);
                         win.name = nn;
-                        win.manual_name = true;
+                        win.manual_name = h.dir.len > 0;
                         s.sendSnapshot(t.sess) catch {};
                         s.sendText(cl.fd, .result, "ok");
                         cl.close_after = true;
@@ -2263,18 +2417,27 @@ pub const Server = struct {
                         for (t.sess.windows.items, 0..) |w, i| {
                             var pane_count: usize = 0;
                             var dead_count: usize = 0;
+                            var has_marked = false;
+                            var has_copy = false;
+                            var has_pipe = false;
                             for (s.panes.items) |p| {
                                 if (p.session == t.sess and p.window == w) {
                                     if (p.dead) dead_count += 1 else pane_count += 1;
+                                    if (t.sess.marked_pane) |mp| { if (mp == p.id) has_marked = true; }
+                                    if (t.sess.copy) |cp| { if (cp.pane == p.id) has_copy = true; }
+                                    if (p.pipe_fd >= 0) has_pipe = true;
                                 }
                             }
-                            var tmp: [256]u8 = undefined;
+                            const is_last = i == t.sess.last_win and t.sess.windows.items.len > 1 and i != t.sess.active_win;
+                            var tmp: [384]u8 = undefined;
+                            const ps: []const u8 = if (pane_count == 1) "pane" else "panes";
                             const line = if (dead_count > 0)
-                                (std.fmt.bufPrint(&tmp, "{d}: {s}{s}{s}{s}{s}{s}{s}{s}{s} ({d} panes, {d} dead)\n", .{ i, if (w.name.len > 0) w.name else "(unnamed)", if (i == t.sess.active_win) " (active)" else "", if (w.zoomed) " (zoomed)" else "", if (w.sync) " (sync)" else "", if (w.activity) " (activity)" else "", if (w.bell) " (bell)" else "", if (w.silence) " (silence)" else "", if (w.remain_on_exit != 0) " (remain)" else "", if (w.popup != null) " (popup)" else "", pane_count, dead_count }) catch "")
+                                (std.fmt.bufPrint(&tmp, "{d}: {s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s} ({d} {s}, {d} dead) [{d}x{d}]\n", .{ i, if (w.name.len > 0) w.name else "(unnamed)", if (i == t.sess.active_win) " (active)" else "", if (is_last) " (last)" else "", if (w.zoomed) " (zoomed)" else "", if (w.sync) " (sync)" else "", if (w.activity) " (activity)" else "", if (w.bell) " (bell)" else "", if (w.silence) " (silence)" else "", if (has_marked) " (marked)" else "", if (has_copy) " (copy)" else "", if (has_pipe) " (pipe)" else "", if (w.manual_name) " (named)" else "", if (w.remain_on_exit != 0) " (remain)" else "", if (w.popup != null) " (popup)" else "", pane_count, ps, dead_count, t.sess.cols, t.sess.rows }) catch "")
                             else
-                                (std.fmt.bufPrint(&tmp, "{d}: {s}{s}{s}{s}{s}{s}{s}{s}{s} ({d} panes)\n", .{ i, if (w.name.len > 0) w.name else "(unnamed)", if (i == t.sess.active_win) " (active)" else "", if (w.zoomed) " (zoomed)" else "", if (w.sync) " (sync)" else "", if (w.activity) " (activity)" else "", if (w.bell) " (bell)" else "", if (w.silence) " (silence)" else "", if (w.remain_on_exit != 0) " (remain)" else "", if (w.popup != null) " (popup)" else "", pane_count }) catch "");
+                                (std.fmt.bufPrint(&tmp, "{d}: {s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s} ({d} {s}) [{d}x{d}]\n", .{ i, if (w.name.len > 0) w.name else "(unnamed)", if (i == t.sess.active_win) " (active)" else "", if (is_last) " (last)" else "", if (w.zoomed) " (zoomed)" else "", if (w.sync) " (sync)" else "", if (w.activity) " (activity)" else "", if (w.bell) " (bell)" else "", if (w.silence) " (silence)" else "", if (has_marked) " (marked)" else "", if (has_copy) " (copy)" else "", if (has_pipe) " (pipe)" else "", if (w.manual_name) " (named)" else "", if (w.remain_on_exit != 0) " (remain)" else "", if (w.popup != null) " (popup)" else "", pane_count, ps, t.sess.cols, t.sess.rows }) catch "");
                             try out.appendSlice(s.alloc, line);
                         }
+                        if (out.items.len == 0) try out.appendSlice(s.alloc, "no windows\n");
                         s.sendText(cl.fd, .result, out.items);
                         cl.close_after = true;
                     },
@@ -2282,23 +2445,27 @@ pub const Server = struct {
                         const t = s.resolveTarget(if (h.name.len > 0) h.name else "default") orelse { s.sendText(cl.fd, .err, "no such session"); cl.close_after = true; return; };
                         var out = std.ArrayList(u8).empty;
                         defer out.deinit(s.alloc);
-                        const win = t.win orelse { s.sendText(cl.fd, .result, out.items); cl.close_after = true; return; };
+                        const win = t.win orelse { s.sendText(cl.fd, .result, "no panes\n"); cl.close_after = true; return; };
                         var win_idx: usize = 0;
                         for (t.sess.windows.items, 0..) |w, i| { if (w == win) { win_idx = i; break; } }
                         var idx: usize = 0;
                         for (s.panes.items) |p| {
                             if (p.session != t.sess or p.window != win) continue;
                             var tmp: [512]u8 = undefined;
-                            const title = p.grid.title;
+                            const title = if (p.grid.title.len > 0) p.grid.title else if (!p.dead and p.pid > 0) s.paneComm(p) else "";
                             const cwd = if (!p.dead and p.pid > 0) s.paneCwd(p) else "";
                             const marked = if (t.sess.marked_pane) |mp| mp == p.id else false;
                             const zoomed = win.zoomed and p.id == win.active_pane;
                             const in_copy = if (t.sess.copy) |cp| cp.pane == p.id else false;
-                            const line = std.fmt.bufPrint(&tmp, "{d}.{d}: pid={d} id={d} {d}x{d}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}\n", .{ win_idx, idx, p.pid, p.id, p.grid.cols, p.grid.rows, if (p.id == win.active_pane) " (active)" else "", if (p.dead) " (dead)" else "", if (zoomed) " (zoomed)" else "", if (marked) " (marked)" else "", if (in_copy) " (copy)" else "", if (p.pipe_fd >= 0) " (pipe)" else "", if (title.len > 0) " " else "", if (title.len > 0) title else "", if (cwd.len > 0) " " else "", if (cwd.len > 0) cwd else "" }) catch
-                                (std.fmt.bufPrint(&tmp, "{d}.{d}: pid={d} id={d} {d}x{d}{s}{s}{s}{s}{s}{s}\n", .{ win_idx, idx, p.pid, p.id, p.grid.cols, p.grid.rows, if (p.id == win.active_pane) " (active)" else "", if (p.dead) " (dead)" else "", if (zoomed) " (zoomed)" else "", if (marked) " (marked)" else "", if (in_copy) " (copy)" else "", if (p.pipe_fd >= 0) " (pipe)" else "" }) catch "");
+                            const is_last = win.last_pane != 0 and p.id == win.last_pane and p.id != win.active_pane;
+                            const dead_s: []const u8 = if (p.dead and p.grid.title.len > 0) p.grid.title else "dead";
+                            const show_title = title.len > 0 and !(p.dead and p.grid.title.len > 0);
+                            const line = std.fmt.bufPrint(&tmp, "{d}.{d}: pid={d} id={d} [{d}x{d}]{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}\n", .{ win_idx, idx, p.pid, p.id, p.grid.cols, p.grid.rows, if (p.id == win.active_pane) " (active)" else "", if (is_last) " (last)" else "", if (p.dead) " (" else "", if (p.dead) dead_s else "", if (p.dead) ")" else "", if (zoomed) " (zoomed)" else "", if (marked) " (marked)" else "", if (in_copy) " (copy)" else "", if (win.sync) " (sync)" else "", if (p.pipe_fd >= 0) " (pipe)" else "", if (show_title) " " else "", if (show_title) title else "", if (cwd.len > 0) " " else "", if (cwd.len > 0) cwd else "" }) catch
+                                (std.fmt.bufPrint(&tmp, "{d}.{d}: pid={d} id={d} [{d}x{d}]{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}\n", .{ win_idx, idx, p.pid, p.id, p.grid.cols, p.grid.rows, if (p.id == win.active_pane) " (active)" else "", if (is_last) " (last)" else "", if (p.dead) " (" else "", if (p.dead) dead_s else "", if (p.dead) ")" else "", if (zoomed) " (zoomed)" else "", if (marked) " (marked)" else "", if (in_copy) " (copy)" else "", if (win.sync) " (sync)" else "", if (p.pipe_fd >= 0) " (pipe)" else "" }) catch "");
                             try out.appendSlice(s.alloc, line);
                             idx += 1;
                         }
+                        if (out.items.len == 0) try out.appendSlice(s.alloc, "no panes\n");
                         s.sendText(cl.fd, .result, out.items);
                         cl.close_after = true;
                     },
@@ -3028,6 +3195,7 @@ pub const Server = struct {
     }
 
     pub fn runSocket(s: *Server, sock_path: []const u8) !void {
+        s.sock_path = sock_path;
         // ignore SIGPIPE (Linux sends use MSG_NOSIGNAL too); SIGCHLD/SIGWINCH
         // wake the poll loop through a self-pipe (portable, no signalfd).
         pty.ignoreSigpipe();
