@@ -735,7 +735,6 @@ fn runSelf(alloc: std.mem.Allocator, io: std.Io, argv: []const []const u8) void 
 }
 
 fn execCommandLine(alloc: std.mem.Allocator, cl: *Client, io: std.Io, fd: i32, sock_path: []const u8, line: []const u8) !ExecResult {
-    _ = sock_path;
     // trim
     var s = line;
     while (s.len > 0 and s[0] == ' ') s = s[1..];
@@ -753,39 +752,217 @@ fn execCommandLine(alloc: std.mem.Allocator, cl: *Client, io: std.Io, fd: i32, s
         while (i < s.len and s[i] != ' ') i += 1;
         try toks.append(alloc, s[start..i]);
     }
-    const t = toks.items;
+    var t = toks.items;
     if (t.len == 0) return .none;
+    if (t[0].len > 1 and t[0][0] == ':') t[0] = t[0][1..];
 
-    if (std.mem.eql(u8, t[0], "detach") or std.mem.eql(u8, t[0], "d")) return .detach;
-    if (std.mem.eql(u8, t[0], "next")) { const one = [_]u8{@intFromEnum(protocol.Action.next_window)}; sendFrame(alloc, fd, .action, &one) catch {}; return .none; }
-    if (std.mem.eql(u8, t[0], "prev") or std.mem.eql(u8, t[0], "previous")) { const one = [_]u8{@intFromEnum(protocol.Action.prev_window)}; sendFrame(alloc, fd, .action, &one) catch {}; return .none; }
-    if (std.mem.eql(u8, t[0], "last")) { const one = [_]u8{@intFromEnum(protocol.Action.last_window)}; sendFrame(alloc, fd, .action, &one) catch {}; return .none; }
-    if (std.mem.eql(u8, t[0], "new-window") or std.mem.eql(u8, t[0], "neww")) { const one = [_]u8{@intFromEnum(protocol.Action.new_window)}; sendFrame(alloc, fd, .action, &one) catch {}; return .none; }
-    if (std.mem.eql(u8, t[0], "kill-window") or std.mem.eql(u8, t[0], "killw")) { const one = [_]u8{@intFromEnum(protocol.Action.kill_window)}; sendFrame(alloc, fd, .action, &one) catch {}; return .none; }
-    if (std.mem.eql(u8, t[0], "kill-pane") or std.mem.eql(u8, t[0], "killp")) { const one = [_]u8{@intFromEnum(protocol.Action.kill_pane)}; sendFrame(alloc, fd, .action, &one) catch {}; return .none; }
-    if (std.mem.eql(u8, t[0], "zoom")) { const one = [_]u8{@intFromEnum(protocol.Action.zoom_toggle)}; sendFrame(alloc, fd, .action, &one) catch {}; return .none; }
-    if (std.mem.eql(u8, t[0], "sync")) { const one = [_]u8{@intFromEnum(protocol.Action.toggle_sync)}; sendFrame(alloc, fd, .action, &one) catch {}; return .none; }
-    if (std.mem.eql(u8, t[0], "split") or std.mem.eql(u8, t[0], "vsplit") or std.mem.eql(u8, t[0], "hsplit")) {
-        var horizontal = std.mem.eql(u8, t[0], "hsplit");
-        for (t[1..]) |a| {
-            if (std.mem.eql(u8, a, "-h")) horizontal = true
-            else if (std.mem.eql(u8, a, "-v")) horizontal = false;
+    if (std.mem.eql(u8, t[0], "detach") or std.mem.eql(u8, t[0], "detach-client") or std.mem.eql(u8, t[0], "det") or std.mem.eql(u8, t[0], "d") or std.mem.eql(u8, t[0], "quit")) return .detach;
+    if (std.mem.eql(u8, t[0], "next") or std.mem.eql(u8, t[0], "next-window") or std.mem.eql(u8, t[0], "nextw")) { const one = [_]u8{@intFromEnum(protocol.Action.next_window)}; sendFrame(alloc, fd, .action, &one) catch {}; return .none; }
+    if (std.mem.eql(u8, t[0], "prev") or std.mem.eql(u8, t[0], "previous") or std.mem.eql(u8, t[0], "previous-window") or std.mem.eql(u8, t[0], "prev-window") or std.mem.eql(u8, t[0], "prevw")) { const one = [_]u8{@intFromEnum(protocol.Action.prev_window)}; sendFrame(alloc, fd, .action, &one) catch {}; return .none; }
+    if (std.mem.eql(u8, t[0], "last") or std.mem.eql(u8, t[0], "last-window") or std.mem.eql(u8, t[0], "lastw")) { const one = [_]u8{@intFromEnum(protocol.Action.last_window)}; sendFrame(alloc, fd, .action, &one) catch {}; return .none; }
+    if (std.mem.eql(u8, t[0], "new-window") or std.mem.eql(u8, t[0], "neww")) {
+        var name: ?[]const u8 = null;
+        var cwd: ?[]const u8 = null;
+        var ni: usize = 1;
+        while (ni < t.len) : (ni += 1) {
+            if (std.mem.eql(u8, t[ni], "-n") and ni + 1 < t.len) { name = t[ni + 1]; ni += 1; continue; }
+            if (std.mem.eql(u8, t[ni], "-c") and ni + 1 < t.len) { cwd = t[ni + 1]; ni += 1; continue; }
+            if (t[ni].len > 0 and t[ni][0] != '-' and name == null) { name = t[ni]; }
         }
-        const one = [_]u8{@intFromEnum(if (horizontal) protocol.Action.split_horizontal else protocol.Action.split_vertical)};
+        if (name != null or cwd != null) {
+            if (cl.sess_name) |sn| {
+                var argv = std.ArrayList([]const u8).empty;
+                defer argv.deinit(alloc);
+                argv.appendSlice(alloc, &.{ "-S", sock_path, "window", "new", "-t", sn }) catch return .none;
+                if (name) |n| argv.appendSlice(alloc, &.{ "-n", n }) catch return .none;
+                if (cwd) |cw| argv.appendSlice(alloc, &.{ "-c", cw }) catch return .none;
+                runSelf(alloc, io, argv.items);
+                return .none;
+            }
+        }
+        const one = [_]u8{@intFromEnum(protocol.Action.new_window)}; sendFrame(alloc, fd, .action, &one) catch {}; return .none;
+    }
+    if (std.mem.eql(u8, t[0], "select-window") or std.mem.eql(u8, t[0], "selectw")) {
+        if (t.len >= 2 and (std.mem.eql(u8, t[1], "-l") or std.mem.eql(u8, t[1], "last"))) {
+            const one = [_]u8{@intFromEnum(protocol.Action.last_window)}; sendFrame(alloc, fd, .action, &one) catch {};
+        } else if (t.len >= 2 and (std.mem.eql(u8, t[1], "-n") or std.mem.eql(u8, t[1], "next"))) {
+            const one = [_]u8{@intFromEnum(protocol.Action.next_window)}; sendFrame(alloc, fd, .action, &one) catch {};
+        } else if (t.len >= 2 and (std.mem.eql(u8, t[1], "-p") or std.mem.eql(u8, t[1], "prev") or std.mem.eql(u8, t[1], "previous"))) {
+            const one = [_]u8{@intFromEnum(protocol.Action.prev_window)}; sendFrame(alloc, fd, .action, &one) catch {};
+        } else if (t.len >= 2) {
+            const idx = std.fmt.parseInt(u16, t[1], 10) catch return .none;
+            var p: [3]u8 = undefined;
+            p[0] = @intFromEnum(protocol.Action.select_window);
+            std.mem.writeInt(u16, p[1..3], idx, .little);
+            sendFrame(alloc, fd, .action, &p) catch {};
+        }
+        return .none;
+    }
+    if (std.mem.eql(u8, t[0], "swap-window") or std.mem.eql(u8, t[0], "swapw")) {
+        if (t.len >= 3) {
+            const a = std.fmt.parseInt(u16, t[1], 10) catch return .none;
+            const b = std.fmt.parseInt(u16, t[2], 10) catch return .none;
+            var p: [5]u8 = undefined;
+            p[0] = @intFromEnum(protocol.Action.swap_window);
+            std.mem.writeInt(u16, p[1..3], a, .little);
+            std.mem.writeInt(u16, p[3..5], b, .little);
+            sendFrame(alloc, fd, .action, &p) catch {};
+        } else if (t.len >= 2) {
+            const idx = std.fmt.parseInt(u16, t[1], 10) catch return .none;
+            var p: [3]u8 = undefined;
+            p[0] = @intFromEnum(protocol.Action.swap_window);
+            std.mem.writeInt(u16, p[1..3], idx, .little);
+            sendFrame(alloc, fd, .action, &p) catch {};
+        }
+        return .none;
+    }
+    if (std.mem.eql(u8, t[0], "move-window") or std.mem.eql(u8, t[0], "movew")) {
+        var target: ?[]const u8 = null;
+        if (t.len >= 3 and std.mem.eql(u8, t[1], "-t")) target = t[2] else if (t.len >= 2 and !std.mem.eql(u8, t[1], "-t")) target = t[1];
+        if (target) |tn| {
+            if (cl.sess_name) |sn| {
+                const argv = [_][]const u8{ "-S", sock_path, "window", "move", tn, sn };
+                runSelf(alloc, io, &argv);
+            }
+        }
+        return .none;
+    }
+    if (std.mem.eql(u8, t[0], "select-pane") or std.mem.eql(u8, t[0], "selectp")) {
+        if (t.len >= 2 and (std.mem.eql(u8, t[1], "-l") or std.mem.eql(u8, t[1], "last"))) {
+            const one = [_]u8{@intFromEnum(protocol.Action.last_pane)}; sendFrame(alloc, fd, .action, &one) catch {};
+        } else if (t.len >= 2) {
+            if (parsePaneId(t[1])) |pid| {
+                var p: [5]u8 = undefined;
+                p[0] = @intFromEnum(protocol.Action.select_pane);
+                std.mem.writeInt(u32, p[1..5], pid, .little);
+                sendFrame(alloc, fd, .action, &p) catch {};
+            }
+        }
+        return .none;
+    }
+    if (std.mem.eql(u8, t[0], "kill-window") or std.mem.eql(u8, t[0], "killw") or std.mem.eql(u8, t[0], "close-window")) { const one = [_]u8{@intFromEnum(protocol.Action.kill_window)}; sendFrame(alloc, fd, .action, &one) catch {}; return .none; }
+    if (std.mem.eql(u8, t[0], "kill-pane") or std.mem.eql(u8, t[0], "killp") or std.mem.eql(u8, t[0], "close-pane")) { const one = [_]u8{@intFromEnum(protocol.Action.kill_pane)}; sendFrame(alloc, fd, .action, &one) catch {}; return .none; }
+    if (std.mem.eql(u8, t[0], "kill-session") or std.mem.eql(u8, t[0], "kill-ses")) {
+        const target = if (t.len >= 2) t[1] else (cl.sess_name orelse return .none);
+        const argv = [_][]const u8{ "-S", sock_path, "session", "kill", target };
+        runSelf(alloc, io, &argv);
+        return .none;
+    }
+    if (std.mem.eql(u8, t[0], "respawn-pane") or std.mem.eql(u8, t[0], "respawnp") or std.mem.eql(u8, t[0], "respawn")) { const one = [_]u8{@intFromEnum(protocol.Action.respawn_pane)}; sendFrame(alloc, fd, .action, &one) catch {}; return .none; }
+    if (std.mem.eql(u8, t[0], "respawn-window") or std.mem.eql(u8, t[0], "respawnw")) { const one = [_]u8{@intFromEnum(protocol.Action.respawn_window)}; sendFrame(alloc, fd, .action, &one) catch {}; return .none; }
+    if (std.mem.eql(u8, t[0], "zoom") or std.mem.eql(u8, t[0], "zoom-pane") or std.mem.eql(u8, t[0], "toggle-zoom") or std.mem.eql(u8, t[0], "resizez")) { const one = [_]u8{@intFromEnum(protocol.Action.zoom_toggle)}; sendFrame(alloc, fd, .action, &one) catch {}; return .none; }
+    if (std.mem.eql(u8, t[0], "sync") or std.mem.eql(u8, t[0], "sync-panes") or std.mem.eql(u8, t[0], "synchronize-panes")) { const one = [_]u8{@intFromEnum(protocol.Action.toggle_sync)}; sendFrame(alloc, fd, .action, &one) catch {}; return .none; }
+    if (std.mem.eql(u8, t[0], "clear") or std.mem.eql(u8, t[0], "clear-history") or std.mem.eql(u8, t[0], "clearhist") or std.mem.eql(u8, t[0], "clear-pane")) { const one = [_]u8{@intFromEnum(protocol.Action.clear_history)}; sendFrame(alloc, fd, .action, &one) catch {}; return .none; }
+    if (std.mem.eql(u8, t[0], "paste-buffer") or std.mem.eql(u8, t[0], "pasteb") or std.mem.eql(u8, t[0], "paste")) { const one = [_]u8{@intFromEnum(protocol.Action.paste_buffer)}; sendFrame(alloc, fd, .action, &one) catch {}; return .none; }
+    if (std.mem.eql(u8, t[0], "last-pane") or std.mem.eql(u8, t[0], "lastp")) { const one = [_]u8{@intFromEnum(protocol.Action.last_pane)}; sendFrame(alloc, fd, .action, &one) catch {}; return .none; }
+    if (std.mem.eql(u8, t[0], "swap-pane") or std.mem.eql(u8, t[0], "swapp")) {
+        var up = false;
+        if (t.len >= 2) up = std.mem.eql(u8, t[1], "-U") or std.mem.eql(u8, t[1], "up");
+        const one = [_]u8{@intFromEnum(if (up) protocol.Action.swap_pane_up else protocol.Action.swap_pane_down)};
         sendFrame(alloc, fd, .action, &one) catch {};
         return .none;
     }
+    if (std.mem.eql(u8, t[0], "break-pane") or std.mem.eql(u8, t[0], "breakp")) { const one = [_]u8{@intFromEnum(protocol.Action.break_pane)}; sendFrame(alloc, fd, .action, &one) catch {}; return .none; }
+    if (std.mem.eql(u8, t[0], "rotate-window") or std.mem.eql(u8, t[0], "rotate") or std.mem.eql(u8, t[0], "rotatew")) { const one = [_]u8{@intFromEnum(protocol.Action.rotate_panes)}; sendFrame(alloc, fd, .action, &one) catch {}; return .none; }
+    if (std.mem.eql(u8, t[0], "next-layout") or std.mem.eql(u8, t[0], "layout-next")) { const one = [_]u8{@intFromEnum(protocol.Action.layout_next)}; sendFrame(alloc, fd, .action, &one) catch {}; return .none; }
+    if (std.mem.eql(u8, t[0], "select-layout") or std.mem.eql(u8, t[0], "layout")) {
+        if (t.len >= 2 and (std.mem.eql(u8, t[1], "-n") or std.mem.eql(u8, t[1], "next"))) {
+            const one = [_]u8{@intFromEnum(protocol.Action.layout_next)};
+            sendFrame(alloc, fd, .action, &one) catch {};
+            return .none;
+        }
+        const name = if (t.len >= 2) t[1] else "tiled";
+        var p = std.ArrayList(u8).empty;
+        defer p.deinit(alloc);
+        p.append(alloc, @intFromEnum(protocol.Action.select_layout)) catch return .none;
+        p.appendSlice(alloc, name) catch return .none;
+        sendFrame(alloc, fd, .action, p.items) catch {};
+        return .none;
+    }
+    if (std.mem.eql(u8, t[0], "source-file") or std.mem.eql(u8, t[0], "source")) {
+        if (t.len >= 2) {
+            const name_start = t[1].ptr - s.ptr;
+            const path = s[name_start..];
+            const argv = [_][]const u8{ "config", "source-file", path };
+            runSelf(alloc, io, &argv);
+        }
+        return .none;
+    }
+    if (std.mem.eql(u8, t[0], "resize-pane") or std.mem.eql(u8, t[0], "resizep")) {
+        var dir: u8 = 3;
+        var pct: u8 = 10;
+        var ri: usize = 1;
+        while (ri < t.len) : (ri += 1) {
+            const a = t[ri];
+            if (std.mem.eql(u8, a, "-Z")) {
+                const one = [_]u8{@intFromEnum(protocol.Action.zoom_toggle)};
+                sendFrame(alloc, fd, .action, &one) catch {};
+                return .none;
+            } else if (std.mem.eql(u8, a, "-L") or std.mem.eql(u8, a, "left")) dir = 0
+            else if (std.mem.eql(u8, a, "-D") or std.mem.eql(u8, a, "down")) dir = 1
+            else if (std.mem.eql(u8, a, "-U") or std.mem.eql(u8, a, "up")) dir = 2
+            else if (std.mem.eql(u8, a, "-R") or std.mem.eql(u8, a, "right")) dir = 3
+            else {
+                var sv = a;
+                if (sv.len > 0 and sv[sv.len - 1] == '%') sv = sv[0 .. sv.len - 1];
+                pct = std.fmt.parseInt(u8, sv, 10) catch pct;
+            }
+        }
+        var p: [3]u8 = undefined;
+        p[0] = @intFromEnum(protocol.Action.resize_pane);
+        p[1] = dir;
+        p[2] = pct;
+        sendFrame(alloc, fd, .action, &p) catch {};
+        return .none;
+    }
+    if (std.mem.eql(u8, t[0], "split") or std.mem.eql(u8, t[0], "split-window") or std.mem.eql(u8, t[0], "splitw") or std.mem.eql(u8, t[0], "split-pane") or std.mem.eql(u8, t[0], "splitp") or std.mem.eql(u8, t[0], "vsplit") or std.mem.eql(u8, t[0], "hsplit")) {
+        var horizontal = std.mem.eql(u8, t[0], "hsplit");
+        var cwd: ?[]const u8 = null;
+        var si: usize = 1;
+        while (si < t.len) : (si += 1) {
+            const a = t[si];
+            if (std.mem.eql(u8, a, "-h")) { horizontal = true; continue; }
+            if (std.mem.eql(u8, a, "-v")) { horizontal = false; continue; }
+            if (std.mem.eql(u8, a, "-c") and si + 1 < t.len) { cwd = t[si + 1]; si += 1; continue; }
+        }
+        const act: protocol.Action = if (horizontal) .split_horizontal else .split_vertical;
+        if (cwd) |cw| {
+            var p = std.ArrayList(u8).empty;
+            defer p.deinit(alloc);
+            p.append(alloc, @intFromEnum(act)) catch return .none;
+            p.append(alloc, 0) catch return .none; // flags
+            p.appendSlice(alloc, cw) catch return .none;
+            sendFrame(alloc, fd, .action, p.items) catch {};
+        } else {
+            const one = [_]u8{@intFromEnum(act)};
+            sendFrame(alloc, fd, .action, &one) catch {};
+        }
+        return .none;
+    }
 
-    if (std.mem.eql(u8, t[0], "rename") or std.mem.eql(u8, t[0], "rename-window")) {
+    if (std.mem.eql(u8, t[0], "rename") or std.mem.eql(u8, t[0], "rename-window") or std.mem.eql(u8, t[0], "renamew")) {
+        const name = if (t.len >= 2) blk: {
+            const name_start = t[1].ptr - s.ptr;
+            break :blk s[name_start..];
+        } else "";
+        var p = std.ArrayList(u8).empty;
+        defer p.deinit(alloc);
+        try p.append(alloc, @intFromEnum(protocol.Action.rename_window));
+        var b2: [2]u8 = undefined;
+        std.mem.writeInt(u16, &b2, cl.win, .little);
+        try p.appendSlice(alloc, &b2);
+        try p.appendSlice(alloc, name);
+        sendFrame(alloc, fd, .action, p.items) catch {};
+        return .none;
+    }
+
+    if (std.mem.eql(u8, t[0], "rename-session")) {
         if (t.len >= 2) {
             const name_start = t[1].ptr - s.ptr;
             const name = s[name_start..];
             var p = std.ArrayList(u8).empty;
             defer p.deinit(alloc);
-            try p.append(alloc, @intFromEnum(protocol.Action.rename_window));
-            var b2: [2]u8 = undefined;
-            std.mem.writeInt(u16, &b2, cl.win, .little);
-            try p.appendSlice(alloc, &b2);
+            try p.append(alloc, @intFromEnum(protocol.Action.rename_session));
             try p.appendSlice(alloc, name);
             sendFrame(alloc, fd, .action, p.items) catch {};
         }
@@ -2467,7 +2644,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                             cl.last_command.clearRetainingCapacity();
                             cl.last_command.appendSlice(alloc, line) catch {};
                             cl.command_mode = false;
-                            if (std.mem.eql(u8, line, "refresh") or std.mem.eql(u8, line, "redraw")) {
+                            if (std.mem.eql(u8, line, "refresh") or std.mem.eql(u8, line, "redraw") or std.mem.eql(u8, line, "refresh-client")) {
                                 cl.drawAll() catch {};
                                 continue;
                             }
@@ -2475,6 +2652,16 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                                 try actions.append(alloc, @intFromEnum(protocol.Action.copy_mode));
                                 cl.copy_mode = true;
                                 cl.copy_input = .{};
+                                cl.drawAll() catch {};
+                                continue;
+                            }
+                            if (std.mem.eql(u8, line, "display-panes") or std.mem.eql(u8, line, "displayp") or std.mem.eql(u8, line, "choose-pane") or std.mem.eql(u8, line, "list-panes") or std.mem.eql(u8, line, "lsp")) {
+                                cl.pane_pick_mode = true;
+                                cl.drawAll() catch {};
+                                continue;
+                            }
+                            if (std.mem.eql(u8, line, "choose-session") or std.mem.eql(u8, line, "choose-tree") or std.mem.eql(u8, line, "sessions") or std.mem.eql(u8, line, "list-sessions") or std.mem.eql(u8, line, "ls")) {
+                                cl.openSessionMenu(sock_path, 1, cl.rows) catch {};
                                 cl.drawAll() catch {};
                                 continue;
                             }
