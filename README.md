@@ -141,7 +141,7 @@ Prefix key: `Ctrl-A` (configurable with `prefix=C-<letter>`).
 | `prefix H/J/K/L` | resize pane left/down/up/right |
 | `prefix c` | new window |
 | `prefix n` / `prefix p` | next / previous window |
-| `prefix ,` | rename window |
+| `prefix ,` | rename window (prompt; Ctrl-u clears) |
 | `prefix s` | session selector |
 | `prefix x` | kill pane |
 | `prefix &` | kill window |
@@ -152,11 +152,11 @@ Prefix key: `Ctrl-A` (configurable with `prefix=C-<letter>`).
 | `prefix o` | rotate panes |
 | `prefix {` / `prefix }` | swap pane up/down |
 | `prefix ;` | last pane |
-| `prefix q` | display pane numbers (press id to select) |
+| `prefix q` | display pane numbers overlay (press id to select) |
 | `prefix [` | enter copy mode (scrollback; `q`/Esc exits) |
 | `prefix ]` | paste last yanked buffer into active pane |
-| `prefix /` | search (prompt; Enter finds, `/`/`?` or `n`/`N` next/prev in copy mode) |
-| `prefix :` | command mode (run a climux command without the `climux` prefix) |
+| `prefix /` | search prompt (Enter finds; Ctrl-u clears; in copy mode `/`/`?` or `n`/`N` next/prev) |
+| `prefix :` | command mode (run climux command without `climux` prefix; prefilled with last; Ctrl-u clears) |
 | `prefix Ctrl-A` | send a literal `Ctrl-A` to the pane |
 
 Any key after the prefix not listed above is forwarded to the pane as-is.
@@ -191,7 +191,7 @@ While scrolled back the view stays anchored as new output arrives; at the
 bottom (offset 0) live output follows again. `y` with no selection just exits.
 Yank sends OSC 52 to the outer terminal and also pipes the text to
 `xclip`, `xsel`, `wl-copy` or `pbcopy` when one is available. `prefix ]` pastes the last yank buffer.
-Search: `prefix /` opens a prompt; Enter selects a match; in copy mode `n`/`N` repeat next/prev. Literal, case-insensitive, no wrap. While a search is active the status shows scroll offset and match count (`[copy +N Mm]`) and the search prompt shows `[N matches]` / `[no matches]`.
+Search: `prefix /` opens a prompt (prefilled with last query); Enter selects a match; in copy mode `/`/`?` also reopens the prompt prefilled. `n`/`N` repeat next/prev. Literal, case-insensitive, no wrap. While a search is active the status shows scroll offset, query, and match count (`[copy +N /foo 2m]`); otherwise it shows cursor row:col. The search prompt shows `[N matches]` / `[no matches]`.
 
 ### Command mode
 
@@ -217,7 +217,7 @@ window tab to activate it; middle-press a window tab to close it; right-press a
 window tab for a Rename/Close menu (Rename opens a status-row prompt); right-click
 empty status opens the main menu; mouse wheel on status switches windows; middle-click
 empty status or left-press `+` creates a window. Status-left/right are configurable
-(`status-left`/`status-right`, tokens `#S/#W/#I/#P/#H/#F/##`); right side defaults to the active pane's cwd, and `status-interval` controls periodic refresh. Tabs show `index:name` plus state markers (`!` bell, `#` activity, `~` silence, `Z` zoomed, `S` sync, `R` remain, `X` remain-failed); status shows a mode indicator (`[copy]`/`[copy +N]` with scroll offset, adds match count while search active/`[RO]`/`[zoom]`/`[mouse]`). Pane borders show pane id/title on the border gap (`*` = active, `Z` = zoomed; `pane-border-status` top/bottom/off), and floating popup panes render as an overlay (position/size/border configurable via `window popup`).
+(`status-left`/`status-right`, tokens `#S/#W/#I/#P/#H/#F/##`); right side defaults to the active pane's cwd, and `status-interval` controls periodic refresh. Tabs show `index:name` plus state markers (`!` bell, `#` activity, `~` silence, `Z` zoomed, `S` sync, `R` remain, `X` remain-failed); status shows a mode indicator (`[copy]`/`[copy +N]` with scroll offset, `SEL` when selecting, adds match count while search active/`[RO]`/`[zoom]`/`[sync]`/`[mouse]`). Pane borders show pane id/title on the border gap (`*` = active, `Z` = zoomed, `C` = copy mode; `pane-border-status` top/bottom/off), and floating popup panes render as an overlay (position/size/border configurable via `window popup`).
 
 ## Pane shell
 
