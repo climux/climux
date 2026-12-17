@@ -157,6 +157,7 @@ Prefix key: `Ctrl-A` (configurable with `prefix=C-<letter>`).
 | `prefix ]` | paste last yanked buffer into active pane (bracketed when pane requests it) |
 | `prefix /` | search prompt (Enter finds; Ctrl-u clears, Ctrl-w deletes word, Ctrl-n clears, Ctrl-l redraws, Ctrl-d cancels when empty; in copy mode `/`/`?` or `n`/`N` next/prev) |
 | `prefix :` | command mode (run climux command without `climux` prefix; leading `:` ignored; prefilled with last; Ctrl-u clears, Ctrl-w deletes word, Ctrl-p recalls last, Ctrl-n clears, Ctrl-l redraws; empty Enter/Ctrl-d cancels; `detach`/`d`/`detach-client`/`det`/`quit` detaches, `refresh`/`redraw`/`refresh-client` redraws, `copy`/`copy-mode` enters copy mode, `display-panes`/`choose-pane`/`list-panes`/`lsp` shows pane picker, `choose-session`/`sessions`/`list-sessions` opens session menu, `rename/renamew [NAME]` renames window (empty resets auto-name), `rename-session NAME` renames session, `new-window`/`neww [-n NAME] [-c DIR]` creates window, `split`/`split-window`/`split-pane`/`vsplit`/`hsplit [-h|-v] [-c DIR]` splits pane, `kill-window`/`killw`/`close-window` closes window, `kill-pane`/`killp`/`close-pane` closes pane, `kill-session`/`kill-ses [NAME]` kills session, `respawn`/`respawn-pane` respawns pane, `respawn-window`/`respawnw` respawns window, `zoom`/`zoom-pane`/`toggle-zoom` toggles zoom, `sync`/`sync-panes` toggles pane sync, `clear`/`clear-history`/`clear-pane` clears pane history, `paste-buffer` pastes buffer, `last-pane` switches pane, `swap-pane [-U|-D]` swaps pane, `break-pane` breaks pane, `rotate` rotates panes, `next-layout`/`layout-next`/`select-layout`/`layout [-n|NAME]` changes layout, `source-file PATH` loads config, `resize-pane -L/-R/-U/-D/-Z N` resizes pane (or toggles zoom), `next-window`/`nextw`/`previous-window`/`prev-window`/`prevw`/`last-window` (`next`/`prev`/`last`/`lastw`) switches window, `select-window`/`selectw N/-l/-n/-p`, `swap-window N [M]` swaps windows, `move-window [-t] SESSION` moves window, `select-pane`/`selectp ID/-l`, `window select N` / `pane select ID` selects) |
+| `Tab` (in command mode) | complete the command name; press again to cycle matches |
 | `prefix Ctrl-L` | refresh/redraw screen |
 | `prefix Ctrl-A` | send a literal `Ctrl-A` to the pane |
 
@@ -198,7 +199,9 @@ Search: `prefix /` opens a prompt (prefilled with last query); Enter selects a m
 ### Command mode
 
 `prefix :` opens a `:` prompt on the status row. Type a climux command without
-the leading `climux` and press Enter; Esc cancels.
+the leading `climux` and press Enter; Esc cancels. `Tab` completes the command
+name case-insensitively from the built-in climux command list; pressing it
+again cycles through the matches (e.g. `win<Tab>` → `window ` → `window close `).
 
 Examples: `window close|rename|move|swap|sync|remain|last|respawn|monitor|rotate|layoutnew|id|name|list` (list shows window flags incl. last/copy/named and size),
 `pane respawn|mark|swap|swap-marked|break|rotate|resize|zoom|clear|last|select|id|title|path|pid|split|copy-mode|copy-exit|paste|search-next|search-prev` (`pane list` shows command/title/cwd/size/flags incl. active/last/copy/sync/dead-status),
