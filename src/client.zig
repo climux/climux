@@ -2696,10 +2696,6 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                             cl.command_query.appendSlice(alloc, cl.last_command.items) catch {};
                             cl.drawAll() catch {};
                         },
-                        's' => {
-                            cl.openSessionMenu(sock_path, 1, cl.rows) catch {};
-                            cl.drawAll() catch {};
-                        },
                         else => try fwd.append(alloc, byte),
                     }
                 } else if (cl.root_binds[byte]) |ba| {
