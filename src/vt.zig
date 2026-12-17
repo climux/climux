@@ -119,6 +119,83 @@ pub const History = struct {
         h.cols = nc;
         h.head = 0;
     }
+    fn histW16(b: *std.ArrayList(u8), a: std.mem.Allocator, v: u16) !void {
+        var t: [2]u8 = undefined;
+        std.mem.writeInt(u16, &t, v, .little);
+        try b.appendSlice(a, &t);
+    }
+
+    fn histW32(b: *std.ArrayList(u8), a: std.mem.Allocator, v: u32) !void {
+        var t: [4]u8 = undefined;
+        std.mem.writeInt(u32, &t, v, .little);
+        try b.appendSlice(a, &t);
+    }
+
+    /// Encode retained history lines for persistence:
+    /// `[u32 len][u16 cols][len*cols cells]`; each cell is
+    /// `[u32 cp][u16 fg][u16 bg][u16 ul][u8 attrs][u16 link]`.
+    pub fn encode(h: *History) ![]u8 {
+        var b = std.ArrayList(u8).empty;
+        defer b.deinit(h.alloc);
+        try histW32(&b, h.alloc, @intCast(h.len));
+        try histW16(&b, h.alloc, @intCast(h.cols));
+        for (0..h.len) |i| {
+            const ln = h.line(i);
+            for (ln) |cell| {
+                try histW32(&b, h.alloc, @intCast(cell.cp));
+                try histW16(&b, h.alloc, cell.fg);
+                try histW16(&b, h.alloc, cell.bg);
+                try histW16(&b, h.alloc, cell.ul);
+                try b.appendSlice(h.alloc, &[_]u8{cell.attrs});
+                try histW16(&b, h.alloc, cell.link);
+            }
+        }
+        return b.toOwnedSlice(h.alloc);
+    }
+
+    /// Decode bytes produced by `History.encode`.
+    pub fn decode(alloc: std.mem.Allocator, bytes: []const u8) !History {
+        if (bytes.len < 6) return error.BadHistory;
+        const len = std.mem.readInt(u32, bytes[0..4], .little);
+        const cols = std.mem.readInt(u16, bytes[4..6], .little);
+        if (cols == 0) return error.BadHistory;
+        if (len > history_cap) return error.BadHistory;
+        const need = 6 + len * cols * 13;
+        if (bytes.len < need) return error.BadHistory;
+        var h = try History.init(alloc, history_cap, cols);
+        var pos: usize = 6;
+        for (0..len) |_| {
+            const ln = try alloc.alloc(Cell, cols);
+            var bad = false;
+            for (0..cols) |x| {
+                if (pos + 13 > need) {
+                    bad = true;
+                    break;
+                }
+                const cp = std.mem.readInt(u32, bytes[pos..][0..4], .little);
+                pos += 4;
+                const fg = std.mem.readInt(u16, bytes[pos..][0..2], .little);
+                pos += 2;
+                const bg = std.mem.readInt(u16, bytes[pos..][0..2], .little);
+                pos += 2;
+                const ul = std.mem.readInt(u16, bytes[pos..][0..2], .little);
+                pos += 2;
+                const attrs = bytes[pos];
+                pos += 1;
+                const link = std.mem.readInt(u16, bytes[pos..][0..2], .little);
+                pos += 2;
+                ln[x] = .{ .cp = @intCast(cp), .fg = fg, .bg = bg, .ul = ul, .attrs = attrs, .link = link };
+            }
+            if (bad) {
+                alloc.free(ln);
+                return error.BadHistory;
+            }
+            h.push(ln);
+            alloc.free(ln);
+        }
+        if (pos != need) return error.BadHistory;
+        return h;
+    }
 };
 
 fn rgbTo256(r: u8, g: u8, b: u8) u16 {
@@ -219,6 +296,13 @@ pub const Grid = struct {
     pub fn enableHistory(g: *Grid) !void {
         if (g.history != null) return;
         g.history = try History.init(g.alloc, history_cap, g.cols);
+    }
+
+    /// Free the scrollback ring (history is persisted separately when the
+    /// pane goes inactive; see server freeze/thaw).
+    pub fn releaseHistory(g: *Grid) void {
+        if (g.history) |*h| h.deinit();
+        g.history = null;
     }
 
     pub fn cellAt(g: *Grid, x: usize, y: usize) Cell {
@@ -1208,6 +1292,24 @@ test "history ring push/wrap/clear" {
     h.clear();
     try std.testing.expectEqual(@as(usize, 0), h.len);
     try std.testing.expectEqual(@as(u64, 4), h.total); // total stays monotonic
+}
+
+test "history encode/decode round trip" {
+    const a = std.testing.allocator;
+    var h = try History.init(a, 4, 2);
+    defer h.deinit();
+    h.push(&.{ .{ .cp = 'x', .fg = 3 }, .{ .cp = 'y', .fg = 4 } });
+    h.push(&.{ .{ .cp = 'z', .fg = 5 }, .{ .cp = 'w', .fg = 6 } });
+    const bytes = try h.encode();
+    defer a.free(bytes);
+    var h2 = try History.decode(a, bytes);
+    defer h2.deinit();
+    try std.testing.expectEqual(@as(usize, 2), h2.len);
+    for (0..2) |i| {
+        for (0..2) |j| {
+            try std.testing.expectEqual(h.line(i)[j], h2.line(i)[j]);
+        }
+    }
 }
 
 test "history resize truncates/pads without reflow" {

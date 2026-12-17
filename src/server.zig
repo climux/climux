@@ -37,6 +37,7 @@ const Pane = struct {
     cwd_cache_ts: i64 = 0,
     comm_cache: []u8 = &.{},
     comm_cache_ts: i64 = 0,
+    hist_saved: bool = false, // history persisted to disk while pane inactive
 };
 const Popup = struct {
     pane_id: u32,
@@ -793,6 +794,13 @@ pub const Server = struct {
     fn destroyPane(s: *Server, pane: *Pane, kill_child: bool) void {
         const sess = pane.session;
         const win = pane.window;
+        if (pane.hist_saved) {
+            const maybe_path = histPathFor(s.alloc, pane.id) catch null;
+            if (maybe_path) |p| {
+                state_mod.unlink(s.io, p);
+                s.alloc.free(p);
+            }
+        }
         if (win.active_pane == pane.id) s.sendFocus(pane, false);
         if (sess.copy) |cp| {
             if (cp.pane == pane.id) sess.copy = null;
@@ -1207,6 +1215,64 @@ pub const Server = struct {
     fn activeWindow(sess: *Session) ?*Window {
         if (sess.windows.items.len == 0) return null;
         return sess.windows.items[@min(sess.active_win, sess.windows.items.len - 1)];
+    }
+    fn histPathFor(alloc: std.mem.Allocator, id: u32) ![]u8 {
+        return std.fmt.allocPrint(alloc, "climux-pane-{d}-{d}.hist", .{ id, pty.myPid() });
+    }
+
+    /// Move an inactive pane's scrollback to a per-pane file, then free the
+    /// in-memory ring (reloaded via thawPaneHistory when the pane is active).
+    fn freezePaneHistory(s: *Server, pane: *Pane) void {
+        if (pane.grid.history) |*h| {
+            const bytes = h.encode() catch return;
+            const path = histPathFor(s.alloc, pane.id) catch {
+                s.alloc.free(bytes);
+                return;
+            };
+            std.Io.Dir.cwd().writeFile(s.io, .{ .sub_path = path, .data = bytes }) catch {
+                s.alloc.free(path);
+                s.alloc.free(bytes);
+                return;
+            };
+            s.alloc.free(path);
+            s.alloc.free(bytes);
+            pane.grid.releaseHistory();
+            pane.hist_saved = true;
+        }
+    }
+
+    /// Load a frozen pane's scrollback from its file, if any.
+    fn thawPaneHistory(s: *Server, pane: *Pane) void {
+        if (pane.grid.history != null or !pane.hist_saved) return;
+        pane.hist_saved = false;
+        const path = histPathFor(s.alloc, pane.id) catch return;
+        const bytes = std.Io.Dir.cwd().readFileAlloc(s.io, path, s.alloc, .limited(1 << 26)) catch {
+            s.alloc.free(path);
+            return;
+        };
+        defer {
+            s.alloc.free(path);
+            s.alloc.free(bytes);
+        }
+        const h = vt.History.decode(s.alloc, bytes) catch return;
+        pane.grid.history = h;
+    }
+
+    /// Scrollback is kept in memory for panes of the session's active
+    /// window; panes of other windows have their history moved to
+    /// per-pane files and reloaded when their window becomes active.
+    fn syncInactivePaneHistories(s: *Server) void {
+        for (s.panes.items) |p| {
+            const sess = p.session;
+            if (sess.windows.items.len == 0) continue;
+            const wi = @min(sess.active_win, sess.windows.items.len - 1);
+            const awin = sess.windows.items[wi];
+            if (p.window != awin) {
+                if (p.grid.history != null) freezePaneHistory(s, p);
+            } else {
+                thawPaneHistory(s, p);
+            }
+        }
     }
 
     fn doSplit(s: *Server, sess: *Session, vertical: bool, before: bool, full: bool, pct: u8, cwd: ?[]const u8) void {
@@ -3107,6 +3173,7 @@ pub const Server = struct {
         var readbuf: [65536]u8 = undefined;
 
         while (!s.exit) {
+            s.syncInactivePaneHistories();
             pollfds.clearRetainingCapacity();
             kinds.clearRetainingCapacity();
             refs.clearRetainingCapacity();
@@ -3327,7 +3394,7 @@ fn spawnTestServer(path: []const u8) !i32 {
     if (pid == 0) {
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         const aa = arena.allocator();
-        var srv = Server{ .alloc = aa, .shell = "/bin/sh" };
+        var srv = Server{ .alloc = aa, .shell = "/bin/sh", .io = std.testing.io };
         srv.runSocket(path) catch {};
         c._exit(0);
     }
@@ -3540,7 +3607,7 @@ test "integration: attach, echo arithmetic in shell, detach/reattach, server kil
     if (pid == 0) {
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         const aa = arena.allocator();
-        var srv = Server{ .alloc = aa, .shell = "/bin/sh" };
+        var srv = Server{ .alloc = aa, .shell = "/bin/sh", .io = std.testing.io };
         srv.runSocket(path) catch {};
         c._exit(0);
     }
