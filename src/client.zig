@@ -1097,28 +1097,9 @@ fn execCommandLine(alloc: std.mem.Allocator, cl: *Client, io: std.Io, fd: i32, s
             } else if (std.mem.eql(u8, t[1], "break")) {
                 const one = [_]u8{@intFromEnum(protocol.Action.break_pane)};
                 sendFrame(alloc, fd, .action, &one) catch {};
-            } else if (std.mem.eql(u8, t[1], "join")) {
-                var idx: u16 = 0;
-                if (t.len >= 3) {
-                    const arg = if (std.mem.eql(u8, t[2], "-t") and t.len >= 4) t[3] else t[2];
-                    idx = std.fmt.parseInt(u16, arg, 10) catch 0;
-                }
-                var buf = std.ArrayList(u8).empty;
-                defer buf.deinit(alloc);
-                buf.append(alloc, @intFromEnum(protocol.Action.join_pane)) catch return .none;
-                var b: [2]u8 = undefined;
-                std.mem.writeInt(u16, &b, idx, .little);
-                buf.appendSlice(alloc, &b) catch return .none;
-                sendFrame(alloc, fd, .action, buf.items) catch {};
             } else if (std.mem.eql(u8, t[1], "rotate")) {
                 const one = [_]u8{@intFromEnum(protocol.Action.rotate_panes)};
                 sendFrame(alloc, fd, .action, &one) catch {};
-            } else if (std.mem.eql(u8, t[1], "pipe")) {
-                var p = std.ArrayList(u8).empty;
-                defer p.deinit(alloc);
-                try p.append(alloc, @intFromEnum(protocol.Action.pipe_pane));
-                if (t.len >= 3) try p.appendSlice(alloc, t[2]) else try p.appendSlice(alloc, "off");
-                sendFrame(alloc, fd, .action, p.items) catch {};
             } else if (std.mem.eql(u8, t[1], "resize")) {
                 var dir: u8 = 3;
                 var pct: u8 = 10;

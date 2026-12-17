@@ -644,16 +644,6 @@ fn runPaneZoom(ctx: *cli.Context) !u8 {
     const payload = [_]u8{@intFromEnum(protocol.Action.zoom_toggle)};
     return try client.runAction(a.alloc, a.sock_path, t, &payload);
 }
-fn runPanePipe(ctx: *cli.Context) !u8 {
-    const a = getApp(ctx);
-    const path = if (ctx.positionals.len > 0) ctx.positionals[0] else "off";
-    const t = if (ctx.positionals.len > 1) ctx.positionals[1] else "default";
-    var buf = std.ArrayList(u8).empty;
-    defer buf.deinit(a.alloc);
-    try buf.append(a.alloc, @intFromEnum(protocol.Action.pipe_pane));
-    try buf.appendSlice(a.alloc, path);
-    return try client.runAction(a.alloc, a.sock_path, t, buf.items);
-}
 fn runPaneMark(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
     const t = if (ctx.positionals.len > 0) ctx.positionals[0] else "default";
@@ -665,18 +655,6 @@ fn runPaneSwapMarked(ctx: *cli.Context) !u8 {
     const t = if (ctx.positionals.len > 0) ctx.positionals[0] else "default";
     const payload = [_]u8{@intFromEnum(protocol.Action.swap_marked)};
     return try client.runAction(a.alloc, a.sock_path, t, &payload);
-}
-fn runPaneJoin(ctx: *cli.Context) !u8 {
-    const a = getApp(ctx);
-    const idx: u16 = if (ctx.positionals.len > 0) (std.fmt.parseInt(u16, ctx.positionals[0], 10) catch 0) else 0;
-    const t = if (ctx.positionals.len > 1) ctx.positionals[1] else "default";
-    var buf = std.ArrayList(u8).empty;
-    defer buf.deinit(a.alloc);
-    try buf.append(a.alloc, @intFromEnum(protocol.Action.join_pane));
-    var b: [2]u8 = undefined;
-    std.mem.writeInt(u16, &b, idx, .little);
-    try buf.appendSlice(a.alloc, &b);
-    return try client.runAction(a.alloc, a.sock_path, t, buf.items);
 }
 fn runPaneClear(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
@@ -823,10 +801,8 @@ const window_swap = cli.Command{ .name = "swap", .about = "Swap windows: window 
 
 const pane_last = cli.Command{ .name = "last", .about = "Select last pane: pane last [TARGET]", .run = runPaneLast };
 const pane_zoom = cli.Command{ .name = "zoom", .about = "Toggle pane zoom: pane zoom [TARGET]", .run = runPaneZoom };
-const pane_pipe = cli.Command{ .name = "pipe", .about = "Pipe pane output to file: pane pipe <path|off> [TARGET]", .run = runPanePipe };
 const pane_mark = cli.Command{ .name = "mark", .about = "Mark active pane: pane mark [TARGET]", .run = runPaneMark };
 const pane_swap_marked = cli.Command{ .name = "swap-marked", .about = "Swap active pane with marked pane: pane swap-marked [TARGET]", .run = runPaneSwapMarked };
-const pane_join = cli.Command{ .name = "join", .about = "Join active pane to window index: pane join <WIN-INDEX> [TARGET]", .run = runPaneJoin };
 const pane_clear = cli.Command{ .name = "clear", .about = "Clear pane history: pane clear [TARGET]", .run = runPaneClear };
 const pane_copy_mode = cli.Command{ .name = "copy-mode", .about = "Enter copy mode: pane copy-mode [TARGET]", .run = runPaneCopyMode };
 const pane_paste = cli.Command{ .name = "paste", .about = "Paste last copy buffer: pane paste [TARGET]", .run = runPanePaste };
@@ -851,7 +827,7 @@ const pane_path = cli.Command{ .name = "path", .about = "Print active pane path:
 const pane_pid = cli.Command{ .name = "pid", .about = "Print active pane pid: pane pid [TARGET]", .run = runPanePid };
 
 const window_cmd = cli.Command{ .name = "window", .about = "Manage windows", .run = runWindow, .on_unknown_command = unknownWindow, .commands = &.{ &window_new, &window_list, &window_kill, &window_select, &window_id, &window_name_cmd, &window_rename, &window_next, &window_prev, &window_last, &window_respawn, &window_monitor, &window_remain, &window_sync, &window_rotate, &window_layout, &window_move, &window_swap } };
-const pane_cmd = cli.Command{ .name = "pane", .about = "Manage panes", .run = runPane, .on_unknown_command = unknownPane, .commands = &.{ &pane_list, &pane_kill, &pane_select, &pane_send, &pane_capture, &pane_id, &pane_title, &pane_path, &pane_pid, &pane_swap, &pane_resize, &pane_split, &pane_break, &pane_respawn, &pane_last, &pane_zoom, &pane_pipe, &pane_mark, &pane_swap_marked, &pane_join, &pane_clear, &pane_copy_mode, &pane_paste, &pane_copy_exit, &pane_search_next, &pane_search_prev } };
+const pane_cmd = cli.Command{ .name = "pane", .about = "Manage panes", .run = runPane, .on_unknown_command = unknownPane, .commands = &.{ &pane_list, &pane_kill, &pane_select, &pane_send, &pane_capture, &pane_id, &pane_title, &pane_path, &pane_pid, &pane_swap, &pane_resize, &pane_split, &pane_break, &pane_respawn, &pane_last, &pane_zoom, &pane_mark, &pane_swap_marked, &pane_clear, &pane_copy_mode, &pane_paste, &pane_copy_exit, &pane_search_next, &pane_search_prev } };
 
 const root = cli.Command{
     .name = "climux",

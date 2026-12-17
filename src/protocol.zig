@@ -64,7 +64,6 @@ pub const Action = enum(u8) {
     layout_tiled = 39,
     rotate_panes = 40,
     resize_pane = 41, // payload: [dir u8][percent u8]
-    pipe_pane = 42, // payload: file path bytes; empty = stop piping
     move_window = 43, // payload: target session name bytes
     select_pane = 44, // payload: [u32 pane_id LE]
     layout_even_h = 45,
@@ -94,7 +93,6 @@ pub const Action = enum(u8) {
     toggle_monitor_activity = 69,
     toggle_monitor_bell = 70,
     toggle_monitor_silence = 71,
-    join_pane = 72, // payload: [u16 target_window_index LE]
     clear_history = 73,
     paste_buffer = 74, // paste last yank buffer into active pane
     copy_prev_prompt = 75,

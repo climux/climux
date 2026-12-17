@@ -32,7 +32,6 @@ const Pane = struct {
     window: *Window,
     rect: layout.Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 }, // last laid-out screen box
     dead: bool = false,
-    pipe_fd: i32 = -1,
     border_style: u8 = 0, // 0 = inherit session
     cwd_cache: []u8 = &.{},
     cwd_cache_ts: i64 = 0,
@@ -544,7 +543,6 @@ pub const Server = struct {
 
     fn respawnPane(s: *Server, pane: *Pane) !void {
         const cwd = if (!pane.dead and pane.pid > 0) s.paneCwd(pane) else "";
-        if (pane.pipe_fd >= 0) { pty.closeFd(pane.pipe_fd); pane.pipe_fd = -1; }
         if (pane.fd >= 0) pty.closeFd(pane.fd);
         if (pane.pid > 0) pty.killPid(pane.pid, 9);
         const sp = try pty.spawnPane(s.alloc, s.shell, @max(pane.rect.w, 1), @max(pane.rect.h, 1), if (cwd.len > 0) cwd else null, s.extra_env);
@@ -808,8 +806,7 @@ pub const Server = struct {
         if (win.popup) |pop| {
             if (pop.pane_id == pane.id) {
                 win.popup = null;
-                if (pane.pipe_fd >= 0) { pty.closeFd(pane.pipe_fd); pane.pipe_fd = -1; }
-                if (pane.fd >= 0) pty.closeFd(pane.fd);
+                        if (pane.fd >= 0) pty.closeFd(pane.fd);
                 if (kill_child and pane.pid > 0) pty.killPid(pane.pid, 9);
                 if (pane.cwd_cache.len > 0) s.alloc.free(pane.cwd_cache);
                 if (pane.comm_cache.len > 0) s.alloc.free(pane.comm_cache);
@@ -827,7 +824,6 @@ pub const Server = struct {
                 return;
             }
         }
-        if (pane.pipe_fd >= 0) { pty.closeFd(pane.pipe_fd); pane.pipe_fd = -1; }
         if (pane.fd >= 0) pty.closeFd(pane.fd);
         if (kill_child and pane.pid > 0) pty.killPid(pane.pid, 9);
         if (pane.cwd_cache.len > 0) s.alloc.free(pane.cwd_cache);
@@ -908,7 +904,6 @@ pub const Server = struct {
         defer doomed.deinit(s.alloc);
         for (s.panes.items) |p| if (p.session == sess) doomed.append(s.alloc, p) catch {};
         for (doomed.items) |p| {
-            if (p.pipe_fd >= 0) pty.closeFd(p.pipe_fd);
             pty.closeFd(p.fd);
             pty.killPid(p.pid, 9);
             if (p.cwd_cache.len > 0) s.alloc.free(p.cwd_cache);
@@ -1147,8 +1142,7 @@ pub const Server = struct {
                         const m = if (pane) |p| (if (sess.marked_pane) |mp| mp == p.id else false) else false;
                         try out.appendSlice(s.alloc, if (m) "1" else "0");
                     } else if (std.mem.eql(u8, key, "pane_pipe")) {
-                        const v = if (pane) |p| p.pipe_fd >= 0 else false;
-                        try out.appendSlice(s.alloc, if (v) "1" else "0");
+                        try out.appendSlice(s.alloc, "0");
                     } else if (std.mem.eql(u8, key, "pane_in_mode")) {
                         const v = if (sess.copy) |cp| (if (pane) |p| cp.pane == p.id else false) else false;
                         try out.appendSlice(s.alloc, if (v) "1" else "0");
@@ -1824,12 +1818,10 @@ pub const Server = struct {
             .select_window => {}, // handled in handleFrame (needs payload)
             .rename_window => {}, // handled in handleFrame (needs payload)
             .rename_session => {}, // handled in handleFrame (needs payload)
-            .pipe_pane => {}, // handled in handleFrame (needs payload)
             .move_window => {}, // handled in handleFrame (needs payload)
             .swap_window => {}, // handled in handleFrame (needs payload)
             .select_pane => {}, // handled in handleFrame (needs payload)
             .set_border_style => {}, // handled in handleFrame (payload)
-            .join_pane => {}, // handled in handleFrame (payload)
         }
     }
 
@@ -1874,40 +1866,11 @@ pub const Server = struct {
         s.sendSnapshot(sess) catch {};
     }
 
-    fn joinPaneToWindow(s: *Server, sess: *Session, target_idx: u16) !void {
-        if (target_idx >= sess.windows.items.len) return;
-        const src_win = activeWindow(sess) orelse return;
-        const dst_win = sess.windows.items[target_idx];
-        if (src_win == dst_win) return;
-        const pane = s.activePane(sess) orelse return;
-        if (src_win.popup) |pop| { if (pop.pane_id == pane.id) return; }
-        var src_ids = std.ArrayList(u32).empty;
-        try layout.collectIds(src_win.tree, &src_ids, s.alloc);
-        if (src_ids.items.len <= 1) return; // keep simple: don't remove last pane/window implicitly
-        // attach to dst first
-        if (!try layout.splitLeaf(dst_win.tree, dst_win.active_pane, true, pane.id, false, s.alloc)) return;
-        // detach from src
-        const replacement = layout.removeLeaf(src_win.tree, pane.id, src_win.tree) orelse return;
-        src_win.tree = replacement;
-        pane.window = dst_win;
-        var ids2 = std.ArrayList(u32).empty;
-        layout.collectIds(src_win.tree, &ids2, s.alloc) catch {};
-        if (ids2.items.len > 0) src_win.active_pane = ids2.items[0];
-        dst_win.last_pane = dst_win.active_pane;
-        dst_win.active_pane = pane.id;
-        if (sess.active_win != target_idx) sess.last_win = sess.active_win;
-        sess.active_win = target_idx;
-        dst_win.activity = false; dst_win.bell = false; dst_win.silence = false;
-        s.sendFocus(pane, true);
-        try s.relayout(sess);
-    }
-
     /// Destroy a popup pane without touching the layout tree.
     fn destroyPaneRaw(s: *Server, pane: *Pane, kill_child: bool) void {
         const sess = pane.session;
         if (sess.copy) |cp| if (cp.pane == pane.id) { sess.copy = null; };
         if (sess.marked_pane) |mp| if (mp == pane.id) { sess.marked_pane = null; };
-        if (pane.pipe_fd >= 0) { pty.closeFd(pane.pipe_fd); pane.pipe_fd = -1; }
         if (pane.fd >= 0) pty.closeFd(pane.fd);
         if (kill_child and pane.pid > 0) pty.killPid(pane.pid, 9);
         for (s.panes.items, 0..) |p, i| {
@@ -2404,22 +2367,20 @@ pub const Server = struct {
                             var dead_count: usize = 0;
                             var has_marked = false;
                             var has_copy = false;
-                            var has_pipe = false;
                             for (s.panes.items) |p| {
                                 if (p.session == t.sess and p.window == w) {
                                     if (p.dead) dead_count += 1 else pane_count += 1;
                                     if (t.sess.marked_pane) |mp| { if (mp == p.id) has_marked = true; }
                                     if (t.sess.copy) |cp| { if (cp.pane == p.id) has_copy = true; }
-                                    if (p.pipe_fd >= 0) has_pipe = true;
                                 }
                             }
                             const is_last = i == t.sess.last_win and t.sess.windows.items.len > 1 and i != t.sess.active_win;
                             var tmp: [384]u8 = undefined;
                             const ps: []const u8 = if (pane_count == 1) "pane" else "panes";
                             const line = if (dead_count > 0)
-                                (std.fmt.bufPrint(&tmp, "{d}: {s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s} ({d} {s}, {d} dead) [{d}x{d}]\n", .{ i, if (w.name.len > 0) w.name else "(unnamed)", if (i == t.sess.active_win) " (active)" else "", if (is_last) " (last)" else "", if (w.zoomed) " (zoomed)" else "", if (w.sync) " (sync)" else "", if (w.activity) " (activity)" else "", if (w.bell) " (bell)" else "", if (w.silence) " (silence)" else "", if (has_marked) " (marked)" else "", if (has_copy) " (copy)" else "", if (has_pipe) " (pipe)" else "", if (w.manual_name) " (named)" else "", if (w.remain_on_exit != 0) " (remain)" else "", if (w.popup != null) " (popup)" else "", pane_count, ps, dead_count, t.sess.cols, t.sess.rows }) catch "")
+                                (std.fmt.bufPrint(&tmp, "{d}: {s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s} ({d} {s}, {d} dead) [{d}x{d}]\n", .{ i, if (w.name.len > 0) w.name else "(unnamed)", if (i == t.sess.active_win) " (active)" else "", if (is_last) " (last)" else "", if (w.zoomed) " (zoomed)" else "", if (w.sync) " (sync)" else "", if (w.activity) " (activity)" else "", if (w.bell) " (bell)" else "", if (w.silence) " (silence)" else "", if (has_marked) " (marked)" else "", if (has_copy) " (copy)" else "", if (w.manual_name) " (named)" else "", if (w.remain_on_exit != 0) " (remain)" else "", pane_count, ps, dead_count, t.sess.cols, t.sess.rows }) catch "")
                             else
-                                (std.fmt.bufPrint(&tmp, "{d}: {s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s} ({d} {s}) [{d}x{d}]\n", .{ i, if (w.name.len > 0) w.name else "(unnamed)", if (i == t.sess.active_win) " (active)" else "", if (is_last) " (last)" else "", if (w.zoomed) " (zoomed)" else "", if (w.sync) " (sync)" else "", if (w.activity) " (activity)" else "", if (w.bell) " (bell)" else "", if (w.silence) " (silence)" else "", if (has_marked) " (marked)" else "", if (has_copy) " (copy)" else "", if (has_pipe) " (pipe)" else "", if (w.manual_name) " (named)" else "", if (w.remain_on_exit != 0) " (remain)" else "", if (w.popup != null) " (popup)" else "", pane_count, ps, t.sess.cols, t.sess.rows }) catch "");
+                                (std.fmt.bufPrint(&tmp, "{d}: {s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s} ({d} {s}) [{d}x{d}]\n", .{ i, if (w.name.len > 0) w.name else "(unnamed)", if (i == t.sess.active_win) " (active)" else "", if (is_last) " (last)" else "", if (w.zoomed) " (zoomed)" else "", if (w.sync) " (sync)" else "", if (w.activity) " (activity)" else "", if (w.bell) " (bell)" else "", if (w.silence) " (silence)" else "", if (has_marked) " (marked)" else "", if (has_copy) " (copy)" else "", if (w.manual_name) " (named)" else "", if (w.remain_on_exit != 0) " (remain)" else "", pane_count, ps, t.sess.cols, t.sess.rows }) catch "");
                             try out.appendSlice(s.alloc, line);
                         }
                         if (out.items.len == 0) try out.appendSlice(s.alloc, "no windows\n");
@@ -2445,8 +2406,8 @@ pub const Server = struct {
                             const is_last = win.last_pane != 0 and p.id == win.last_pane and p.id != win.active_pane;
                             const dead_s: []const u8 = if (p.dead and p.grid.title.len > 0) p.grid.title else "dead";
                             const show_title = title.len > 0 and !(p.dead and p.grid.title.len > 0);
-                            const line = std.fmt.bufPrint(&tmp, "{d}.{d}: pid={d} id={d} [{d}x{d}]{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}\n", .{ win_idx, idx, p.pid, p.id, p.grid.cols, p.grid.rows, if (p.id == win.active_pane) " (active)" else "", if (is_last) " (last)" else "", if (p.dead) " (" else "", if (p.dead) dead_s else "", if (p.dead) ")" else "", if (zoomed) " (zoomed)" else "", if (marked) " (marked)" else "", if (in_copy) " (copy)" else "", if (win.sync) " (sync)" else "", if (p.pipe_fd >= 0) " (pipe)" else "", if (show_title) " " else "", if (show_title) title else "", if (cwd.len > 0) " " else "", if (cwd.len > 0) cwd else "" }) catch
-                                (std.fmt.bufPrint(&tmp, "{d}.{d}: pid={d} id={d} [{d}x{d}]{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}\n", .{ win_idx, idx, p.pid, p.id, p.grid.cols, p.grid.rows, if (p.id == win.active_pane) " (active)" else "", if (is_last) " (last)" else "", if (p.dead) " (" else "", if (p.dead) dead_s else "", if (p.dead) ")" else "", if (zoomed) " (zoomed)" else "", if (marked) " (marked)" else "", if (in_copy) " (copy)" else "", if (win.sync) " (sync)" else "", if (p.pipe_fd >= 0) " (pipe)" else "" }) catch "");
+                            const line = std.fmt.bufPrint(&tmp, "{d}.{d}: pid={d} id={d} [{d}x{d}]{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}\n", .{ win_idx, idx, p.pid, p.id, p.grid.cols, p.grid.rows, if (p.id == win.active_pane) " (active)" else "", if (is_last) " (last)" else "", if (p.dead) " (" else "", if (p.dead) dead_s else "", if (p.dead) ")" else "", if (zoomed) " (zoomed)" else "", if (marked) " (marked)" else "", if (in_copy) " (copy)" else "", if (win.sync) " (sync)" else "", "", if (show_title) " " else "", if (show_title) title else "", if (cwd.len > 0) " " else "", if (cwd.len > 0) cwd else "" }) catch
+                                (std.fmt.bufPrint(&tmp, "{d}.{d}: pid={d} id={d} [{d}x{d}]{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}\n", .{ win_idx, idx, p.pid, p.id, p.grid.cols, p.grid.rows, if (p.id == win.active_pane) " (active)" else "", if (is_last) " (last)" else "", if (p.dead) " (" else "", if (p.dead) dead_s else "", if (p.dead) ")" else "", if (zoomed) " (zoomed)" else "", if (marked) " (marked)" else "", if (in_copy) " (copy)" else "", if (win.sync) " (sync)" else "", "" }) catch "");
                             try out.appendSlice(s.alloc, line);
                             idx += 1;
                         }
@@ -2569,11 +2530,6 @@ pub const Server = struct {
                                         s.relayout(t.sess) catch {};
                                     };
                                 }
-                            }
-                        } else if (act == .join_pane) {
-                            if (adir.len >= 3) {
-                                const target_idx = std.mem.readInt(u16, adir[1..3], .little);
-                                s.joinPaneToWindow(t.sess, target_idx) catch {};
                             }
                         } else if (act == .move_window) {
                             const target_name = adir[1..];
@@ -2787,17 +2743,6 @@ pub const Server = struct {
                                     s.saveState();
                                 }
                             }
-                        } else if (act == .pipe_pane) {
-                            const path = payload[1..];
-                            if (s.activePane(sess)) |p| {
-                                if (p.pipe_fd >= 0) { pty.closeFd(p.pipe_fd); p.pipe_fd = -1; }
-                                if (path.len > 0 and !std.mem.eql(u8, path, "off")) {
-                                    const z = s.alloc.dupeZ(u8, path) catch return;
-                                    defer s.alloc.free(z);
-                                    const fd2 = pty.openAppend(z.ptr);
-                                    if (fd2 >= 0) p.pipe_fd = fd2;
-                                }
-                            }
                         } else if (act == .move_window) {
                             const target_name = payload[1..];
                             if (target_name.len > 0 and target_name.len <= 64) {
@@ -2876,11 +2821,6 @@ pub const Server = struct {
                                         s.relayout(sess) catch {};
                                     } else layout.freeTree(s.alloc, tree);
                                 } else |_| {}
-                            }
-                        } else if (act == .join_pane) {
-                            if (payload.len >= 3) {
-                                const target_idx = std.mem.readInt(u16, payload[1..3], .little);
-                                s.joinPaneToWindow(sess, target_idx) catch {};
                             }
                         } else if (act == .display_popup) {
                             const win2 = activeWindow(sess) orelse return;
@@ -3329,12 +3269,6 @@ pub const Server = struct {
                             }
                         }
                         if (s.resp_scratch.items.len > 0) pty.writeAllRaw(fd, s.resp_scratch.items) catch {};
-                        if (p.pipe_fd >= 0) {
-                            pty.writeAllRaw(p.pipe_fd, data) catch {
-                                pty.closeFd(p.pipe_fd);
-                                p.pipe_fd = -1;
-                            };
-                        }
                         // Synchronized update (?2026): suppress incremental pane_output while
                         // active; send a snapshot when sync ends so clients catch up atomically.
                         if (p.grid.sync_update) {
@@ -3362,7 +3296,7 @@ pub const Server = struct {
         }
         // cleanup: close everything, unlink socket
         s.saveState();
-        for (s.panes.items) |p| { if (p.pipe_fd >= 0) pty.closeFd(p.pipe_fd); pty.closeFd(p.fd); pty.killPid(p.pid, 9); }
+        for (s.panes.items) |p| { pty.closeFd(p.fd); pty.killPid(p.pid, 9); }
         for (s.clients.items) |cl| pty.closeFd(cl.fd);
         pty.closeFd(listener);
         pty.unlinkPath(sock_path);
