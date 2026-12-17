@@ -72,7 +72,7 @@ Flags:
 - `attach [NAME]` attaches to `NAME`, creating it if missing (defaults to
   `default`). `-d` detaches other attached clients; `-r` attaches read-only
   (input/control disabled).
-- `server start` runs the daemon in the foreground; `server kill` stops it.
+- `server start` runs the daemon in the foreground; `server kill` stops it; `server path` prints the socket path; `server status` reports whether the server is running.
 - `version` (or `--version` / `-V` / `-v`) prints the build version (git tag).
 - Session names are 1–64 printable, non-space bytes.
 - `TARGET` is `session[:win[.pane]]` (window/pane indices are 0-based).
@@ -89,7 +89,7 @@ The client and server rendezvous on a Unix socket:
 
 Two files under `~/.config/climux/` (or `$XDG_CONFIG_HOME/climux/`):
 
-1. **`config`** — initial configuration (key=value), managed with `climux config set|get|list|unset|source-file|bind|unbind`.
+1. **`config`** — initial configuration (key=value), managed with `climux config set|get|list|unset|path|source-file|bind|unbind`.
    - `prefix` = `C-<letter>` (default `C-a`)
    - `shell` = absolute path (default `/bin/bash`; overrides `$SHELL` when set)
    - `mouse` = `on`|`off` (default `on`)
@@ -198,9 +198,9 @@ Search: `prefix /` opens a prompt; Enter selects a match; in copy mode `n`/`N` r
 `prefix :` opens a `:` prompt on the status row. Type a climux command without
 the leading `climux` and press Enter; Esc cancels.
 
-Examples: `window close|rename|move|swap|sync|remain|last|respawn|monitor|rotate|layout|popup|new|id`,
-`pane respawn|mark|swap|swap-marked|break|join|rotate|pipe|resize|zoom|clear|last|select|id|split|copy-mode|copy-exit|paste|search-next|search-prev` (`pane list` shows cwd),
-`session close|rename|clients|detach|display|buffer|buffer-set|buffer-clear ...` (`display` expands `#{pane_id}`, `#{pane_pid}`, `#{pane_current_command}`, `#{pane_dead}`, `#{pane_marked}`, `#{session_name}`, `#{session_attached}`, `#{host}`/`#{host_short}`, `#{pid}`, `#{window_name}`, `#{window_index}`, `#{window_count}`, `#{window_panes}`, `#{window_zoomed}`, `#{pane_title}`, `#{pane_width}`, `#{pane_height}`, `#{cursor_x}`, `#{cursor_y}`, `#{pane_in_mode}`, `#{history_size}`, `#{cwd}`/`#{pane_current_path}`), `config set shell /bin/bash`.
+Examples: `window close|rename|move|swap|sync|remain|last|respawn|monitor|rotate|layout|popup|new|id|name`,
+`pane respawn|mark|swap|swap-marked|break|join|rotate|pipe|resize|zoom|clear|last|select|id|title|path|pid|split|copy-mode|copy-exit|paste|search-next|search-prev` (`pane list` shows cwd),
+`session close|rename|clients|detach|display|name|buffer|buffer-set|buffer-clear ...` (`display` expands `#{pane_id}`, `#{pane_pid}`, `#{pane_current_command}`, `#{pane_dead}`, `#{pane_marked}`, `#{session_name}`, `#{session_attached}`, `#{session_count}`, `#{host}`/`#{host_short}`, `#{pid}`, `#{window_name}`, `#{window_index}`, `#{window_count}`, `#{window_panes}`, `#{window_zoomed}`, `#{window_idle}`, `#{window_activity}`, `#{pane_title}`, `#{pane_width}`, `#{pane_height}`, `#{cursor_x}`, `#{cursor_y}`, `#{pane_in_mode}`, `#{history_size}`, `#{cwd}`/`#{pane_current_path}`), `config set shell /bin/bash`.
 Popup/layout examples: `window popup -w 80 -h 20 -x 2 -y 1`, `window layout tiled` (or a layout string like `V500(1,2)`).
 Split/new examples: `pane split -h -p 30 -c /tmp` (or `-v`, `-b` before, `-f` full window), `window new -n work -c /tmp`, `window swap 0 2`. Resize: `pane resize -L 10` or `pane resize -Z` (toggle zoom).
 

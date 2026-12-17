@@ -300,6 +300,11 @@ fn runSessionDisplay(ctx: *cli.Context) !u8 {
     const msg = if (ctx.positionals.len > 1) ctx.positionals[1] else "";
     return try client.runCommandWithDir(a.alloc, a.sock_path, .display_message, t, msg);
 }
+fn runSessionName(ctx: *cli.Context) !u8 {
+    const a = getApp(ctx);
+    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else "default";
+    return try client.runCommandWithDir(a.alloc, a.sock_path, .display_message, t, "#{session_name}");
+}
 fn runSessionBuffer(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
     const t = if (ctx.positionals.len > 0) ctx.positionals[0] else "default";
@@ -362,6 +367,11 @@ fn runWindowId(ctx: *cli.Context) !u8 {
     const t = if (ctx.positionals.len > 0) ctx.positionals[0] else "default";
     return try client.runCommandWithDir(a.alloc, a.sock_path, .display_message, t, "#{window_index}");
 }
+fn runWindowName(ctx: *cli.Context) !u8 {
+    const a = getApp(ctx);
+    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else "default";
+    return try client.runCommandWithDir(a.alloc, a.sock_path, .display_message, t, "#{window_name}");
+}
 fn runWindowSelect(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
     if (ctx.positionals.len != 1) { std.debug.print("climux: window select needs TARGET\n", .{}); return 1; }
@@ -414,6 +424,21 @@ fn runPaneId(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
     const t = if (ctx.positionals.len > 0) ctx.positionals[0] else "default";
     return try client.runCommandWithDir(a.alloc, a.sock_path, .display_message, t, "#{pane_id}");
+}
+fn runPaneTitle(ctx: *cli.Context) !u8 {
+    const a = getApp(ctx);
+    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else "default";
+    return try client.runCommandWithDir(a.alloc, a.sock_path, .display_message, t, "#{pane_title}");
+}
+fn runPanePath(ctx: *cli.Context) !u8 {
+    const a = getApp(ctx);
+    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else "default";
+    return try client.runCommandWithDir(a.alloc, a.sock_path, .display_message, t, "#{pane_current_path}");
+}
+fn runPanePid(ctx: *cli.Context) !u8 {
+    const a = getApp(ctx);
+    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else "default";
+    return try client.runCommandWithDir(a.alloc, a.sock_path, .display_message, t, "#{pane_pid}");
 }
 fn runPaneSwap(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
@@ -743,7 +768,7 @@ const session_cmd = cli.Command{
     .about = "Manage sessions",
     .run = runSession,
     .on_unknown_command = unknownSession,
-    .commands = &.{ &session_new, &session_list, &session_kill, &session_has, &session_rename, &session_display, &session_clients, &session_buffer, &session_buffer_clear, &session_detach, &session_buffer_set },
+    .commands = &.{ &session_new, &session_list, &session_kill, &session_has, &session_rename, &session_display, &session_name_cmd, &session_clients, &session_buffer, &session_buffer_clear, &session_detach, &session_buffer_set },
 };
 
 const attach_cmd = cli.Command{
@@ -757,6 +782,24 @@ const attach_cmd = cli.Command{
 };
 
 const server_kill = cli.Command{ .name = "kill", .about = "Stop server", .run = runServerKill };
+const server_path = cli.Command{ .name = "path", .about = "Print socket path", .run = runServerPath };
+const server_status = cli.Command{ .name = "status", .about = "Check if server is running", .run = runServerStatus };
+
+fn runServerPath(ctx: *cli.Context) !u8 {
+    const a = getApp(ctx);
+    std.debug.print("{s}\n", .{a.sock_path});
+    return 0;
+}
+fn runServerStatus(ctx: *cli.Context) !u8 {
+    const a = getApp(ctx);
+    const fd = pty.connectUnix(a.sock_path) catch {
+        std.debug.print("not running\n", .{});
+        return 1;
+    };
+    pty.closeFd(fd);
+    std.debug.print("running\n", .{});
+    return 0;
+}
 
 fn runServer(ctx: *cli.Context) !u8 {
     _ = ctx;
@@ -770,7 +813,7 @@ const server_cmd = cli.Command{
     .about = "Manage server",
     .run = runServer,
     .on_unknown_command = unknownServer,
-    .commands = &.{ &server_kill },
+    .commands = &.{ &server_kill, &server_path, &server_status },
 };
 
 const version_cmd = cli.Command{ .name = "version", .about = "Print version", .run = runVersion };
@@ -778,6 +821,7 @@ const version_cmd = cli.Command{ .name = "version", .about = "Print version", .r
 const session_has = cli.Command{ .name = "has", .about = "Exit 0 if session exists", .run = runSessionHas };
 const session_rename = cli.Command{ .name = "rename", .about = "Rename session: session rename OLD NEW", .run = runSessionRename };
 const session_display = cli.Command{ .name = "display", .about = "Display message/info: session display [TARGET] [MSG]", .run = runSessionDisplay };
+const session_name_cmd = cli.Command{ .name = "name", .about = "Print session name: session name [TARGET]", .run = runSessionName };
 const session_clients = cli.Command{ .name = "clients", .about = "List attached clients", .run = runSessionClients };
 const session_buffer = cli.Command{ .name = "buffer", .about = "Show last paste buffer: session buffer [TARGET]", .run = runSessionBuffer };
 const session_buffer_clear = cli.Command{ .name = "buffer-clear", .about = "Clear last paste buffer: session buffer-clear [TARGET]", .run = runSessionBufferClear };
@@ -802,6 +846,7 @@ const window_list = cli.Command{ .name = "list", .about = "List windows: window 
 const window_kill = cli.Command{ .name = "kill", .about = "Kill window: window kill TARGET", .run = runWindowKill };
 const window_select = cli.Command{ .name = "select", .about = "Select window: window select TARGET", .run = runWindowSelect };
 const window_id = cli.Command{ .name = "id", .about = "Print active window index: window id [TARGET]", .run = runWindowId };
+const window_name_cmd = cli.Command{ .name = "name", .about = "Print active window name: window name [TARGET]", .run = runWindowName };
 const window_rename = cli.Command{ .name = "rename", .about = "Rename window: window rename TARGET NEW-NAME", .run = runWindowRename };
 const window_next = cli.Command{ .name = "next", .about = "Next window: window next [SESSION]", .run = runWindowNext };
 const window_prev = cli.Command{ .name = "prev", .about = "Previous window: window prev [SESSION]", .run = runWindowPrev };
@@ -841,9 +886,12 @@ const pane_select = cli.Command{ .name = "select", .about = "Select pane: pane s
 const pane_send = cli.Command{ .name = "send", .about = "Send text: pane send TARGET TEXT...", .run = runPaneSend };
 const pane_capture = cli.Command{ .name = "capture", .about = "Capture pane text: pane capture [TARGET]", .run = runPaneCapture };
 const pane_id = cli.Command{ .name = "id", .about = "Print active pane id: pane id [TARGET]", .run = runPaneId };
+const pane_title = cli.Command{ .name = "title", .about = "Print active pane title: pane title [TARGET]", .run = runPaneTitle };
+const pane_path = cli.Command{ .name = "path", .about = "Print active pane path: pane path [TARGET]", .run = runPanePath };
+const pane_pid = cli.Command{ .name = "pid", .about = "Print active pane pid: pane pid [TARGET]", .run = runPanePid };
 
-const window_cmd = cli.Command{ .name = "window", .about = "Manage windows", .run = runWindow, .on_unknown_command = unknownWindow, .commands = &.{ &window_new, &window_list, &window_kill, &window_select, &window_id, &window_rename, &window_next, &window_prev, &window_last, &window_respawn, &window_monitor, &window_remain, &window_sync, &window_rotate, &window_layout, &window_popup, &window_move, &window_swap } };
-const pane_cmd = cli.Command{ .name = "pane", .about = "Manage panes", .run = runPane, .on_unknown_command = unknownPane, .commands = &.{ &pane_list, &pane_kill, &pane_select, &pane_send, &pane_capture, &pane_id, &pane_swap, &pane_resize, &pane_split, &pane_break, &pane_respawn, &pane_last, &pane_zoom, &pane_pipe, &pane_mark, &pane_swap_marked, &pane_join, &pane_clear, &pane_copy_mode, &pane_paste, &pane_copy_exit, &pane_search_next, &pane_search_prev } };
+const window_cmd = cli.Command{ .name = "window", .about = "Manage windows", .run = runWindow, .on_unknown_command = unknownWindow, .commands = &.{ &window_new, &window_list, &window_kill, &window_select, &window_id, &window_name_cmd, &window_rename, &window_next, &window_prev, &window_last, &window_respawn, &window_monitor, &window_remain, &window_sync, &window_rotate, &window_layout, &window_popup, &window_move, &window_swap } };
+const pane_cmd = cli.Command{ .name = "pane", .about = "Manage panes", .run = runPane, .on_unknown_command = unknownPane, .commands = &.{ &pane_list, &pane_kill, &pane_select, &pane_send, &pane_capture, &pane_id, &pane_title, &pane_path, &pane_pid, &pane_swap, &pane_resize, &pane_split, &pane_break, &pane_respawn, &pane_last, &pane_zoom, &pane_pipe, &pane_mark, &pane_swap_marked, &pane_join, &pane_clear, &pane_copy_mode, &pane_paste, &pane_copy_exit, &pane_search_next, &pane_search_prev } };
 
 const root = cli.Command{
     .name = "climux",

@@ -945,6 +945,16 @@ pub const Server = struct {
                     } else if (std.mem.eql(u8, key, "window_zoomed") or std.mem.eql(u8, key, "window_zoomed_flag")) {
                         const z = if (win) |w| w.zoomed else false;
                         try out.appendSlice(s.alloc, if (z) "1" else "0");
+                    } else if (std.mem.eql(u8, key, "window_idle")) {
+                        var b: [16]u8 = undefined;
+                        const v: i64 = if (win) |w| blk: {
+                            const now = time(null);
+                            break :blk if (w.last_output > 0 and now >= w.last_output) now - w.last_output else 0;
+                        } else 0;
+                        try out.appendSlice(s.alloc, std.fmt.bufPrint(&b, "{d}", .{v}) catch "0");
+                    } else if (std.mem.eql(u8, key, "window_activity")) {
+                        const v = if (win) |w| w.activity else false;
+                        try out.appendSlice(s.alloc, if (v) "1" else "0");
                     } else if (std.mem.eql(u8, key, "history_size")) {
                         var b: [16]u8 = undefined;
                         const v = if (pane) |p| blk: {
@@ -975,6 +985,9 @@ pub const Server = struct {
                         for (s.clients.items) |ccl| { if (attachedTo(ccl, sess)) attached += 1; }
                         var b: [16]u8 = undefined;
                         try out.appendSlice(s.alloc, std.fmt.bufPrint(&b, "{d}", .{attached}) catch "0");
+                    } else if (std.mem.eql(u8, key, "session_count")) {
+                        var b: [16]u8 = undefined;
+                        try out.appendSlice(s.alloc, std.fmt.bufPrint(&b, "{d}", .{s.sessions.items.len}) catch "0");
                     } else if (std.mem.eql(u8, key, "cwd") or std.mem.eql(u8, key, "pane_current_path")) {
                         if (pane) |p| try out.appendSlice(s.alloc, s.paneCwd(p));
                     } else {

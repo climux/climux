@@ -972,6 +972,17 @@ fn runCommandTo(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.En
         if (args.len != 2) return usageErr("source-file <path>");
         return sourceFile(alloc, io, env, args[1]);
     }
+    if (std.mem.eql(u8, verb, "path")) {
+        if (args.len != 1) return usageErr("path");
+        const path = try configPath(alloc, env) orelse {
+            std.debug.print("climux: config: cannot determine config path (set HOME/XDG_CONFIG_HOME)\n", .{});
+            return 1;
+        };
+        defer alloc.free(path);
+        out.writeStreamingAll(io, path) catch return 1;
+        out.writeStreamingAll(io, "\n") catch return 1;
+        return 0;
+    }
     if (std.mem.eql(u8, verb, "bind")) {
         if (args.len != 3) return usageErr("bind <key> <action>");
         if (args[1].len != 1) {
