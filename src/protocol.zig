@@ -106,6 +106,10 @@ pub const Action = enum(u8) {
     copy_half_page_up = 80,
     copy_half_page_down = 81,
     copy_other_end = 82, // swap cursor/anchor
+    copy_cancel = 83, // clear selection if any, else exit copy mode
+    copy_line_first_nonblank = 84,
+    copy_yank_line = 85,
+    copy_yank_end_of_line = 86,
 };
 
 pub const HelloMode = enum(u8) { attach = 0, command = 1 };
@@ -273,6 +277,7 @@ pub const PaneSnap = struct {
     title: []const u8 = "",
     floating: bool = false,
     border_style: u8 = 1, // 0=none 1=single 2=double 3=heavy
+    dead: bool = false,
 };
 
 /// Copy-mode selection view for the pane in copy mode: viewport coords.
@@ -296,6 +301,7 @@ pub const WindowFlags = struct {
     pub const sync: u8 = 16;
     pub const remain: u8 = 32;
     pub const remain_failed: u8 = 64;
+    pub const marked: u8 = 128;
 };
 
 pub const Snapshot = struct {
@@ -323,7 +329,7 @@ pub fn snapshotPayload(alloc: std.mem.Allocator, s: Snapshot) ![]u8 {
     for (s.panes) |p| {
         try w32(&b, alloc, p.id);
         try w16(&b, alloc, p.x); try w16(&b, alloc, p.y); try w16(&b, alloc, p.w); try w16(&b, alloc, p.h);
-        try b.append(alloc, @intFromBool(p.active));
+        try b.append(alloc, @as(u8, @intFromBool(p.active)) | (@as(u8, if (p.dead) 2 else 0)));
         try w16(&b, alloc, p.curx); try w16(&b, alloc, p.cury);
         try w16(&b, alloc, p.grid_cols); try w16(&b, alloc, p.grid_rows);
         try w32(&b, alloc, p.cur_fg); try w32(&b, alloc, p.cur_bg); try b.append(alloc, p.cur_attrs);
@@ -401,7 +407,9 @@ pub fn parseSnapshot(alloc: std.mem.Allocator, p: []const u8) !Snapshot {
     for (0..pc) |i| {
         const id = try r.rd32();
         const x = try r.rd16(); const y = try r.rd16(); const w = try r.rd16(); const h = try r.rd16();
-        const active = (try r.rd8()) != 0;
+        const aflags = try r.rd8();
+        const active = (aflags & 1) != 0;
+        const dead = (aflags & 2) != 0;
         const curx = try r.rd16(); const cury = try r.rd16();
         const gc = try r.rd16(); const gr = try r.rd16();
         const cur_fg = try r.rd32(); const cur_bg = try r.rd32(); const cur_attrs = try r.rd8();
@@ -412,7 +420,7 @@ pub fn parseSnapshot(alloc: std.mem.Allocator, p: []const u8) !Snapshot {
         const mouse_mode = try r.rd8();
         const has_saved = (try r.rd8()) != 0;
         const n: usize = @as(usize, gc) * gr;
-        panes[i] = .{ .id = id, .x = x, .y = y, .w = w, .h = h, .active = active, .curx = curx, .cury = cury, .grid_cols = gc, .grid_rows = gr, .cells = &.{}, .copy_offset = copy_offset, .mouse_mode = mouse_mode, .cur_fg = cur_fg, .cur_bg = cur_bg, .cur_attrs = cur_attrs, .scroll_top = scroll_top, .scroll_bottom = scroll_bottom, .saved_cx = saved_cx, .saved_cy = saved_cy, .alt = alt, .pending_wrap = pending_wrap };
+        panes[i] = .{ .id = id, .x = x, .y = y, .w = w, .h = h, .active = active, .curx = curx, .cury = cury, .grid_cols = gc, .grid_rows = gr, .cells = &.{}, .copy_offset = copy_offset, .mouse_mode = mouse_mode, .cur_fg = cur_fg, .cur_bg = cur_bg, .cur_attrs = cur_attrs, .scroll_top = scroll_top, .scroll_bottom = scroll_bottom, .saved_cx = saved_cx, .saved_cy = saved_cy, .alt = alt, .pending_wrap = pending_wrap, .dead = dead };
         if (has_saved) panes[i].saved_main = try readCells(alloc, &r, n);
         panes[i].cells = try readCells(alloc, &r, n);
         if ((try r.rd8()) != 0) {

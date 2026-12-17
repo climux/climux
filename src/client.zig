@@ -59,7 +59,7 @@ fn restoreTermios() void {
         std.posix.tcsetattr(0, .NOW, saved_termios) catch {};
         saved_valid = false;
     }
-    _ = c.write(1, "\x1b[0 q\x1b[?25h\x1b[0m\r\n", "\x1b[0 q\x1b[?25h\x1b[0m\r\n".len);
+    _ = c.write(1, "\x1b]2;\x07\x1b[0 q\x1b[?25h\x1b[0m\r\n", "\x1b]2;\x07\x1b[0 q\x1b[?25h\x1b[0m\r\n".len);
 }
 
 pub fn spawnDetachedServer() void {
@@ -118,18 +118,6 @@ fn sendHello(alloc: std.mem.Allocator, fd: i32, h: protocol.Hello) !void {
 }
 
 /// Build the OSC 52 sequence that hands `text` to the outer terminal.
-fn shortenHome(alloc: std.mem.Allocator, cwd: []const u8) ![]u8 {
-    const home_c = getenv("HOME") orelse return try alloc.dupe(u8, cwd);
-    const home = std.mem.span(home_c);
-    if (home.len > 0 and std.mem.startsWith(u8, cwd, home) and (cwd.len == home.len or cwd[home.len] == '/')) {
-        const rest = cwd[home.len..];
-        const out = try alloc.alloc(u8, 1 + rest.len);
-        out[0] = '~';
-        @memcpy(out[1..], rest);
-        return out;
-    }
-    return try alloc.dupe(u8, cwd);
-}
 
 fn clipboardSeq(alloc: std.mem.Allocator, text: []const u8) ![]u8 {
     const enc = std.base64.standard.Encoder;
@@ -299,6 +287,7 @@ const PaneState = struct {
     title: []const u8 = "",
     floating: bool = false,
     border_style: u8 = 1,
+    dead: bool = false,
 };
 
 fn freeSnapshot(alloc: std.mem.Allocator, s: protocol.Snapshot) void {
@@ -323,6 +312,15 @@ fn hostName(buf: []u8) []const u8 {
     const n = std.mem.indexOfScalar(u8, buf, 0) orelse buf.len;
     const dot = std.mem.indexOfScalar(u8, buf[0..n], '.') orelse n;
     return buf[0..dot];
+}
+
+fn shortenHome(alloc: std.mem.Allocator, path: []const u8) ![]u8 {
+    const home_c = getenv("HOME") orelse return try alloc.dupe(u8, path);
+    const home = std.mem.span(home_c);
+    if (home.len > 0 and std.mem.startsWith(u8, path, home) and (path.len == home.len or path[home.len] == '/')) {
+        return std.fmt.allocPrint(alloc, "~{s}", .{path[home.len..]});
+    }
+    return try alloc.dupe(u8, path);
 }
 
 fn statusSgr(theme: []const u8) []const u8 {
@@ -473,7 +471,8 @@ const CopyInput = struct {
                 'V' => return .copy_toggle_line,
                 'o' => return .copy_other_end,
                 0x16 => return .copy_toggle_rect, // Ctrl-V
-                '0', '^' => return .copy_line_start,
+                '0' => return .copy_line_start,
+                '^' => return .copy_line_first_nonblank,
                 '$' => return .copy_line_end,
                 'w' => return .copy_word_next,
                 'B' => return .copy_word_prev,
@@ -486,6 +485,8 @@ const CopyInput = struct {
                 'n' => return .copy_search_next,
                 'N' => return .copy_search_prev,
                 'y', '\r' => return .copy_yank,
+                'Y' => return .copy_yank_line,
+                'D' => return .copy_yank_end_of_line,
                 0x1b => {
                     self.state = .esc;
                     return null;
@@ -544,7 +545,7 @@ const CopyInput = struct {
     fn flush(self: *CopyInput) ?protocol.Action {
         if (self.state != .esc) return null;
         self.state = .normal;
-        return .copy_exit;
+        return .copy_cancel;
     }
 };
 
@@ -594,10 +595,10 @@ test "CopyInput maps copy-mode keys and escape forms" {
     try std.testing.expectEqual(protocol.Action.copy_end, copyAction("\x1b[4~").?);
     try std.testing.expect(copyAction("\x1b[9~") == null); // unknown CSI
     try std.testing.expect(copyAction("z") == null); // unbound key
-    // Lone ESC resolves to exit at the end of a read.
+    // Lone ESC resolves to cancel (clear selection / exit) at the end of a read.
     var ci = CopyInput{};
     try std.testing.expect(ci.feed(0x1b) == null);
-    try std.testing.expectEqual(protocol.Action.copy_exit, ci.flush().?);
+    try std.testing.expectEqual(protocol.Action.copy_cancel, ci.flush().?);
 }
 
 test "clipboardSeq encodes OSC 52 with base64" {
@@ -1325,6 +1326,8 @@ const Client = struct {
     search_matches: u16 = 0,
     search_reverse: bool = false,
     pane_pick_mode: bool = false,
+    pane_pick_val: u32 = 0,
+    pane_pick_len: u8 = 0,
     rename_mode: bool = false,
     rename_win: u16 = 0,
     rename_query: std.ArrayList(u8) = .empty,
@@ -1348,7 +1351,7 @@ const Client = struct {
 
     fn openWindowTabMenu(self: *Client, win_idx: u16, anchor_x: u16, anchor_y: u16) !void {
         self.clearMenu();
-        const labels = [_][]const u8{ "Rename", "Close" };
+        const labels = [_][]const u8{ "Rename", "New window", "Close" };
         for (labels) |name| {
             const dup = try self.alloc.dupe(u8, name);
             try self.menu_owned_labels.append(self.alloc, dup);
@@ -1591,11 +1594,32 @@ const Client = struct {
                 if (p.y > 0) draw(&out, self.alloc, top, p.x + @as(u16, @intCast(ti)), cstyle, label2[ti .. ti + 1], yoff);
             }
         }
+        for (self.panes.items) |p| {
+            if (!p.dead or p.w < 10 or p.h < 1) continue;
+            var dbuf: [96]u8 = undefined;
+            const msg: []const u8 = if (p.title.len > 0)
+                (std.fmt.bufPrint(&dbuf, " pane dead ({s}) - respawn: prefix+R ", .{p.title[0..@min(p.title.len, 24)]}) catch " pane dead - respawn: prefix+R ")
+            else
+                " pane dead - respawn: prefix+R ";
+            const mw: u16 = @intCast(@min(msg.len, @as(usize, p.w)));
+            const mx: u16 = p.x + (p.w -| mw) / 2;
+            const my: u16 = p.y + p.h / 2;
+            const ps = std.fmt.bufPrint(&tmp, "\x1b[{d};{d}H", .{ my + 1 + yoff, mx + 1 }) catch continue;
+            try out.appendSlice(self.alloc, ps);
+            try out.appendSlice(self.alloc, "\x1b[0;7;31m");
+            try out.appendSlice(self.alloc, msg[0..mw]);
+            try out.appendSlice(self.alloc, "\x1b[0m");
+        }
         if (self.pane_pick_mode) {
             for (self.panes.items) |p| {
                 if (p.w == 0 or p.h == 0) continue;
-                var idbuf: [16]u8 = undefined;
-                const label = std.fmt.bufPrint(&idbuf, " {d} ", .{p.id}) catch continue;
+                var idbuf: [96]u8 = undefined;
+                const tshow = p.title[0..@min(p.title.len, @as(usize, 24))];
+                const star: []const u8 = if (p.active) "*" else "";
+                const label = if (tshow.len > 0)
+                    (std.fmt.bufPrint(&idbuf, " {d}:{s}{s} {d}x{d} ", .{ p.id, tshow, star, p.w, p.h }) catch std.fmt.bufPrint(&idbuf, " {d}{s} {d}x{d} ", .{ p.id, star, p.w, p.h }) catch continue)
+                else
+                    (std.fmt.bufPrint(&idbuf, " {d}{s} {d}x{d} ", .{ p.id, star, p.w, p.h }) catch continue);
                 const lw: u16 = @intCast(@min(label.len, @as(usize, p.w)));
                 const lx: u16 = p.x + (p.w -| lw) / 2;
                 const ly: u16 = p.y + p.h / 2;
@@ -1686,11 +1710,12 @@ const Client = struct {
             const zmark: []const u8 = if (flag & protocol.WindowFlags.zoomed != 0) "Z" else "";
             const smark: []const u8 = if (flag & protocol.WindowFlags.sync != 0) "S" else "";
             const rmark: []const u8 = if (flag & protocol.WindowFlags.remain_failed != 0) "X" else if (flag & protocol.WindowFlags.remain != 0) "R" else "";
+            const mmark: []const u8 = if (flag & protocol.WindowFlags.marked != 0) "M" else "";
             const wnum = @as(u16, widx) + self.base_index;
             const t = if (wname.len > 0)
-                (std.fmt.bufPrint(&tbuf, " {d}:{s}{s}{s}{s}{s} ", .{ wnum, wname, mark, zmark, smark, rmark }) catch " ? ")
+                (std.fmt.bufPrint(&tbuf, " {d}:{s}{s}{s}{s}{s}{s} ", .{ wnum, wname, mark, zmark, smark, rmark, mmark }) catch " ? ")
             else
-                (std.fmt.bufPrint(&tbuf, " {d}{s}{s}{s}{s} ", .{ wnum, mark, zmark, smark, rmark }) catch " ? ");
+                (std.fmt.bufPrint(&tbuf, " {d}{s}{s}{s}{s}{s} ", .{ wnum, mark, zmark, smark, rmark, mmark }) catch " ? ");
             if (widx == self.win) {
                 try out.appendSlice(self.alloc, "\x1b[0m");
                 try out.appendSlice(self.alloc, t);
@@ -1723,7 +1748,8 @@ const Client = struct {
                 const qshow = q[0..@min(q.len, qmax)];
                 const qmore: []const u8 = if (q.len > qmax) "~" else "";
                 const dir: u8 = if (self.search_reverse) '?' else '/';
-                break :blk (std.fmt.bufPrint(&cbuf, "[copy +{d} {c}{s}{s} {d}m{s}] ", .{ copy_off, dir, qshow, qmore, self.search_matches, selm }) catch "[copy] ");
+                const hs: []const u8 = if (self.search_matches == 1) "hit" else "hits";
+                break :blk (std.fmt.bufPrint(&cbuf, "[copy +{d} {c}{s}{s} {d} {s}{s}] ", .{ copy_off, dir, qshow, qmore, self.search_matches, hs, selm }) catch "[copy] ");
             }
             if (copy_off > 0) break :blk (std.fmt.bufPrint(&cbuf, "[copy +{d} {d}:{d}{s}] ", .{ copy_off, copy_cr + 1, copy_cc + 1, selm }) catch "[copy] ");
             break :blk (std.fmt.bufPrint(&cbuf, "[copy {d}:{d}{s}] ", .{ copy_cr + 1, copy_cc + 1, selm }) catch "[copy] ");
@@ -1735,13 +1761,23 @@ const Client = struct {
                 const qshow = q[0..@min(q.len, qmax)];
                 const qmore: []const u8 = if (q.len > qmax) "~" else "";
                 const dir: u8 = if (self.search_reverse) '?' else '/';
-                break :blk (std.fmt.bufPrint(&cdraw, "\x1b[1m[copy +{d} {c}{s}{s} {d}m{s}]\x1b[22m ", .{ copy_off, dir, qshow, qmore, self.search_matches, selm }) catch "\x1b[1m[copy]\x1b[22m ");
+                const hs: []const u8 = if (self.search_matches == 1) "hit" else "hits";
+                break :blk (std.fmt.bufPrint(&cdraw, "\x1b[1m[copy +{d} {c}{s}{s} {d} {s}{s}]\x1b[22m ", .{ copy_off, dir, qshow, qmore, self.search_matches, hs, selm }) catch "\x1b[1m[copy]\x1b[22m ");
             }
             if (copy_off > 0) break :blk (std.fmt.bufPrint(&cdraw, "\x1b[1m[copy +{d} {d}:{d}{s}]\x1b[22m ", .{ copy_off, copy_cr + 1, copy_cc + 1, selm }) catch "\x1b[1m[copy]\x1b[22m ");
             break :blk (std.fmt.bufPrint(&cdraw, "\x1b[1m[copy {d}:{d}{s}]\x1b[22m ", .{ copy_cr + 1, copy_cc + 1, selm }) catch "\x1b[1m[copy]\x1b[22m ");
         } else "\x1b[1m[copy]\x1b[22m ";
-        const mode_label: []const u8 = if (in_copy) copy_label else if (self.readonly) "[RO] " else if (zoomed) "[zoom] " else if (synced) "[sync] " else if (mouse_on) "[mouse] " else "";
-        const mode_draw: []const u8 = if (in_copy) copy_draw else if (self.readonly) "\x1b[1m[RO]\x1b[22m " else if (zoomed) "\x1b[1m[zoom]\x1b[22m " else if (synced) "\x1b[1m[sync]\x1b[22m " else if (mouse_on) "\x1b[2m[mouse]\x1b[22m " else "";
+        var mlbuf: [48]u8 = undefined;
+        var mdrbuf: [96]u8 = undefined;
+        var mll: usize = 0;
+        var mdr: usize = 0;
+        const mode_label: []const u8 = if (self.prefix) "[prefix] " else if (in_copy) copy_label else if (self.readonly) "[RO] " else blk: {
+            if (zoomed) { const t = "[zoom] "; @memcpy(mlbuf[mll..][0..t.len], t); mll += t.len; const d = "\x1b[1m[zoom]\x1b[22m "; @memcpy(mdrbuf[mdr..][0..d.len], d); mdr += d.len; }
+            if (synced) { const t = "[sync] "; @memcpy(mlbuf[mll..][0..t.len], t); mll += t.len; const d = "\x1b[1m[sync]\x1b[22m "; @memcpy(mdrbuf[mdr..][0..d.len], d); mdr += d.len; }
+            if (mouse_on) { const t = "[mouse] "; @memcpy(mlbuf[mll..][0..t.len], t); mll += t.len; const d = "\x1b[2m[mouse]\x1b[22m "; @memcpy(mdrbuf[mdr..][0..d.len], d); mdr += d.len; }
+            break :blk mlbuf[0..mll];
+        };
+        const mode_draw: []const u8 = if (self.prefix) "\x1b[1;7m[prefix]\x1b[22;27m " else if (in_copy) copy_draw else if (self.readonly) "\x1b[1m[RO]\x1b[22m " else mdrbuf[0..mdr];
         var rbuf: [256]u8 = undefined;
         var rlen: usize = 0;
         const right_src: []const u8 = if (self.status_right.len > 0) self.status_right else self.cwd;
@@ -1866,9 +1902,15 @@ const Client = struct {
             try out.appendSlice(self.alloc, "\x1b[0m");
         } else if (self.pane_pick_mode) {
             const msg = "\x1b[0;1m";
-            const sr = std.fmt.bufPrint(&tmp, "\x1b[{d};1H{s}display-panes (press pane id)", .{ srow, msg }) catch "";
+            var pbuf: [64]u8 = undefined;
+            const prompt = if (self.pane_pick_len > 0)
+                (std.fmt.bufPrint(&pbuf, "display-panes: {d}", .{self.pane_pick_val}) catch "display-panes")
+            else
+                "display-panes (type pane id, Enter)";
+            const sr = std.fmt.bufPrint(&tmp, "\x1b[{d};1H{s}", .{ srow, msg }) catch "";
             try out.appendSlice(self.alloc, sr);
-            const used: usize = 30;
+            try out.appendSlice(self.alloc, prompt);
+            const used: usize = prompt.len;
             if (used < self.cols) for (used..self.cols) |_| try out.append(self.alloc, ' ');
             try out.appendSlice(self.alloc, "\x1b[0m");
         }
@@ -1927,6 +1969,11 @@ const Client = struct {
         const new_cwd = try shortenHome(self.alloc, snap.cwd);
         if (self.cwd.len > 0) self.alloc.free(self.cwd);
         self.cwd = new_cwd;
+        var tbuf: [256]u8 = undefined;
+        const wname_t = if (self.win < self.win_names.items.len) self.win_names.items[self.win] else "";
+        if (std.fmt.bufPrint(&tbuf, "\x1b]2;{s}:{s} - climux\x07", .{ self.name, wname_t })) |tseq| {
+            pty.writeAllRaw(1, tseq) catch {};
+        } else |_| {}
         for (self.panes.items) |p| { if (p.title.len > 0) self.alloc.free(p.title); p.grid.deinit(); }
         self.panes.clearRetainingCapacity();
         for (snap.panes) |sp| {
@@ -1957,7 +2004,7 @@ const Client = struct {
             }
             const tdup = try self.alloc.dupe(u8, sp.title);
             errdefer self.alloc.free(tdup);
-            try self.panes.append(self.alloc, .{ .id = sp.id, .x = sp.x, .y = sp.y, .w = sp.w, .h = sp.h, .active = sp.active, .grid = g, .copy_offset = sp.copy_offset, .copy_view = sp.copy_view, .mouse_mode = sp.mouse_mode, .title = tdup, .floating = sp.floating, .border_style = sp.border_style });
+            try self.panes.append(self.alloc, .{ .id = sp.id, .x = sp.x, .y = sp.y, .w = sp.w, .h = sp.h, .active = sp.active, .grid = g, .copy_offset = sp.copy_offset, .copy_view = sp.copy_view, .mouse_mode = sp.mouse_mode, .title = tdup, .floating = sp.floating, .border_style = sp.border_style, .dead = sp.dead });
         }
         // Any-motion reporting on the outer terminal only while some pane app
         // asked for it (1003 floods the socket otherwise).
@@ -2101,12 +2148,15 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                                 } else if (cl.menu_kind == .window_tab) {
                                     const win_idx = cl.menu_window;
                                     cl.clearMenu();
-                                    if (idx == 1) {
+                                    if (idx == 2) {
                                         var p: [3]u8 = undefined;
                                         p[0] = @intFromEnum(protocol.Action.select_window);
                                         std.mem.writeInt(u16, p[1..3], win_idx, .little);
                                         sendFrame(alloc, fd, .action, &p) catch {};
                                         const one = [_]u8{@intFromEnum(protocol.Action.kill_window)};
+                                        sendFrame(alloc, fd, .action, &one) catch {};
+                                    } else if (idx == 1) {
+                                        const one = [_]u8{@intFromEnum(protocol.Action.new_window)};
                                         sendFrame(alloc, fd, .action, &one) catch {};
                                     } else if (idx == 0) {
                                         cl.rename_mode = true;
@@ -2316,18 +2366,63 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                     continue;
                 }
                 if (cl.pane_pick_mode) {
-                    cl.pane_pick_mode = false;
-                    if (byte >= '0' and byte <= '9') {
-                        const want: u32 = byte - '0';
+                    if (byte == 0x1b or byte == 0x03 or byte == 'q') {
+                        cl.pane_pick_mode = false;
+                        cl.pane_pick_val = 0; cl.pane_pick_len = 0;
+                        cl.drawAll() catch {};
+                        continue;
+                    }
+                    if ((byte == 0x7f or byte == 0x08) and cl.pane_pick_len > 0) {
+                        cl.pane_pick_val /= 10;
+                        cl.pane_pick_len -= 1;
+                        cl.drawAll() catch {};
+                        continue;
+                    }
+                    if (byte >= '0' and byte <= '9' and cl.pane_pick_len < 6) {
+                        cl.pane_pick_val = cl.pane_pick_val * 10 + (byte - '0');
+                        cl.pane_pick_len += 1;
+                        var exact = false;
+                        var ambig = false;
+                        var vbuf: [8]u8 = undefined;
+                        const vs = std.fmt.bufPrint(&vbuf, "{d}", .{cl.pane_pick_val}) catch "";
                         for (cl.panes.items) |p| {
-                            if (p.id == want) {
+                            var pbuf: [8]u8 = undefined;
+                            const ps = std.fmt.bufPrint(&pbuf, "{d}", .{p.id}) catch continue;
+                            if (std.mem.eql(u8, ps, vs)) exact = true
+                            else if (ps.len > vs.len and std.mem.startsWith(u8, ps, vs)) ambig = true;
+                        }
+                        if (exact and !ambig) {
+                            for (cl.panes.items) |p| {
+                                if (p.id == cl.pane_pick_val) {
+                                    var pb = [_]u8{ @intFromEnum(protocol.Action.select_pane), 0, 0, 0, 0 };
+                                    std.mem.writeInt(u32, pb[1..5], p.id, .little);
+                                    sendFrame(alloc, fd, .action, &pb) catch {};
+                                    break;
+                                }
+                            }
+                            cl.pane_pick_mode = false;
+                            cl.pane_pick_val = 0; cl.pane_pick_len = 0;
+                        }
+                        cl.drawAll() catch {};
+                        continue;
+                    }
+                    if ((byte == '\r' or byte == '\n') and cl.pane_pick_len > 0) {
+                        for (cl.panes.items) |p| {
+                            if (p.id == cl.pane_pick_val) {
                                 var pb = [_]u8{ @intFromEnum(protocol.Action.select_pane), 0, 0, 0, 0 };
                                 std.mem.writeInt(u32, pb[1..5], p.id, .little);
                                 sendFrame(alloc, fd, .action, &pb) catch {};
                                 break;
                             }
                         }
+                        cl.pane_pick_mode = false;
+                        cl.pane_pick_val = 0; cl.pane_pick_len = 0;
+                        cl.drawAll() catch {};
+                        continue;
                     }
+                    // unknown key: cancel
+                    cl.pane_pick_mode = false;
+                    cl.pane_pick_val = 0; cl.pane_pick_len = 0;
                     cl.drawAll() catch {};
                     continue;
                 }
@@ -2411,13 +2506,16 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                                     } else if (cl.menu_kind == .window_tab) {
                                         const win_idx = cl.menu_window;
                                         cl.clearMenu();
-                                        if (idx == 1) {
+                                        if (idx == 2) {
                                             // Close
                                             var p: [3]u8 = undefined;
                                             p[0] = @intFromEnum(protocol.Action.select_window);
                                             std.mem.writeInt(u16, p[1..3], win_idx, .little);
                                             sendFrame(alloc, fd, .action, &p) catch {};
                                             const one = [_]u8{@intFromEnum(protocol.Action.kill_window)};
+                                            sendFrame(alloc, fd, .action, &one) catch {};
+                                        } else if (idx == 1) {
+                                            const one = [_]u8{@intFromEnum(protocol.Action.new_window)};
                                             sendFrame(alloc, fd, .action, &one) catch {};
                                         } else if (idx == 0) {
                                             // Rename
@@ -2468,11 +2566,12 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                         sendSearch(alloc, fd, if (byte == 'n') 0 else 1, cl.search_query.items) catch {};
                         continue;
                     }
+                    if (byte == 0x0c) { cl.drawAll() catch {}; continue; }
                     if (cl.copy_binds[byte]) |ba| {
                         switch (ba) {
                             .action => |act| {
                                 try actions.append(alloc, @intFromEnum(act));
-                                if (act == .copy_exit or act == .copy_yank) cl.copy_mode = false;
+                                if (act == .copy_exit or act == .copy_yank or act == .copy_yank_line or act == .copy_yank_end_of_line) cl.copy_mode = false;
                             },
                             else => {},
                         }
@@ -2481,12 +2580,17 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                     // Copy-mode keys never reach the pane; they become actions.
                     if (cl.copy_input.feed(byte)) |act| {
                         try actions.append(alloc, @intFromEnum(act));
-                        if (act == .copy_exit or act == .copy_yank) cl.copy_mode = false;
+                        if (act == .copy_exit or act == .copy_yank or act == .copy_yank_line or act == .copy_yank_end_of_line) cl.copy_mode = false;
                     }
                     continue;
                 }
                 if (cl.prefix) {
                     cl.prefix = false;
+                    cl.drawAll() catch {};
+                    if (byte == 0x0c) { // Ctrl-L refresh
+                        cl.drawAll() catch {};
+                        continue;
+                    }
                     if (byte == cl.prefix_byte) {
                         try fwd.append(alloc, byte);
                     } else if (cl.binds[byte]) |ba| {
@@ -2551,6 +2655,13 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                         ' ' => try actions.append(alloc, @intFromEnum(protocol.Action.layout_next)),
                         'P' => try actions.append(alloc, @intFromEnum(protocol.Action.toggle_popup)),
                         'o' => try actions.append(alloc, @intFromEnum(protocol.Action.rotate_panes)),
+                        'm' => try actions.append(alloc, @intFromEnum(protocol.Action.mark_pane)),
+                        'M' => try actions.append(alloc, @intFromEnum(protocol.Action.swap_marked)),
+                        'R' => try actions.append(alloc, @intFromEnum(protocol.Action.respawn_pane)),
+                        's', 'w' => {
+                            cl.openSessionMenu(sock_path, 1, cl.rows) catch {};
+                            cl.drawAll() catch {};
+                        },
                         '{' => try actions.append(alloc, @intFromEnum(protocol.Action.swap_pane_up)),
                         '}' => try actions.append(alloc, @intFromEnum(protocol.Action.swap_pane_down)),
                         ';' => try actions.append(alloc, @intFromEnum(protocol.Action.last_pane)),
@@ -2565,6 +2676,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                         },
                         'q' => {
                             cl.pane_pick_mode = true;
+                            cl.pane_pick_val = 0; cl.pane_pick_len = 0;
                             cl.drawAll() catch {};
                         },
                         '[' => {
@@ -2601,7 +2713,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                         .search => { cl.search_mode = true; cl.search_reverse = false; cl.drawAll() catch {}; },
                         .command => { cl.command_mode = true; cl.command_query.clearRetainingCapacity(); cl.command_query.appendSlice(alloc, cl.last_command.items) catch {}; cl.drawAll() catch {}; },
                         .session_menu => { cl.openSessionMenu(sock_path, 1, cl.rows) catch {}; cl.drawAll() catch {}; },
-                        .pane_pick => { cl.pane_pick_mode = true; cl.drawAll() catch {}; },
+                        .pane_pick => { cl.pane_pick_mode = true; cl.pane_pick_val = 0; cl.pane_pick_len = 0; cl.drawAll() catch {}; },
                         .action => |act| {
                             try actions.append(alloc, @intFromEnum(act));
                             if (act == .copy_mode) { cl.copy_mode = true; cl.copy_input = .{}; }
@@ -2609,6 +2721,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                     }
                 } else if (byte == cl.prefix_byte) {
                     cl.prefix = true;
+                    cl.drawAll() catch {};
                 } else {
                     try fwd.append(alloc, byte);
                 }
@@ -2625,7 +2738,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                 // Resolve a trailing lone ESC at the end of this read.
                 if (cl.copy_input.flush()) |act| {
                     try actions.append(alloc, @intFromEnum(act));
-                    if (act == .copy_exit or act == .copy_yank) cl.copy_mode = false;
+                    if (act == .copy_exit or act == .copy_yank or act == .copy_yank_line or act == .copy_yank_end_of_line) cl.copy_mode = false;
                 }
             }
             if (fwd.items.len > 0) sendFrame(alloc, fd, .input, fwd.items) catch {};
