@@ -541,32 +541,6 @@ fn runLayout(ctx: *cli.Context) !u8 {
     try buf.appendSlice(a.alloc, name);
     return try client.runAction(a.alloc, a.sock_path, t, buf.items);
 }
-fn runPopup(ctx: *cli.Context) !u8 {
-    const a = getApp(ctx);
-    var w: u16 = 0; var h: u16 = 0; var px: u16 = 0; var py: u16 = 0; var style: u8 = 0;
-    var t: []const u8 = "default";
-    var i: usize = 0;
-    const pos = ctx.positionals;
-    while (i < pos.len) : (i += 1) {
-        const p = pos[i];
-        if ((std.mem.eql(u8, p, "-w") or std.mem.eql(u8, p, "-h") or std.mem.eql(u8, p, "-x") or std.mem.eql(u8, p, "-y")) and i + 1 < pos.len) {
-            i += 1;
-            const v = std.fmt.parseInt(u16, pos[i], 10) catch 0;
-            if (std.mem.eql(u8, p, "-w")) w = v else if (std.mem.eql(u8, p, "-h")) h = v else if (std.mem.eql(u8, p, "-x")) px = v else py = v;
-        } else if (std.mem.eql(u8, p, "-t") and i + 1 < pos.len) { i += 1; t = pos[i]; }
-        else if (std.mem.eql(u8, p, "-B")) { style = 2; }
-    }
-    var buf = std.ArrayList(u8).empty;
-    defer buf.deinit(a.alloc);
-    try buf.append(a.alloc, @intFromEnum(protocol.Action.display_popup));
-    var tmp2: [2]u8 = undefined;
-    std.mem.writeInt(u16, &tmp2, w, .little); try buf.appendSlice(a.alloc, &tmp2);
-    std.mem.writeInt(u16, &tmp2, h, .little); try buf.appendSlice(a.alloc, &tmp2);
-    std.mem.writeInt(u16, &tmp2, px, .little); try buf.appendSlice(a.alloc, &tmp2);
-    std.mem.writeInt(u16, &tmp2, py, .little); try buf.appendSlice(a.alloc, &tmp2);
-    try buf.append(a.alloc, style);
-    return try client.runAction(a.alloc, a.sock_path, t, buf.items);
-}
 fn runWindowLast(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
     const t = if (ctx.positionals.len > 0) ctx.positionals[0] else "default";
@@ -858,7 +832,6 @@ const window_remain = cli.Command{ .name = "remain", .about = "Cycle remain-on-e
 const window_sync = cli.Command{ .name = "sync", .about = "Toggle synchronize-panes: window sync [TARGET]", .run = runWindowSync };
 const window_rotate = cli.Command{ .name = "rotate", .about = "Rotate panes: window rotate [TARGET]", .run = runWindowRotate };
 const window_layout = cli.Command{ .name = "layout", .about = "Select layout: window layout NAME [TARGET] (tiled|even-h|even-v|main-h|main-v|next|<layout-string>)", .run = runLayout };
-const window_popup = cli.Command{ .name = "popup", .about = "Toggle popup: window popup [-w N] [-h N] [-x N] [-y N] [-t TARGET]", .run = runPopup };
 const window_move = cli.Command{ .name = "move", .about = "Move active window to session: window move DST-SESSION [SRC-TARGET]", .run = runWindowMove };
 const window_swap = cli.Command{ .name = "swap", .about = "Swap windows: window swap INDEX [TARGET] or window swap A B [TARGET]", .run = runWindowSwap };
 
@@ -891,7 +864,7 @@ const pane_title = cli.Command{ .name = "title", .about = "Print active pane tit
 const pane_path = cli.Command{ .name = "path", .about = "Print active pane path: pane path [TARGET]", .run = runPanePath };
 const pane_pid = cli.Command{ .name = "pid", .about = "Print active pane pid: pane pid [TARGET]", .run = runPanePid };
 
-const window_cmd = cli.Command{ .name = "window", .about = "Manage windows", .run = runWindow, .on_unknown_command = unknownWindow, .commands = &.{ &window_new, &window_list, &window_kill, &window_select, &window_id, &window_name_cmd, &window_rename, &window_next, &window_prev, &window_last, &window_respawn, &window_monitor, &window_remain, &window_sync, &window_rotate, &window_layout, &window_popup, &window_move, &window_swap } };
+const window_cmd = cli.Command{ .name = "window", .about = "Manage windows", .run = runWindow, .on_unknown_command = unknownWindow, .commands = &.{ &window_new, &window_list, &window_kill, &window_select, &window_id, &window_name_cmd, &window_rename, &window_next, &window_prev, &window_last, &window_respawn, &window_monitor, &window_remain, &window_sync, &window_rotate, &window_layout, &window_move, &window_swap } };
 const pane_cmd = cli.Command{ .name = "pane", .about = "Manage panes", .run = runPane, .on_unknown_command = unknownPane, .commands = &.{ &pane_list, &pane_kill, &pane_select, &pane_send, &pane_capture, &pane_id, &pane_title, &pane_path, &pane_pid, &pane_swap, &pane_resize, &pane_split, &pane_break, &pane_respawn, &pane_last, &pane_zoom, &pane_pipe, &pane_mark, &pane_swap_marked, &pane_join, &pane_clear, &pane_copy_mode, &pane_paste, &pane_copy_exit, &pane_search_next, &pane_search_prev } };
 
 const root = cli.Command{

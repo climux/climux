@@ -209,7 +209,6 @@ fn parseActionName(name: []const u8) ?BindAction {
         .{ "zoom-toggle", protocol.Action.zoom_toggle },
         .{ "copy-mode", protocol.Action.copy_mode },
         .{ "layout-next", protocol.Action.layout_next },
-        .{ "toggle-popup", protocol.Action.toggle_popup },
         .{ "rotate-panes", protocol.Action.rotate_panes },
     };
     inline for (map) |e| {
