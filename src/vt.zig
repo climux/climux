@@ -313,6 +313,7 @@ pub const Grid = struct {
     rows: usize,
     cells: []Cell,
     saved_main: ?[]Cell = null,
+    saved_row_wrap: ?[]bool = null,
     saved_cx: usize = 0, // DECSC / CSI s (serialized in PaneSnap)
     saved_cy: usize = 0,
     saved_fg: u32 = default_color,
@@ -399,6 +400,7 @@ pub const Grid = struct {
     pub fn deinit(g: *Grid) void {
         g.alloc.free(g.cells);
         if (g.saved_main) |s| g.alloc.free(s);
+        if (g.saved_row_wrap) |rw| g.alloc.free(rw);
         if (g.clipboard) |c| g.alloc.free(c);
         for (g.links.items) |s| g.alloc.free(s);
         g.links.deinit(g.alloc);
@@ -625,6 +627,14 @@ pub const Grid = struct {
             const ns = try resizeCopy(g.alloc, s, old_cols, new_cols, new_rows, old_rows, 0);
             g.alloc.free(s);
             g.saved_main = ns;
+            if (g.saved_row_wrap) |rw| {
+                const nrw = try g.alloc.alloc(bool, new_rows);
+                @memset(nrw, false);
+                const copy_n = @min(old_rows, new_rows);
+                @memcpy(nrw[0..copy_n], rw[0..copy_n]);
+                g.alloc.free(rw);
+                g.saved_row_wrap = nrw;
+            }
         }
         if (new_cols != old_cols) {
             const nt = try g.alloc.alloc(bool, new_cols);
@@ -672,6 +682,14 @@ pub const Grid = struct {
             const ns = try resizeCopy(g.alloc, s, g.cols, c, r, g.rows, 0);
             g.alloc.free(s);
             g.saved_main = ns;
+            if (g.saved_row_wrap) |rw| {
+                const nrw = try g.alloc.alloc(bool, r);
+                @memset(nrw, false);
+                const copy_n = @min(g.rows, r);
+                @memcpy(nrw[0..copy_n], rw[0..copy_n]);
+                g.alloc.free(rw);
+                g.saved_row_wrap = nrw;
+            }
         }
         if (c != g.cols) {
             const nt = try g.alloc.alloc(bool, c);
@@ -811,6 +829,10 @@ pub const Grid = struct {
         @memcpy(s, g.cells);
         if (g.saved_main) |old| g.alloc.free(old);
         g.saved_main = s;
+        const rw = try g.alloc.alloc(bool, g.row_wrap.len);
+        @memcpy(rw, g.row_wrap);
+        if (g.saved_row_wrap) |oldrw| g.alloc.free(oldrw);
+        g.saved_row_wrap = rw;
         if (save_cursor) { g.alt_cx = g.cx; g.alt_cy = g.cy; }
         @memset(g.cells, .{});
         @memset(g.row_wrap, false);
@@ -826,7 +848,11 @@ pub const Grid = struct {
             g.alloc.free(s);
             g.saved_main = null;
         } else @memset(g.cells, .{});
-        @memset(g.row_wrap, false);
+        if (g.saved_row_wrap) |rw| {
+            if (rw.len == g.row_wrap.len) @memcpy(g.row_wrap, rw) else @memset(g.row_wrap, false);
+            g.alloc.free(rw);
+            g.saved_row_wrap = null;
+        } else @memset(g.row_wrap, false);
         g.alt = false;
         if (restore_cursor) { g.cx = @min(g.cols - 1, g.alt_cx); g.cy = @min(g.rows - 1, g.alt_cy); }
         g.pending_wrap = false;

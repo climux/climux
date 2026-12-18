@@ -2303,16 +2303,20 @@ fn flushPaste(cl: *Client, alloc: std.mem.Allocator, fd: i32) void {
         for (payload) |b| { if (b >= 0x20 and b < 0x7f) cl.command_query.append(alloc, b) catch {}; }
         cl.drawAll() catch {};
     } else if (cl.menu == null and !cl.help_mode and !cl.confirm_mode and !cl.copy_mode and !cl.pane_pick_mode) {
-        const want_bracket = if (cl.activePane()) |ap| ap.bracketed_paste else false;
-        if (want_bracket) {
-            var buf = std.ArrayList(u8).empty;
-            defer buf.deinit(alloc);
-            buf.appendSlice(alloc, "\x1b[200~") catch return;
-            buf.appendSlice(alloc, payload) catch return;
-            buf.appendSlice(alloc, "\x1b[201~") catch return;
-            sendFrame(alloc, fd, .input, buf.items) catch {};
+        if (cl.readonly) {
+            // readonly: do not forward input
         } else {
-            sendFrame(alloc, fd, .input, payload) catch {};
+            const want_bracket = if (cl.activePane()) |ap| ap.bracketed_paste else false;
+            if (want_bracket) {
+                var buf = std.ArrayList(u8).empty;
+                defer buf.deinit(alloc);
+                buf.appendSlice(alloc, "\x1b[200~") catch return;
+                buf.appendSlice(alloc, payload) catch return;
+                buf.appendSlice(alloc, "\x1b[201~") catch return;
+                sendFrame(alloc, fd, .input, buf.items) catch {};
+            } else {
+                sendFrame(alloc, fd, .input, payload) catch {};
+            }
         }
     }
     cl.paste_buf.clearRetainingCapacity();

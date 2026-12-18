@@ -583,27 +583,30 @@ pub const Server = struct {
 
     fn newWindow(s: *Server, sess: *Session, cols: u16, rows: u16, cwd: ?[]const u8) !*Window {
         const w = try s.alloc.create(Window);
+        errdefer s.alloc.destroy(w);
         const p = try s.newPaneWithCwd(sess, w, cols, rows, cwd);
         w.* = .{ .tree = try layout.Node.leaf(s.alloc, p.id), .active_pane = p.id, .last_output = time(null) };
         if (cwd) |d| {
             const bn = baseName(d);
-            if (bn.len > 0) w.name = s.alloc.dupe(u8, bn) catch "";
+            if (bn.len > 0) w.name = s.alloc.dupe(u8, bn) catch &.{};
         }
-        // back-pointer: pane created with w before w.tree set; fix session/window refs
         p.window = w;
         try sess.windows.append(s.alloc, w);
         return w;
     }
     fn newSession(s: *Server, name: []const u8, cols: u16, rows: u16, cwd: ?[]const u8) !*Session {
         const sess = try s.alloc.create(Session);
+        errdefer s.alloc.destroy(sess);
         sess.* = .{ .name = try s.alloc.dupe(u8, name), .cols = cols, .rows = rows };
+        errdefer s.alloc.free(sess.name);
         try s.sessions.append(s.alloc, sess);
         const w = try s.alloc.create(Window);
+        errdefer s.alloc.destroy(w);
         const p = try s.newPaneWithCwd(sess, w, cols, rows, cwd);
         w.* = .{ .tree = try layout.Node.leaf(s.alloc, p.id), .active_pane = p.id, .last_output = time(null) };
         if (cwd) |d| {
             const bn = baseName(d);
-            if (bn.len > 0) w.name = s.alloc.dupe(u8, bn) catch "";
+            if (bn.len > 0) w.name = s.alloc.dupe(u8, bn) catch &.{};
         }
         p.window = w;
         try sess.windows.append(s.alloc, w);
@@ -792,14 +795,16 @@ pub const Server = struct {
         for (s.panes.items, 0..) |p, i| {
             if (p == pane) { _ = s.panes.swapRemove(i); break; }
         }
+        const dead_id = pane.id;
         s.alloc.destroy(pane);
         win.zoomed = false;
+        if (win.last_pane == dead_id) win.last_pane = 0;
         var scratch: layout.Node = undefined;
-        if (win.tree.kind == .leaf and win.tree.kind.leaf == pane.id) {
+        if (win.tree.kind == .leaf and win.tree.kind.leaf == dead_id) {
             removeWindowWithPanesGone(s, sess, win);
             return;
         }
-        if (layout.removeLeaf(win.tree, pane.id, &scratch)) |repl| {
+        if (layout.removeLeaf(win.tree, dead_id, &scratch)) |repl| {
             if (repl != win.tree) win.tree = repl;
         }
         var ids = std.ArrayList(u32).empty;
@@ -812,7 +817,10 @@ pub const Server = struct {
         var still = false;
         for (ids.items) |id| if (id == win.active_pane) { still = true; };
         if (!still) {
-            win.active_pane = ids.items[0];
+            var next_id = ids.items[0];
+            for (ids.items) |id| { if (id == win.last_pane) { next_id = id; break; } }
+            win.active_pane = next_id;
+            if (win.last_pane == win.active_pane) win.last_pane = 0;
             if (s.findPane(win.active_pane)) |p| s.sendFocus(p, true);
         }
         s.relayout(sess) catch {};
@@ -830,6 +838,9 @@ pub const Server = struct {
         }
         if (win.name.len > 0) s.alloc.free(win.name);
         s.alloc.destroy(win);
+        if (sess.copy) |cp| {
+            if (s.findPane(cp.pane) == null) sess.copy = null;
+        }
         if (sess.active_win >= sess.windows.items.len and sess.windows.items.len > 0) sess.active_win = sess.windows.items.len - 1;
         if (sess.last_win >= sess.windows.items.len and sess.windows.items.len > 0) sess.last_win = sess.windows.items.len - 1;
         if (sess.windows.items.len == 0) {
@@ -866,6 +877,7 @@ pub const Server = struct {
         for (s.panes.items) |p| if (p.session == sess) doomed.append(s.alloc, p) catch {};
         for (doomed.items) |p| {
             pty.closeFd(p.fd);
+            if (p.pipe_fd >= 0) pty.closeFd(p.pipe_fd);
             pty.killPid(p.pid, 9);
             if (p.cwd_cache.len > 0) s.alloc.free(p.cwd_cache);
             if (p.comm_cache.len > 0) s.alloc.free(p.comm_cache);
@@ -1586,7 +1598,7 @@ pub const Server = struct {
         const shift = ev.mods & protocol.MouseMods.shift != 0;
 
         // App tracks the mouse: forward (Shift is the local-selection override).
-        if (!shift and g.mouse_mode != 0) {
+        if (!shift and g.mouse_mode != 0 and !pane.dead and pane.fd >= 0) {
             if (ev.kind == protocol.MouseKind.press and win.active_pane != pane.id) {
                 const old = win.active_pane;
                 win.last_pane = old;
@@ -2349,10 +2361,10 @@ pub const Server = struct {
                         if (activeWindow(sess)) |win| {
                             if (win.sync) {
                                 for (s.panes.items) |p| {
-                                    if (p.session == sess and p.window == win and !p.dead) pty.writeAllRaw(p.fd, payload) catch {};
+                                    if (p.session == sess and p.window == win and !p.dead and p.fd >= 0) pty.writeAllRaw(p.fd, payload) catch {};
                                 }
                             } else if (s.activePane(sess)) |p| {
-                                if (!p.dead) pty.writeAllRaw(p.fd, payload) catch {};
+                                if (!p.dead and p.fd >= 0) pty.writeAllRaw(p.fd, payload) catch {};
                             }
                         }
                     }
