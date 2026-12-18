@@ -7,7 +7,7 @@ PTY); clients attach to a session over a Unix socket. Sessions survive client
 detach — they live in the server process until the server exits. The VT layer
 supports 256-color and 24-bit truecolor (RGB SGR) passthrough. Alt-screen
 enter/exit resets origin/scroll region for common full-screen TUIs. CSI numeric
-params are saturated to avoid overflow. Origin-mode cursor moves (CUP/CUU/CUD/CNL/CPL/VPR/VPA, CHA/CUF/CUB/HPR/HPA horizontal-only) are clamped/verified for scroll region (VT-tested). Wide chars wrap cleanly at the last column (no clobber when autowrap is off; no out-of-row continuation write; overwriting/erasing wide-char lead/continuation clears orphan halves). Cursor moves and restores clear pending wrap.
+params are saturated to avoid overflow. Origin-mode cursor moves (CUP/CUU/CUD/CNL/CPL/VPR/VPA, CHA/CUF/CUB/HPR/HPA horizontal-only) are clamped/verified for scroll region (VT-tested). Wide chars wrap cleanly at the last column (no clobber when autowrap is off; no out-of-row continuation write; overwriting/erasing wide-char lead/continuation clears orphan halves). Cursor moves and restores clear pending wrap. IRM (insert/replace mode) is supported.
 
 Supported platforms: Linux, macOS, FreeBSD (Windows not supported).
 

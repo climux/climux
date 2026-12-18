@@ -649,6 +649,7 @@ pub const Server = struct {
                     .grid_cols = @intCast(g.cols), .grid_rows = @intCast(g.rows),
                     .cells = cells, .copy_offset = @intCast(off),
                     .mouse_mode = g.mouse_mode,
+                    .bracketed_paste = g.bracketed_paste,
                     .cur_fg = g.cur_fg, .cur_bg = g.cur_bg, .cur_attrs = g.cur_attrs,
                     .scroll_top = @intCast(g.scroll_top), .scroll_bottom = @intCast(g.scroll_bottom),
                     .saved_cx = @intCast(g.saved_cx), .saved_cy = @intCast(g.saved_cy),

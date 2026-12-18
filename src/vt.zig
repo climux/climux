@@ -242,6 +242,7 @@ pub const Grid = struct {
     bracketed_paste: bool = false, // ?2004
     focus_events: bool = false, // ?1004
     sync_update: bool = false, // ?2026 (buffered by caller; we track for DECRQM)
+    irm: bool = false, // IRM mode 4
     last_cp: u21 = ' ', // for REP (CSI b)
     sgr_stack: [16]SgrState = [_]SgrState{.{ .fg = default_color, .bg = default_color, .ul = default_color, .attrs = 0 }} ** 16,
     sgr_stack_len: u8 = 0,
@@ -415,6 +416,11 @@ pub const Grid = struct {
                 return;
             }
         }
+        if (g.irm and w == 1) {
+            const base = g.cy * g.cols;
+            if (g.cx + 1 < g.cols) std.mem.copyBackwards(Cell, g.cells[base + g.cx + 1 .. base + g.cols], g.cells[base + g.cx .. base + g.cols - 1]);
+            g.cells[base + g.cx] = g.blank();
+        }
         // Overwriting a wide-char continuation clears the orphaned lead.
         if (g.cx > 0 and g.cells[g.cy * g.cols + g.cx].cp == 0) g.cells[g.cy * g.cols + g.cx - 1] = g.blank();
         // Overwriting a wide-char lead with a narrow char clears stale continuation.
@@ -480,6 +486,7 @@ pub const Grid = struct {
         g.pending_wrap = false;
         g.autowrap = true; g.origin_mode = false; g.cursor_visible = true;
         g.bracketed_paste = false; g.focus_events = false; g.sync_update = false;
+        g.irm = false;
         g.mouse_mode = 0;
         g.cursor_style = 0; g.cursor_blink = true;
         g.saved_cx = 0; g.saved_cy = 0;
@@ -501,7 +508,7 @@ pub const Grid = struct {
         g.scroll_top = 0; g.scroll_bottom = g.rows - 1;
         g.pending_wrap = false;
         g.autowrap = true; g.origin_mode = false; g.cursor_visible = true;
-        g.bracketed_paste = false; g.focus_events = false; g.sync_update = false; g.last_cp = ' ';
+        g.bracketed_paste = false; g.focus_events = false; g.sync_update = false; g.irm = false; g.last_cp = ' ';
         g.mouse_mode = 0;
         g.cursor_style = 0; g.cursor_blink = true;
         g.sgr_stack_len = 0;
@@ -810,6 +817,14 @@ pub const Grid = struct {
                             else => {},
                         }
                     }
+                } else if (!g.csi_special) {
+                    const on = final == 'h';
+                    for (params) |mode| {
+                        switch (mode) {
+                            4 => g.irm = on,
+                            else => {},
+                        }
+                    }
                 }
             },
             'n' => {
@@ -857,7 +872,7 @@ pub const Grid = struct {
                 const set: bool = switch (mode) {
                     1 => false, // DECCKM
                     3 => false, // DECCOLM (80/132 columns, not implemented)
-                    4 => false, // IRM (not implemented)
+                    4 => g.irm,
                     5 => false, // DECSCNM reverse video (not implemented)
                     40 => false, // allow 80/132 mode (not implemented)
                     6 => g.origin_mode,
@@ -893,6 +908,19 @@ pub const Grid = struct {
                     },
                 };
                 const s = std.fmt.bufPrint(&tmp, "\x1b[?{d};{d}$y", .{ mode, @as(u8, if (set) 1 else 2) }) catch "";
+                try resp.appendSlice(alloc, s);
+            } else if (!g.csi_private and g.csi_dollar) {
+                var tmp: [32]u8 = undefined;
+                const mode: i32 = if (n > 0) params[0] else 0;
+                const set: bool = switch (mode) {
+                    4 => g.irm,
+                    else => {
+                        const s = std.fmt.bufPrint(&tmp, "\x1b[{d};0$y", .{mode}) catch "";
+                        try resp.appendSlice(alloc, s);
+                        return;
+                    },
+                };
+                const s = std.fmt.bufPrint(&tmp, "\x1b[{d};{d}$y", .{ mode, @as(u8, if (set) 1 else 2) }) catch "";
                 try resp.appendSlice(alloc, s);
             } else if (!g.csi_private and !g.csi_dollar and g.csi_len > 0 and g.csi_buf[0] == '!') {
                 g.softReset();
@@ -2080,4 +2108,26 @@ test "ECH erase continuation clears orphan lead" {
     try std.testing.expectEqual(@as(u21, ' '), g.cellAt(0, 0).cp);
     try std.testing.expectEqual(@as(u21, ' '), g.cellAt(1, 0).cp);
     try std.testing.expectEqual(@as(u21, 'B'), g.cellAt(2, 0).cp);
+}
+
+test "IRM inserts characters and DECRQM reports mode 4" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 5, 2);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("AC", &resp);
+    try g.feed("\x1b[1;2H", &resp);
+    try g.feed("\x1b[4h", &resp); // IRM on
+    try g.feed("B", &resp);
+    try std.testing.expectEqual(@as(u21, 'A'), g.cellAt(0, 0).cp);
+    try std.testing.expectEqual(@as(u21, 'B'), g.cellAt(1, 0).cp);
+    try std.testing.expectEqual(@as(u21, 'C'), g.cellAt(2, 0).cp);
+    resp.clearRetainingCapacity();
+    try g.feed("\x1b[4$p", &resp); // DECRQM
+    try std.testing.expectEqualStrings("\x1b[4;1$y", resp.items);
+    resp.clearRetainingCapacity();
+    try g.feed("\x1b[4l", &resp); // IRM off
+    try g.feed("\x1b[4$p", &resp);
+    try std.testing.expectEqualStrings("\x1b[4;2$y", resp.items);
 }

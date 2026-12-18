@@ -284,6 +284,7 @@ const PaneState = struct {
     copy_offset: u16 = 0, // > 0: cells are the copy-mode viewport, suppress output
     copy_view: ?protocol.CopyView = null, // selection rect + copy cursor (viewport coords)
     mouse_mode: u8 = 0, // app-requested mouse tracking bits (vt.mouse_*)
+    bracketed_paste: bool = false,
     title: []const u8 = "",
     border_style: u8 = 1,
     dead: bool = false,
@@ -1557,6 +1558,8 @@ const Client = struct {
     win_flags: std.ArrayList(u8) = .empty,
     prefix: bool = false,
     prefix_byte: u8 = 0x01,
+    prefix_seq: u8 = 0, // 0 none,1 esc,2 csi,3 ss3
+    prefix_param: u8 = 0,
     binds: [256]?config.BindAction = [_]?config.BindAction{null} ** 256,
     root_binds: [256]?config.BindAction = [_]?config.BindAction{null} ** 256,
     copy_binds: [256]?config.BindAction = [_]?config.BindAction{null} ** 256,
@@ -1602,6 +1605,10 @@ const Client = struct {
     completion_base_len: usize = 0,
     completion_query_len: usize = 0,
     completion_idx: usize = 0,
+
+    paste_capturing: bool = false,
+    paste_state: u8 = 0,
+    paste_buf: std.ArrayList(u8) = .empty,
 
     fn menuRect(self: *const Client) ?Rect {
         const m = self.menu orelse return null;
@@ -1858,7 +1865,7 @@ const Client = struct {
                 " c new  n/p/Tab next/prev win",
                 " 0-9 win  ,/$ rename win/ses ",
                 " \\ - split v/h      . move   ",
-                " h j k l focus  H J K L size ",
+                " h/j/k/l/arrows focus HJKL/S-arrows size ",
                 " z zoom  o rotate  space lay ",
                 " [ copy  / search  : command ",
                 " s/w sessions  q panes  ?help",
@@ -2307,7 +2314,7 @@ const Client = struct {
             }
             const tdup = try self.alloc.dupe(u8, sp.title);
             errdefer self.alloc.free(tdup);
-            try self.panes.append(self.alloc, .{ .id = sp.id, .x = sp.x, .y = sp.y, .w = sp.w, .h = sp.h, .active = sp.active, .grid = g, .copy_offset = sp.copy_offset, .copy_view = sp.copy_view, .mouse_mode = sp.mouse_mode, .title = tdup, .border_style = sp.border_style, .dead = sp.dead });
+            try self.panes.append(self.alloc, .{ .id = sp.id, .x = sp.x, .y = sp.y, .w = sp.w, .h = sp.h, .active = sp.active, .grid = g, .copy_offset = sp.copy_offset, .copy_view = sp.copy_view, .mouse_mode = sp.mouse_mode, .bracketed_paste = sp.bracketed_paste, .title = tdup, .border_style = sp.border_style, .dead = sp.dead });
         }
         // Any-motion reporting on the outer terminal only while some pane app
         // asked for it (1003 floods the socket otherwise).
@@ -2335,6 +2342,63 @@ fn termSize() struct { cols: u16, rows: u16 } {
     return .{ .cols = 80, .rows = 23 };
 }
 
+fn flushPaste(cl: *Client, alloc: std.mem.Allocator, fd: i32) void {
+    const payload = cl.paste_buf.items;
+    if (cl.search_mode) {
+        for (payload) |b| { if (b >= 0x20 and b < 0x7f) cl.search_query.append(alloc, b) catch {}; }
+        cl.drawAll() catch {};
+    } else if (cl.rename_mode) {
+        for (payload) |b| { if (b >= 0x20 and b < 0x7f) cl.rename_query.append(alloc, b) catch {}; }
+        cl.drawAll() catch {};
+    } else if (cl.command_mode) {
+        for (payload) |b| { if (b >= 0x20 and b < 0x7f) cl.command_query.append(alloc, b) catch {}; }
+        cl.drawAll() catch {};
+    } else if (cl.menu == null and !cl.help_mode and !cl.confirm_mode and !cl.copy_mode and !cl.pane_pick_mode) {
+        const want_bracket = if (cl.activePane()) |ap| ap.bracketed_paste else false;
+        if (want_bracket) {
+            var buf = std.ArrayList(u8).empty;
+            defer buf.deinit(alloc);
+            buf.appendSlice(alloc, "\x1b[200~") catch return;
+            buf.appendSlice(alloc, payload) catch return;
+            buf.appendSlice(alloc, "\x1b[201~") catch return;
+            sendFrame(alloc, fd, .input, buf.items) catch {};
+        } else {
+            sendFrame(alloc, fd, .input, payload) catch {};
+        }
+    }
+    cl.paste_buf.clearRetainingCapacity();
+    cl.paste_capturing = false;
+    cl.paste_state = 0;
+}
+
+fn filterPaste(cl: *Client, alloc: std.mem.Allocator, fd: i32, chunk: []const u8, out: *std.ArrayList(u8)) void {
+    // Detect ESC[200~ ... ESC[201~. State: 0 normal,1 esc,2 [,3 2,4 0,5 0(start)/1(end),6 ~
+    for (chunk) |byte| {
+        if (cl.paste_capturing) {
+            cl.paste_buf.append(alloc, byte) catch {};
+            const items = cl.paste_buf.items;
+            if (items.len >= 6 and std.mem.eql(u8, items[items.len - 6 ..], "\x1b[201~")) {
+                cl.paste_buf.shrinkRetainingCapacity(items.len - 6);
+                flushPaste(cl, alloc, fd);
+            }
+            continue;
+        }
+        switch (cl.paste_state) {
+            0 => if (byte == 0x1b) { cl.paste_state = 1; } else { out.append(alloc, byte) catch {}; },
+            1 => if (byte == '[') { cl.paste_state = 2; } else { out.append(alloc, 0x1b) catch {}; out.append(alloc, byte) catch {}; cl.paste_state = 0; },
+            2 => if (byte == '2') { cl.paste_state = 3; } else { out.appendSlice(alloc, "\x1b[") catch {}; out.append(alloc, byte) catch {}; cl.paste_state = 0; },
+            3 => if (byte == '0') { cl.paste_state = 4; } else { out.appendSlice(alloc, "\x1b[2") catch {}; out.append(alloc, byte) catch {}; cl.paste_state = 0; },
+            4 => if (byte == '0') { cl.paste_state = 5; } else { out.appendSlice(alloc, "\x1b[20") catch {}; out.append(alloc, byte) catch {}; cl.paste_state = 0; },
+            5 => if (byte == '~') {
+                cl.paste_capturing = true;
+                cl.paste_state = 0;
+                cl.paste_buf.clearRetainingCapacity();
+            } else { out.appendSlice(alloc, "\x1b[200") catch {}; out.append(alloc, byte) catch {}; cl.paste_state = 0; },
+            else => { out.append(alloc, byte) catch {}; cl.paste_state = 0; },
+        }
+    }
+}
+
 pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, name: []const u8, cfg: config.Config, detach_others: bool, readonly: bool, switch_to: *?[]u8) !u8 {
     switch_to.* = null;
     try ensureServer(alloc, sock_path);
@@ -2355,6 +2419,9 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
     // Mouse reporting from the outer terminal; restored on every exit path.
     if (cfg.mouse) pty.writeAllRaw(1, "\x1b[?1000h\x1b[?1002h\x1b[?1006h") catch {};
     defer if (cfg.mouse) pty.writeAllRaw(1, "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l") catch {};
+    // Bracketed paste from outer terminal so pane apps (nvim etc.) keep formatting.
+    pty.writeAllRaw(1, "\x1b[?2004h") catch {};
+    defer pty.writeAllRaw(1, "\x1b[?2004l") catch {};
 
     var cl = Client{ .alloc = alloc, .name = try alloc.dupe(u8, ""), .prefix_byte = cfg.prefix, .mouse = cfg.mouse, .base_index = cfg.base_index, .theme = cfg.theme, .pane_border_status = cfg.pane_border_status, .status_top = cfg.status_position == 1, .status_left = cfg.status_left, .status_right = cfg.status_right, .status_interval = cfg.status_interval, .binds = cfg.binds, .root_binds = cfg.root_binds, .copy_binds = cfg.copy_binds };
     cl.readonly = readonly;
@@ -2374,6 +2441,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
         cl.rename_query.deinit(alloc);
         cl.command_query.deinit(alloc);
         cl.last_command.deinit(alloc);
+        cl.paste_buf.deinit(alloc);
     }
     var inbuf = std.ArrayList(u8).empty;
     defer inbuf.deinit(alloc);
@@ -2412,18 +2480,22 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                 sendFrame(alloc, fd, .detach, "") catch {};
                 break;
             }
+            var paste_filtered = std.ArrayList(u8).empty;
+            defer paste_filtered.deinit(alloc);
+            filterPaste(&cl, alloc, fd, stdinbuf[0..n], &paste_filtered);
+            const inbytes = paste_filtered.items;
             // Mouse reports are terminal events, not keys: strip them from the
             // chunk (in place) before the copy/prefix machines see the bytes.
+            var keptbuf: [8192]u8 = undefined;
             var kept: usize = 0;
             var mi: usize = 0;
-            while (mi < n) {
+            while (mi < inbytes.len) {
                 if (!cl.mouse) {
-                    stdinbuf[kept] = stdinbuf[mi];
-                    kept += 1;
+                    if (kept < keptbuf.len) { keptbuf[kept] = inbytes[mi]; kept += 1; }
                     mi += 1;
                     continue;
                 }
-                if (parseMouseAt(stdinbuf[mi..n])) |m| {
+                if (parseMouseAt(inbytes[mi..])) |m| {
                     if (cl.menu != null) {
                         // Menu owns all mouse input while open.
                         if (m.ev.kind == mouse_motion or m.ev.kind == mouse_drag) {
@@ -2567,7 +2639,19 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                             if (ev.kind == mouse_press and ev.button == 1 and !tracks) {
                                 if (readExternalClipboard(io, alloc)) |txt| {
                                     defer alloc.free(txt);
-                                    if (txt.len > 0) sendFrame(alloc, fd, .input, txt) catch {};
+                                    if (txt.len > 0) {
+                                        const want_bracket = if (target) |tp| tp.bracketed_paste else false;
+                                        if (want_bracket) {
+                                            var buf = std.ArrayList(u8).empty;
+                                            defer buf.deinit(alloc);
+                                            buf.appendSlice(alloc, "\x1b[200~") catch {};
+                                            buf.appendSlice(alloc, txt) catch {};
+                                            buf.appendSlice(alloc, "\x1b[201~") catch {};
+                                            sendFrame(alloc, fd, .input, buf.items) catch {};
+                                        } else {
+                                            sendFrame(alloc, fd, .input, txt) catch {};
+                                        }
+                                    }
                                 }
                             } else {
                                 try sendMouse(alloc, fd, ev);
@@ -2576,8 +2660,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                     }
                     mi += m.len;
                 } else {
-                    stdinbuf[kept] = stdinbuf[mi];
-                    kept += 1;
+                    if (kept < keptbuf.len) { keptbuf[kept] = inbytes[mi]; kept += 1; }
                     mi += 1;
                 }
             }
@@ -2585,7 +2668,9 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
             defer fwd.deinit(alloc);
             var actions = std.ArrayList(u8).empty;
             defer actions.deinit(alloc);
-            for (stdinbuf[0..kept]) |byte| {
+            var ki: usize = 0;
+            while (ki < kept) : (ki += 1) {
+                const byte = keptbuf[ki];
                 if (cl.rename_mode) {
                     switch (byte) {
                         0x1b, 0x03, 0x07 => {
@@ -3014,6 +3099,48 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                     }
                     continue;
                 }
+                if (cl.prefix_seq != 0) {
+                    var reprocess = false;
+                    switch (cl.prefix_seq) {
+                        1 => { // ESC after prefix
+                            cl.prefix_param = 0;
+                            if (byte == '[') { cl.prefix_seq = 2; }
+                            else if (byte == 'O') { cl.prefix_seq = 3; }
+                            else { cl.prefix_seq = 0; reprocess = true; } // lone ESC cancelled prefix
+                        },
+                        2 => { // CSI
+                            if (byte >= '0' and byte <= '9') {
+                                cl.prefix_param = cl.prefix_param *| 10 +| (byte - '0');
+                            } else if (byte == ';') {
+                                cl.prefix_param = 0; // keep last param simple: next digits are modifier
+                            } else if (byte >= 0x40 and byte <= 0x7e) {
+                                const shift = cl.prefix_param == 2;
+                                cl.prefix_seq = 0; cl.prefix_param = 0;
+                                const act: ?protocol.Action = switch (byte) {
+                                    'A' => if (shift) .resize_up else .focus_up,
+                                    'B' => if (shift) .resize_down else .focus_down,
+                                    'C' => if (shift) .resize_right else .focus_right,
+                                    'D' => if (shift) .resize_left else .focus_left,
+                                    else => null,
+                                };
+                                if (act) |a| try actions.append(alloc, @intFromEnum(a));
+                            } else { cl.prefix_seq = 0; cl.prefix_param = 0; }
+                        },
+                        3 => { // SS3
+                            cl.prefix_seq = 0; cl.prefix_param = 0;
+                            const act: ?protocol.Action = switch (byte) {
+                                'A' => .focus_up,
+                                'B' => .focus_down,
+                                'C' => .focus_right,
+                                'D' => .focus_left,
+                                else => null,
+                            };
+                            if (act) |a| try actions.append(alloc, @intFromEnum(a));
+                        },
+                        else => { cl.prefix_seq = 0; cl.prefix_param = 0; },
+                    }
+                    if (!reprocess) continue;
+                }
                 if (cl.prefix) {
                     cl.prefix = false;
                     cl.drawAll() catch {};
@@ -3059,7 +3186,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                             },
                         }
                     } else switch (byte) {
-                        0x1b => {}, // cancel prefix
+                        0x1b => { cl.prefix_seq = 1; },
                         'd' => {
                             if (fwd.items.len > 0) try sendFrame(alloc, fd, .input, fwd.items);
                             try sendFrame(alloc, fd, .detach, "");
