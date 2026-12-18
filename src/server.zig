@@ -127,7 +127,7 @@ fn absCell(g: *vt.Grid, abs_line: usize, col: usize) vt.Cell {
     if (abs_line < hlen) {
         const h = &g.history.?;
         if (col >= h.cols) return .{};
-        return h.line(abs_line)[col];
+        return h.cellAt(abs_line, col);
     }
     return g.cellAt(col, abs_line - hlen);
 }
@@ -2706,8 +2706,9 @@ pub const Server = struct {
                         hlen = hh.len;
                         var li: usize = 0;
                         while (li < hh.len) : (li += 1) {
-                            const line = hh.line(li);
-                            for (line) |cell| {
+                            var x: usize = 0;
+                            while (x < hh.cols) : (x += 1) {
+                                const cell = hh.cellAt(li, x);
                                 cells.append(a, .{ .cp = cell.cp, .fg = cell.fg, .bg = cell.bg, .ul = cell.ul, .attrs = cell.attrs }) catch {};
                             }
                         }

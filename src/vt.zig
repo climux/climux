@@ -42,13 +42,29 @@ pub const mouse_sgr: u8 = 1 << 5; // 1006
 pub const mouse_urxvt: u8 = 1 << 6; // 1015
 
 /// Bounded ring of scrolled-off lines, embedded in Grid only for server panes.
-/// Memory: cap * stride * @sizeOf(Cell) (Cell is 12 bytes) ~= 1.9 MB at 80 cols.
+/// Stores variable-width rows (trimmed trailing default cells) to keep memory low.
+const HLine = struct {
+    cells: []Cell = &[_]Cell{},
+    len: u16 = 0, // logical width (<= cols)
+    wrapped: bool = false,
+};
+
+fn isDefaultCell(cell: Cell) bool {
+    return cell.cp == ' ' and cell.fg == default_color and cell.bg == default_color and cell.ul == default_color and cell.attrs == 0 and cell.link == 0;
+}
+
+fn trimLineEnd(src: []const Cell) usize {
+    var end: usize = 0;
+    for (src, 0..) |cell, i| {
+        if (!isDefaultCell(cell)) end = i + 1;
+    }
+    return end;
+}
+
 pub const History = struct {
     alloc: std.mem.Allocator,
-    cells: []Cell, // stride * cap, flat ring
-    wrap: []bool, // cap, soft-wrap flag per line
-    stride: usize, // allocated line width
-    cols: usize, // logical line width (<= stride)
+    slots: []HLine,
+    cols: usize, // logical line width
     cap: usize,
     max_cap: usize,
     head: usize = 0, // slot of the oldest retained line
@@ -59,117 +75,121 @@ pub const History = struct {
         const maxc = @max(cap, 1);
         const c = @min(maxc, @as(usize, 64)); // grow lazily to maxc
         const w = @max(cols, 1);
-        const h = History{ .alloc = alloc, .cells = try alloc.alloc(Cell, c * w), .wrap = try alloc.alloc(bool, c), .stride = w, .cols = w, .cap = c, .max_cap = maxc };
-        @memset(h.cells, .{});
-        @memset(h.wrap, false);
-        return h;
+        const slots = try alloc.alloc(HLine, c);
+        @memset(slots, .{});
+        return .{ .alloc = alloc, .slots = slots, .cols = w, .cap = c, .max_cap = maxc };
     }
     pub fn deinit(h: *History) void {
-        h.alloc.free(h.cells);
-        h.alloc.free(h.wrap);
+        for (h.slots) |sl| if (sl.cells.len > 0) h.alloc.free(sl.cells);
+        h.alloc.free(h.slots);
     }
-    fn slot(h: *History, i: usize) []Cell {
-        return h.cells[((h.head + i) % h.cap) * h.stride ..][0..h.stride];
+    fn slotIdx(h: *History, i: usize) usize {
+        return (h.head + i) % h.cap;
     }
-    fn wrapIdx(h: *History, i: usize) usize { return (h.head + i) % h.cap; }
-    /// Line i in 0..len, 0 = oldest retained.
-    pub fn line(h: *History, i: usize) []Cell {
-        return h.slot(i)[0..h.cols];
+    /// Line i in 0..len, 0 = oldest retained. Returns stored trimmed slice.
+    pub fn line(h: *History, i: usize) []const Cell {
+        return h.slots[h.slotIdx(i)].cells;
     }
-    pub fn lineWrapped(h: *History, i: usize) bool { return h.wrap[h.wrapIdx(i)]; }
+    pub fn lineLen(h: *History, i: usize) usize {
+        return h.slots[h.slotIdx(i)].len;
+    }
+    pub fn cellAt(h: *History, i: usize, x: usize) Cell {
+        const sl = h.slots[h.slotIdx(i)];
+        if (x < sl.cells.len) return sl.cells[x];
+        return .{};
+    }
+    pub fn lineWrapped(h: *History, i: usize) bool { return h.slots[h.slotIdx(i)].wrapped; }
     fn grow(h: *History) void {
         if (h.cap >= h.max_cap) return;
         const new_cap = @min(h.cap * 2, h.max_cap);
-        const cells = h.alloc.alloc(Cell, new_cap * h.stride) catch return;
-        const wrap = h.alloc.alloc(bool, new_cap) catch { h.alloc.free(cells); return; };
-        @memset(cells, .{});
-        @memset(wrap, false);
-        for (0..h.len) |i| {
-            const src = h.line(i);
-            @memcpy(cells[i * h.stride .. i * h.stride + src.len], src);
-            wrap[i] = h.lineWrapped(i);
-        }
-        h.alloc.free(h.cells);
-        h.alloc.free(h.wrap);
-        h.cells = cells;
-        h.wrap = wrap;
+        const slots = h.alloc.alloc(HLine, new_cap) catch return;
+        @memset(slots, .{});
+        for (0..h.len) |i| slots[i] = h.slots[h.slotIdx(i)];
+        h.alloc.free(h.slots);
+        h.slots = slots;
         h.cap = new_cap;
         h.head = 0;
+    }
+    fn freeSlot(h: *History, idx: usize) void {
+        if (h.slots[idx].cells.len > 0) h.alloc.free(h.slots[idx].cells);
+        h.slots[idx] = .{};
     }
     pub fn push(h: *History, src: []const Cell) void { h.pushWrapped(src, false); }
     pub fn pushWrapped(h: *History, src: []const Cell, wrapped: bool) void {
         if (h.len == h.cap and h.cap < h.max_cap) h.grow();
-        const dst = h.slot(h.len); // when full, (head + cap) % cap == head
-        @memset(dst, .{});
+        const idx = h.slotIdx(h.len); // when full, this is head
+        if (h.len == h.cap) {
+            h.freeSlot(idx);
+            h.head = (h.head + 1) % h.cap;
+        } else {
+            h.len += 1;
+        }
         const n = @min(h.cols, src.len);
-        @memcpy(dst[0..n], src[0..n]);
-        const wi = h.wrapIdx(h.len); // before advancing
-        if (h.len == h.cap) h.head = (h.head + 1) % h.cap else h.len += 1;
-        h.wrap[wi] = wrapped;
+        const tlen = if (wrapped) n else trimLineEnd(src[0..n]);
+        if (tlen == 0) {
+            h.slots[idx] = .{ .cells = &[_]Cell{}, .len = @intCast(n), .wrapped = wrapped };
+        } else {
+            const copy = h.alloc.alloc(Cell, tlen) catch {
+                h.slots[idx] = .{ .cells = &[_]Cell{}, .len = @intCast(n), .wrapped = wrapped };
+                h.total += 1;
+                return;
+            };
+            @memcpy(copy, src[0..tlen]);
+            h.slots[idx] = .{ .cells = copy, .len = @intCast(n), .wrapped = wrapped };
+        }
         h.total += 1;
     }
     pub fn clear(h: *History) void {
+        for (0..h.len) |i| h.freeSlot(h.slotIdx(i));
         h.len = 0;
         h.head = 0;
     }
-    /// Width change without reflow (truncate/pad). Used for alt-screen stability.
+
+    /// Width change without reflow (truncate/pad logically). Used for alt-screen stability.
     pub fn resizeNoReflow(h: *History, new_cols: usize) !void {
         const nc = @max(new_cols, 1);
         if (nc == h.cols) return;
-        if (nc <= h.stride) {
-            if (nc > h.cols) for (0..h.len) |i| @memset(h.slot(i)[h.cols..nc], .{});
-            h.cols = nc;
-            return;
-        }
-        const cells = try h.alloc.alloc(Cell, h.cap * nc);
-        const wrap = try h.alloc.alloc(bool, h.cap);
-        @memset(cells, .{});
-        @memset(wrap, false);
         for (0..h.len) |i| {
-            const src = h.line(i);
-            @memcpy(cells[i * nc .. i * nc + src.len], src);
-            wrap[i] = h.lineWrapped(i);
+            const idx = h.slotIdx(i);
+            const sl = h.slots[idx];
+            if (sl.cells.len > nc) {
+                const tlen = trimLineEnd(sl.cells[0..nc]);
+                if (tlen == 0) {
+                    h.alloc.free(sl.cells);
+                    h.slots[idx].cells = &[_]Cell{};
+                } else {
+                    const copy = try h.alloc.alloc(Cell, tlen);
+                    @memcpy(copy, sl.cells[0..tlen]);
+                    h.alloc.free(sl.cells);
+                    h.slots[idx].cells = copy;
+                }
+            }
         }
-        h.alloc.free(h.cells);
-        h.alloc.free(h.wrap);
-        h.cells = cells;
-        h.wrap = wrap;
-        h.stride = nc;
         h.cols = nc;
-        h.head = 0;
     }
 
     /// Width change with basic soft-wrap reflow (keeps hard newlines).
     pub fn resize(h: *History, new_cols: usize) !void {
         const nc = @max(new_cols, 1);
         if (nc == h.cols) return;
-        if (h.len == 0) {
-            if (nc <= h.stride) { h.cols = nc; return; }
-            const cells = try h.alloc.alloc(Cell, h.cap * nc);
-            const wrap = try h.alloc.alloc(bool, h.cap);
-            @memset(cells, .{});
-            @memset(wrap, false);
-            h.alloc.free(h.cells); h.alloc.free(h.wrap);
-            h.cells = cells; h.wrap = wrap; h.stride = nc; h.cols = nc; h.head = 0;
-            return;
-        }
-        // Reflow into a fresh ring (cap may grow by line count pressure; keep max_cap).
+        if (h.len == 0) { h.cols = nc; return; }
         var out = try History.init(h.alloc, h.max_cap, nc);
         errdefer out.deinit();
         var i: usize = 0;
         while (i < h.len) {
-            // Collect one logical line.
             var logical = std.ArrayList(Cell).empty;
             defer logical.deinit(h.alloc);
             while (true) {
-                const src = h.line(i);
                 const wrapped = h.lineWrapped(i);
-                const end: usize = if (wrapped) h.cols else blk: {
+                const lcols: usize = @min(h.lineLen(i), h.cols);
+                const end: usize = if (wrapped) lcols else blk: {
                     var e: usize = 0;
-                    for (src, 0..) |c, x| { if (c.cp != ' ' or c.fg != default_color or c.bg != default_color or c.ul != default_color or c.attrs != 0 or c.link != 0) e = x + 1; }
+                    const src = h.line(i);
+                    for (src, 0..) |c, x| { if (!isDefaultCell(c)) e = x + 1; }
                     break :blk e;
                 };
-                if (end > 0) try logical.appendSlice(h.alloc, src[0..end]);
+                var x: usize = 0;
+                while (x < end) : (x += 1) try logical.append(h.alloc, h.cellAt(i, x));
                 i += 1;
                 if (!wrapped or i >= h.len) break;
             }
@@ -188,10 +208,11 @@ pub const History = struct {
                 if (pos >= logical.items.len) break;
             }
         }
-        h.alloc.free(h.cells);
-        h.alloc.free(h.wrap);
+        for (h.slots) |sl| if (sl.cells.len > 0) h.alloc.free(sl.cells);
+        h.alloc.free(h.slots);
         h.* = out;
     }
+
     fn histW16(b: *std.ArrayList(u8), a: std.mem.Allocator, v: u16) !void {
         var t: [2]u8 = undefined;
         std.mem.writeInt(u16, &t, v, .little);
@@ -213,8 +234,8 @@ pub const History = struct {
         try histW32(&b, h.alloc, @intCast(h.len));
         try histW16(&b, h.alloc, @intCast(h.cols));
         for (0..h.len) |i| {
-            const ln = h.line(i);
-            for (ln) |cell| {
+            for (0..h.cols) |x| {
+                const cell = h.cellAt(i, x);
                 try histW32(&b, h.alloc, @intCast(cell.cp));
                 try histW32(&b, h.alloc, cell.fg);
                 try histW32(&b, h.alloc, cell.bg);
@@ -265,7 +286,7 @@ pub const History = struct {
         }
         if (pos != need) return error.BadHistory;
         if (has_wrap) {
-            for (0..len) |i| h.wrap[h.wrapIdx(i)] = bytes[need + i] != 0;
+            for (0..len) |i| h.slots[h.slotIdx(i)].wrapped = bytes[need + i] != 0;
         }
         return h;
     }
@@ -463,7 +484,7 @@ pub const Grid = struct {
         const h = if (g.history) |*hh| hh else return g.cellAt(x, y);
         const off = @min(offset, h.len);
         const idx = h.len - off + y;
-        if (idx < h.len) return if (x < h.cols) h.line(idx)[x] else .{};
+        if (idx < h.len) return h.cellAt(idx, x);
         return g.cellAt(x, idx - h.len);
     }
     fn blank(g: *Grid) Cell { return .{ .fg = g.cur_fg, .bg = g.cur_bg, .attrs = g.cur_attrs & attr_reverse }; }
@@ -1801,19 +1822,19 @@ test "history resize truncates/pads without reflow" {
     defer h.deinit();
     h.push(&.{ .{ .cp = 'a' }, .{ .cp = 'b' }, .{ .cp = 'c' } });
     h.push(&.{ .{ .cp = 'd' }, .{ .cp = 'e' }, .{ .cp = 'f' } });
-    try h.resizeNoReflow(5); // grow within stride: pad
-    try std.testing.expectEqual(@as(usize, 5), h.line(0).len);
-    try std.testing.expectEqual(@as(u21, 'c'), h.line(0)[2].cp);
-    try std.testing.expectEqual(@as(u21, ' '), h.line(0)[3].cp);
+    try h.resizeNoReflow(5); // grow: logical pad
+    try std.testing.expectEqual(@as(usize, 5), h.cols);
+    try std.testing.expectEqual(@as(u21, 'c'), h.cellAt(0, 2).cp);
+    try std.testing.expectEqual(@as(u21, ' '), h.cellAt(0, 3).cp);
     try h.resizeNoReflow(2); // shrink: truncate
-    try std.testing.expectEqual(@as(usize, 2), h.line(0).len);
-    try std.testing.expectEqual(@as(u21, 'b'), h.line(0)[1].cp);
-    try std.testing.expectEqual(@as(u21, 'e'), h.line(1)[1].cp);
-    try h.resizeNoReflow(6); // grow beyond stride: reallocate, order preserved
-    try std.testing.expectEqual(@as(usize, 6), h.line(1).len);
-    try std.testing.expectEqual(@as(u21, 'd'), h.line(1)[0].cp);
-    try std.testing.expectEqual(@as(u21, 'e'), h.line(1)[1].cp);
-    try std.testing.expectEqual(@as(u21, ' '), h.line(1)[2].cp);
+    try std.testing.expectEqual(@as(usize, 2), h.cols);
+    try std.testing.expectEqual(@as(u21, 'b'), h.cellAt(0, 1).cp);
+    try std.testing.expectEqual(@as(u21, 'e'), h.cellAt(1, 1).cp);
+    try h.resizeNoReflow(6); // grow again: order preserved
+    try std.testing.expectEqual(@as(usize, 6), h.cols);
+    try std.testing.expectEqual(@as(u21, 'd'), h.cellAt(1, 0).cp);
+    try std.testing.expectEqual(@as(u21, 'e'), h.cellAt(1, 1).cp);
+    try std.testing.expectEqual(@as(u21, ' '), h.cellAt(1, 2).cp);
 }
 
 test "history resize reflows wrapped lines" {
