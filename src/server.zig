@@ -1577,6 +1577,14 @@ pub const Server = struct {
 
         // App tracks the mouse: forward (Shift is the local-selection override).
         if (!shift and g.mouse_mode != 0) {
+            if (ev.kind == protocol.MouseKind.press and win.active_pane != pane.id) {
+                const old = win.active_pane;
+                win.last_pane = old;
+                win.active_pane = pane.id;
+                if (s.findPane(old)) |p| s.sendFocus(p, false);
+                s.sendFocus(pane, true);
+                s.sendSnapshot(sess) catch {};
+            }
             var out = std.ArrayList(u8).empty;
             defer out.deinit(s.alloc);
             try encodeMouse(&out, s.alloc, g, .{ .kind = ev.kind, .button = ev.button, .mods = ev.mods, .x = @intCast(vp.col), .y = @intCast(vp.row) });
