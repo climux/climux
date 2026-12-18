@@ -49,7 +49,6 @@ const Window = struct {
     manual_name: bool = false,
     activity: bool = false,
     bell: bool = false,
-    silence: bool = false,
     monitor_activity: bool = true,
     monitor_bell: bool = true,
     last_output: i64 = 0,
@@ -349,13 +348,20 @@ fn encodeMouse(out: *std.ArrayList(u8), alloc: std.mem.Allocator, g: *vt.Grid, e
         const fin: u8 = if (release) 'm' else 'M';
         const str = std.fmt.bufPrint(&tmp, "\x1b[<{d};{d};{d}{c}", .{ b, x, y, fin }) catch return;
         try out.appendSlice(alloc, str);
+    } else if (g.mouse_mode & vt.mouse_urxvt != 0) {
+        var bb = b;
+        if (release) bb = 3 | (b & (4 | 8 | 16));
+        var tmp: [40]u8 = undefined;
+        const str = std.fmt.bufPrint(&tmp, "\x1b[{d};{d};{d}M", .{ bb + 32, x, y }) catch return;
+        try out.appendSlice(alloc, str);
     } else if (g.mouse_mode & vt.mouse_utf8 != 0) {
+        if (release) b = 3 | (b & (4 | 8 | 16));
         try out.appendSlice(alloc, "\x1b[M");
         try out.append(alloc, @intCast(b + 32));
         try appendUtf8(out, alloc, @intCast(@min(x + 32, 2047)));
         try appendUtf8(out, alloc, @intCast(@min(y + 32, 2047)));
     } else {
-        if (release) b = 3;
+        if (release) b = 3 | (b & (4 | 8 | 16));
         try out.appendSlice(alloc, "\x1b[M");
         try out.append(alloc, @intCast(b + 32));
         try out.append(alloc, @intCast(@min(x + 32, 223)));
@@ -1918,9 +1924,9 @@ pub const Server = struct {
                             var tmp: [384]u8 = undefined;
                             const ps: []const u8 = if (pane_count == 1) "pane" else "panes";
                             const line = if (dead_count > 0)
-                                (std.fmt.bufPrint(&tmp, "{d}: {s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s} ({d} {s}, {d} dead) [{d}x{d}]\n", .{ i, if (w.name.len > 0) w.name else "(unnamed)", if (i == t.sess.active_win) " (active)" else "", if (is_last) " (last)" else "", if (w.zoomed) " (zoomed)" else "", if (w.sync) " (sync)" else "", if (w.activity) " (activity)" else "", if (w.bell) " (bell)" else "", if (w.silence) " (silence)" else "", if (has_copy) " (copy)" else "", if (w.manual_name) " (named)" else "", if (w.remain_on_exit != 0) " (remain)" else "", pane_count, ps, dead_count, t.sess.cols, t.sess.rows }) catch "")
+                                (std.fmt.bufPrint(&tmp, "{d}: {s}{s}{s}{s}{s}{s}{s}{s}{s}{s} ({d} {s}, {d} dead) [{d}x{d}]\n", .{ i, if (w.name.len > 0) w.name else "(unnamed)", if (i == t.sess.active_win) " (active)" else "", if (is_last) " (last)" else "", if (w.zoomed) " (zoomed)" else "", if (w.sync) " (sync)" else "", if (w.activity) " (activity)" else "", if (w.bell) " (bell)" else "", if (has_copy) " (copy)" else "", if (w.manual_name) " (named)" else "", if (w.remain_on_exit != 0) " (remain)" else "", pane_count, ps, dead_count, t.sess.cols, t.sess.rows }) catch "")
                             else
-                                (std.fmt.bufPrint(&tmp, "{d}: {s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s} ({d} {s}) [{d}x{d}]\n", .{ i, if (w.name.len > 0) w.name else "(unnamed)", if (i == t.sess.active_win) " (active)" else "", if (is_last) " (last)" else "", if (w.zoomed) " (zoomed)" else "", if (w.sync) " (sync)" else "", if (w.activity) " (activity)" else "", if (w.bell) " (bell)" else "", if (w.silence) " (silence)" else "", if (has_copy) " (copy)" else "", if (w.manual_name) " (named)" else "", if (w.remain_on_exit != 0) " (remain)" else "", pane_count, ps, t.sess.cols, t.sess.rows }) catch "");
+                                (std.fmt.bufPrint(&tmp, "{d}: {s}{s}{s}{s}{s}{s}{s}{s}{s}{s} ({d} {s}) [{d}x{d}]\n", .{ i, if (w.name.len > 0) w.name else "(unnamed)", if (i == t.sess.active_win) " (active)" else "", if (is_last) " (last)" else "", if (w.zoomed) " (zoomed)" else "", if (w.sync) " (sync)" else "", if (w.activity) " (activity)" else "", if (w.bell) " (bell)" else "", if (has_copy) " (copy)" else "", if (w.manual_name) " (named)" else "", if (w.remain_on_exit != 0) " (remain)" else "", pane_count, ps, t.sess.cols, t.sess.rows }) catch "");
                             try out.appendSlice(s.alloc, line);
                         }
                         if (out.items.len == 0) try out.appendSlice(s.alloc, "no windows\n");
@@ -4124,3 +4130,23 @@ test "integration: restart restores session/layout/cwd/scrollback from state fil
     _ = std.c.rmdir(@ptrCast(&z));
 }
 
+
+
+test "encodeMouse preserves modifiers on X10/UTF8 release" {
+    const a = std.testing.allocator;
+    const g = try vt.Grid.init(a, 80, 24);
+    defer g.deinit();
+    g.mouse_mode = vt.mouse_button;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(a);
+    try encodeMouse(&out, a, g, .{ .kind = protocol.MouseKind.release, .button = 0, .x = 0, .y = 0, .mods = protocol.MouseMods.ctrl | protocol.MouseMods.shift });
+    try std.testing.expectEqual(@as(u8, 3 + 4 + 16 + 32), out.items[3]);
+    out.clearRetainingCapacity();
+    g.mouse_mode = vt.mouse_button | vt.mouse_utf8;
+    try encodeMouse(&out, a, g, .{ .kind = protocol.MouseKind.release, .button = 0, .x = 0, .y = 0, .mods = protocol.MouseMods.alt });
+    try std.testing.expectEqual(@as(u8, 3 + 8 + 32), out.items[3]);
+    out.clearRetainingCapacity();
+    g.mouse_mode = vt.mouse_button | vt.mouse_urxvt;
+    try encodeMouse(&out, a, g, .{ .kind = protocol.MouseKind.press, .button = 0, .x = 9, .y = 4, .mods = 0 });
+    try std.testing.expectEqualStrings("\x1b[32;10;5M", out.items);
+}

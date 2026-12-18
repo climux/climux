@@ -18,6 +18,7 @@ pub const attr_underline: u8 = 4;
 pub const attr_italic: u8 = 8;
 pub const attr_dim: u8 = 16;
 pub const attr_strike: u8 = 32;
+pub const attr_overline: u8 = 64;
 
 pub fn rgbColor(r: u8, g: u8, b: u8) u32 {
     return rgb_flag | (@as(u32, r) << 16) | (@as(u32, g) << 8) | @as(u32, b);
@@ -212,7 +213,7 @@ fn rgbTo256(r: u8, g: u8, b: u8) u16 {
     return 16 + 36 * ri + 6 * gi + bi;
 }
 
-const State = enum { ground, esc, csi, osc, osc_esc, dcs, dcs_esc, esc_skip, hash_skip };
+const State = enum { ground, esc, csi, osc, osc_esc, dcs, dcs_esc, esc_skip, hash_skip, esc_charset };
 const SgrState = struct { fg: u32, bg: u32, ul: u32, attrs: u8 };
 
 pub const Grid = struct {
@@ -272,6 +273,11 @@ pub const Grid = struct {
     osc_len: usize = 0,
     dcs_buf: [16]u8 = undefined,
     dcs_len: usize = 0,
+    tab_stops: []bool = &.{},
+    g0_line_drawing: bool = false,
+    g1_line_drawing: bool = false,
+    g1_active: bool = false, // SO/SI
+    charset_target: u8 = 0, // 0=G0 1=G1
 
     pub fn init(alloc: std.mem.Allocator, cols: usize, rows: usize) !*Grid {
         const c = max(cols, 1);
@@ -279,6 +285,8 @@ pub const Grid = struct {
         const g = try alloc.create(Grid);
         g.* = .{ .alloc = alloc, .cols = c, .rows = r, .cells = try alloc.alloc(Cell, c * r), .scroll_bottom = r - 1 };
         @memset(g.cells, .{});
+        g.tab_stops = try alloc.alloc(bool, c);
+        g.resetTabStops();
         return g;
     }
     pub fn deinit(g: *Grid) void {
@@ -289,8 +297,59 @@ pub const Grid = struct {
         g.links.deinit(g.alloc);
         if (g.title.len > 0) g.alloc.free(g.title);
         if (g.history) |*h| h.deinit();
+        if (g.tab_stops.len > 0) g.alloc.free(g.tab_stops);
         g.alloc.destroy(g);
     }
+
+    fn resetTabStops(g: *Grid) void {
+        for (g.tab_stops, 0..) |*t, i| t.* = (i % 8 == 0);
+    }
+    fn nextTab(g: *Grid) void {
+        var x = g.cx + 1;
+        while (x < g.cols) : (x += 1) {
+            if (g.tab_stops[x]) { g.cx = x; g.pending_wrap = false; return; }
+        }
+        g.cx = g.cols - 1; g.pending_wrap = false;
+    }
+    fn prevTab(g: *Grid) void {
+        if (g.cx == 0) return;
+        var x = g.cx - 1;
+        while (true) {
+            if (g.tab_stops[x]) { g.cx = x; g.pending_wrap = false; return; }
+            if (x == 0) break;
+            x -= 1;
+        }
+        g.cx = 0; g.pending_wrap = false;
+    }
+    fn mapCharset(g: *Grid, cp: u21) u21 {
+        const ld = if (g.g1_active) g.g1_line_drawing else g.g0_line_drawing;
+        if (!ld) return cp;
+        return switch (cp) {
+            '`' => 0x2666,
+            'a' => 0x2592,
+            'f' => 0x00B0,
+            'g' => 0x00B1,
+            'j' => 0x2518,
+            'k' => 0x2510,
+            'l' => 0x250C,
+            'm' => 0x2514,
+            'n' => 0x253C,
+            'q' => 0x2500,
+            't' => 0x251C,
+            'u' => 0x2524,
+            'v' => 0x2534,
+            'w' => 0x252C,
+            'x' => 0x2502,
+            'y' => 0x2264,
+            'z' => 0x2265,
+            '{' => 0x03C0,
+            '|' => 0x2260,
+            '}' => 0x00A3,
+            '~' => 0x00B7,
+            else => cp,
+        };
+    }
+
     fn max(a: usize, b: usize) usize { return if (a > b) a else b; }
 
     /// Allocate the scrollback ring. Idempotent; client grids never call it.
@@ -342,10 +401,19 @@ pub const Grid = struct {
             g.alloc.free(s);
             g.saved_main = ns;
         }
+        if (c != g.cols) {
+            const nt = try g.alloc.alloc(bool, c);
+            for (nt, 0..) |*t, i| t.* = if (i < g.tab_stops.len) g.tab_stops[i] else (i % 8 == 0);
+            if (g.tab_stops.len > 0) g.alloc.free(g.tab_stops);
+            g.tab_stops = nt;
+        }
         g.cols = c; g.rows = r;
         g.cx = @min(g.cx, c - 1); g.cy = @min(g.cy, r - 1);
         if (g.history) |*h| try h.resize(c);
-        g.scroll_top = 0; g.scroll_bottom = r - 1;
+        g.scroll_top = @min(g.scroll_top, r - 1);
+        g.scroll_bottom = @min(g.scroll_bottom, r - 1);
+        if (g.scroll_top >= g.scroll_bottom) { g.scroll_top = 0; g.scroll_bottom = r - 1; }
+        if (g.alt) { g.scroll_top = 0; g.scroll_bottom = r - 1; g.origin_mode = false; }
         g.pending_wrap = false;
     }
 
@@ -454,20 +522,20 @@ pub const Grid = struct {
         for (start..to) |i| g.cells[i] = g.blank();
     }
 
-    fn enterAlt(g: *Grid) !void {
+    fn enterAlt(g: *Grid, save_cursor: bool) !void {
         if (g.alt) return;
         const s = try g.alloc.alloc(Cell, g.cells.len);
         @memcpy(s, g.cells);
         if (g.saved_main) |old| g.alloc.free(old);
         g.saved_main = s;
-        g.alt_cx = g.cx; g.alt_cy = g.cy;
+        if (save_cursor) { g.alt_cx = g.cx; g.alt_cy = g.cy; }
         @memset(g.cells, .{});
         g.alt = true;
         g.cx = 0; g.cy = 0; g.pending_wrap = false;
         g.scroll_top = 0; g.scroll_bottom = g.rows - 1;
         g.origin_mode = false;
     }
-    fn exitAlt(g: *Grid) void {
+    fn exitAlt(g: *Grid, restore_cursor: bool) void {
         if (!g.alt) return;
         if (g.saved_main) |s| {
             @memcpy(g.cells, s);
@@ -475,7 +543,8 @@ pub const Grid = struct {
             g.saved_main = null;
         } else @memset(g.cells, .{});
         g.alt = false;
-        g.cx = @min(g.cols - 1, g.alt_cx); g.cy = @min(g.rows - 1, g.alt_cy); g.pending_wrap = false;
+        if (restore_cursor) { g.cx = @min(g.cols - 1, g.alt_cx); g.cy = @min(g.rows - 1, g.alt_cy); }
+        g.pending_wrap = false;
         g.scroll_top = 0; g.scroll_bottom = g.rows - 1;
         g.origin_mode = false;
     }
@@ -516,6 +585,8 @@ pub const Grid = struct {
         g.kitty_kbd_flags = 0; g.kitty_kbd_stack_len = 0;
         if (g.clipboard) |c| { g.alloc.free(c); g.clipboard = null; }
         g.osc_len = 0; g.dcs_len = 0;
+        g.g0_line_drawing = false; g.g1_line_drawing = false; g.g1_active = false;
+        if (g.tab_stops.len > 0) g.resetTabStops();
     }
 
     fn sgr(g: *Grid, params: []const i32) void {
@@ -534,11 +605,14 @@ pub const Grid = struct {
                 4 => g.cur_attrs |= attr_underline,
                 7 => g.cur_attrs |= attr_reverse,
                 9 => g.cur_attrs |= attr_strike,
+                21 => g.cur_attrs |= attr_underline, // double-underline compat
+                53 => g.cur_attrs |= attr_overline,
                 22 => g.cur_attrs &= ~(attr_bold | attr_dim),
                 23 => g.cur_attrs &= ~attr_italic,
                 24 => g.cur_attrs &= ~attr_underline,
                 27 => g.cur_attrs &= ~attr_reverse,
                 29 => g.cur_attrs &= ~attr_strike,
+                55 => g.cur_attrs &= ~attr_overline,
                 30...37 => g.cur_fg = @intCast(v - 30),
                 38, 48, 58 => {
                     const target: u8 = if (v == 38) 0 else if (v == 48) 1 else 2;
@@ -648,14 +722,16 @@ pub const Grid = struct {
             },
             'I' => {
                 var count: usize = @intCast(@max(0, p0));
-                while (count > 0) : (count -= 1) g.cx = @min(g.cols - 1, (g.cx / 8 + 1) * 8);
+                while (count > 0) : (count -= 1) g.nextTab();
             },
             'Z' => {
                 var count: usize = @intCast(@max(0, p0));
-                while (count > 0) : (count -= 1) {
-                    if (g.cx == 0) break;
-                    g.cx = (g.cx - 1) / 8 * 8;
-                }
+                while (count > 0) : (count -= 1) g.prevTab();
+            },
+            'g' => {
+                const m = paramOr(params, 0, 0);
+                if (m == 0) { if (g.cx < g.tab_stops.len) g.tab_stops[g.cx] = false; }
+                else if (m == 3) { @memset(g.tab_stops, false); }
             },
             'd' => {
                 const rr: usize = @as(usize, @intCast(@max(0, p0))) -| 1;
@@ -781,7 +857,8 @@ pub const Grid = struct {
                     for (params) |mode| {
                         switch (mode) {
                             1048 => if (on) { g.saved_cx = g.cx; g.saved_cy = g.cy; } else { g.cx = @min(g.cols - 1, g.saved_cx); g.cy = @min(g.rows - 1, g.saved_cy); g.pending_wrap = false; },
-                            47, 1047, 1049 => if (on) try g.enterAlt() else g.exitAlt(),
+                            47, 1047 => if (on) try g.enterAlt(false) else g.exitAlt(false),
+                            1049 => if (on) try g.enterAlt(true) else g.exitAlt(true),
                             6 => { g.origin_mode = on; g.cx = 0; g.cy = if (on) g.scroll_top else 0; g.pending_wrap = false; },
                             7 => g.autowrap = on,
                             25 => g.cursor_visible = on,
@@ -828,7 +905,17 @@ pub const Grid = struct {
                 }
             },
             'n' => {
-                if (n > 0 and params[0] == 6) {
+                if (g.csi_private) {
+                    if (n > 0 and params[0] == 6) {
+                        var tmp: [32]u8 = undefined;
+                        const s = std.fmt.bufPrint(&tmp, "\x1b[?{d};{d}R", .{ g.cy + 1, g.cx + 1 }) catch "";
+                        try resp.appendSlice(alloc, s);
+                    } else if (n > 0 and params[0] == 5) {
+                        try resp.appendSlice(alloc, "\x1b[?0n");
+                    } else if (n > 0 and params[0] == 15) {
+                        try resp.appendSlice(alloc, "\x1b[?13n");
+                    }
+                } else if (n > 0 and params[0] == 6) {
                     var tmp: [32]u8 = undefined;
                     const s = std.fmt.bufPrint(&tmp, "\x1b[{d};{d}R", .{ g.cy + 1, g.cx + 1 }) catch "";
                     try resp.appendSlice(alloc, s);
@@ -1113,11 +1200,13 @@ pub const Grid = struct {
                         '\r' => { g.cx = 0; g.pending_wrap = false; },
                         '\n', 0x0B, 0x0C => { g.linefeed(); g.pending_wrap = false; },
                         0x08 => { if (g.cx > 0) g.cx -= 1; g.pending_wrap = false; },
-                        '\t' => { g.cx = @min(g.cols - 1, (g.cx / 8 + 1) * 8); g.pending_wrap = false; },
-                        0...0x07, 0x0E...0x1A, 0x1C...0x1F, 0x7F => {},
+                        '\t' => g.nextTab(),
+                        0x0E => g.g1_active = true,
+                        0x0F => g.g1_active = false,
+                        0...0x07, 0x10...0x1A, 0x1C...0x1F, 0x7F => {},
                         else => {
                             const need: usize = if (b < 0x80) 1 else if (b & 0xE0 == 0xC0) 2 else if (b & 0xF0 == 0xE0) 3 else if (b & 0xF8 == 0xF0) 4 else 1;
-                            if (need == 1) g.putCp(b) else { g.utf8_buf[0] = b; g.utf8_len = 1; g.utf8_need = need; }
+                            if (need == 1) g.putCp(g.mapCharset(b)) else { g.utf8_buf[0] = b; g.utf8_len = 1; g.utf8_need = need; }
                         },
                     }
                 },
@@ -1126,16 +1215,23 @@ pub const Grid = struct {
                         '[' => { g.state = .csi; g.csi_len = 0; g.csi_private = false; g.csi_special = false; g.csi_dollar = false; g.csi_space = false; },
                         ']' => { g.state = .osc; g.osc_len = 0; },
                         'P', 'X', '^', '_' => { g.state = .dcs; g.dcs_len = 0; },
-                        '(', ')', '*', '+', '-', '.', '/', '#' => g.state = .esc_skip,
+                        '(', ')' => { g.charset_target = if (b == '(') 0 else 1; g.state = .esc_charset; },
+                        '*', '+', '-', '.', '/', '#' => g.state = .esc_skip,
                         'c' => { g.resetAll(); g.state = .ground; },
                         'D' => { g.linefeed(); g.state = .ground; },
                         'E' => { g.cx = 0; g.linefeed(); g.state = .ground; },
+                        'H' => { if (g.cx < g.tab_stops.len) g.tab_stops[g.cx] = true; g.state = .ground; },
                         'M' => { g.reverseIndex(); g.state = .ground; },
                         '7' => { g.saved_cx = g.cx; g.saved_cy = g.cy; g.state = .ground; },
                         '8' => { g.cx = @min(g.cols - 1, g.saved_cx); g.cy = @min(g.rows - 1, g.saved_cy); g.pending_wrap = false; g.state = .ground; },
                         0x20...0x22, 0x24...0x27, 0x2C => { g.esc_intermediate = true; }, // stay in esc until final
                         else => g.state = .ground,
                     }
+                },
+                .esc_charset => {
+                    const on = b == '0';
+                    if (g.charset_target == 0) g.g0_line_drawing = on else g.g1_line_drawing = on;
+                    g.state = .ground;
                 },
                 .esc_skip => g.state = .ground,
                 .hash_skip => g.state = .ground,
@@ -1485,9 +1581,9 @@ test "private/intermediate CSI takes no plain-CSI semantics" {
     try std.testing.expectEqual(@as(usize, 4), g.cx);
     try std.testing.expectEqualStrings("\x1b[?0u", resp.items); // query answered, no cursor restore
     resp.clearRetainingCapacity();
-    // ?-private DSR still replies through the guard
+    // DECXCPR (?6n) replies in DEC private form
     try g.feed("\x1b[?6n", &resp);
-    try std.testing.expectEqualStrings("\x1b[5;5R", resp.items);
+    try std.testing.expectEqualStrings("\x1b[?5;5R", resp.items);
     resp.clearRetainingCapacity();
     // modifyOtherKeys set/reset forms must not touch SGR
     try g.feed("\x1b[1;31;42m\x1b[>4;2m\x1b[>m", &resp);
@@ -2131,3 +2227,104 @@ test "IRM inserts characters and DECRQM reports mode 4" {
     try g.feed("\x1b[4$p", &resp);
     try std.testing.expectEqualStrings("\x1b[4;2$y", resp.items);
 }
+
+test "HTS/TBC custom tab stops used by tab CHT CBT" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 20, 1);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("\x1b[3g", &resp); // clear all tab stops
+    try g.feed("\x1b[1;1H", &resp);
+    try g.feed("\x1b[1;5H\x1bH", &resp); // set stop at col 4
+    try g.feed("\x1b[1;11H\x1bH", &resp); // set stop at col 10
+    try g.feed("\x1b[1;1H\t", &resp);
+    try std.testing.expectEqual(@as(usize, 4), g.cx);
+    try g.feed("\t", &resp);
+    try std.testing.expectEqual(@as(usize, 10), g.cx);
+    try g.feed("\x1b[Z", &resp); // CBT
+    try std.testing.expectEqual(@as(usize, 4), g.cx);
+    try g.feed("\x1b[2I", &resp); // CHT x2 from col 4 -> 10 -> end
+    try std.testing.expectEqual(@as(usize, 19), g.cx);
+    try g.feed("\x1b[1;5H\x1b[0g", &resp); // clear stop at col 4
+    try g.feed("\x1b[1;1H\t", &resp);
+    try std.testing.expectEqual(@as(usize, 10), g.cx);
+}
+
+test "alt-screen resize resets origin/scroll region" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 10, 6);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("\x1b[?1049h", &resp);
+    try g.feed("\x1b[2;4r\x1b[?6h", &resp);
+    try std.testing.expect(g.origin_mode);
+    try g.resize(10, 8);
+    try std.testing.expect(!g.origin_mode);
+    try std.testing.expectEqual(@as(usize, 0), g.scroll_top);
+    try std.testing.expectEqual(@as(usize, 7), g.scroll_bottom);
+}
+
+test "DEC line drawing charset maps box chars" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 10, 2);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("\x1b(0lqk\x1b(B", &resp);
+    try std.testing.expectEqual(@as(u21, 0x250C), g.cellAt(0, 0).cp);
+    try std.testing.expectEqual(@as(u21, 0x2500), g.cellAt(1, 0).cp);
+    try std.testing.expectEqual(@as(u21, 0x2510), g.cellAt(2, 0).cp);
+}
+
+test "1049 saves/restores cursor but 1047 does not" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 10, 4);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("\x1b[2;3H", &resp); // move cursor
+    try std.testing.expectEqual(@as(usize, 2), g.cx);
+    try std.testing.expectEqual(@as(usize, 1), g.cy);
+    try g.feed("\x1b[?1047h", &resp); // alt screen (no cursor save)
+    try g.feed("\x1b[1;1H", &resp);
+    try g.feed("\x1b[?1047l", &resp); // leave
+    try std.testing.expectEqual(@as(usize, 0), g.cx); // not restored
+    try std.testing.expectEqual(@as(usize, 0), g.cy);
+
+    try g.feed("\x1b[3;4H", &resp);
+    try g.feed("\x1b[?1049h", &resp); // save+alt
+    try g.feed("\x1b[1;1H", &resp);
+    try g.feed("\x1b[?1049l", &resp); // leave+restore
+    try std.testing.expectEqual(@as(usize, 3), g.cx);
+    try std.testing.expectEqual(@as(usize, 2), g.cy);
+}
+
+test "DECSTBM keeps region across resize and works with origin+save restore" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 10, 6);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("\x1b[2;5r", &resp); // scroll region rows 2-5
+    try g.feed("\x1b[?6h", &resp);  // origin mode
+    try g.feed("\x1b[1;1H", &resp); // top of region
+    try std.testing.expectEqual(@as(usize, 1), g.cy);
+    try g.feed("\x1b7", &resp);     // save
+    try g.feed("\x1b[3;1H", &resp); // move within region
+    try std.testing.expectEqual(@as(usize, 3), g.cy);
+    try g.feed("\x1b8", &resp);     // restore
+    try std.testing.expectEqual(@as(usize, 1), g.cy);
+    try g.resize(10, 8);
+    try std.testing.expectEqual(@as(usize, 1), g.scroll_top);
+    try std.testing.expectEqual(@as(usize, 4), g.scroll_bottom);
+    try g.resize(10, 4); // shrink clamps bottom; region still valid
+    try std.testing.expectEqual(@as(usize, 1), g.scroll_top);
+    try std.testing.expectEqual(@as(usize, 3), g.scroll_bottom);
+    try g.resize(10, 2); // too small for region -> reset
+    try std.testing.expectEqual(@as(usize, 0), g.scroll_top);
+    try std.testing.expectEqual(@as(usize, 1), g.scroll_bottom);
+}
+
+

@@ -168,44 +168,6 @@ fn copyExternal(io: std.Io, text: []const u8) void {
 }
 
 
-fn readExternalClipboard(io: std.Io, alloc: std.mem.Allocator) ?[]u8 {
-    const tries = [_][]const []const u8{
-        &.{ "wl-paste", "-n" },
-        &.{ "xclip", "-selection", "clipboard", "-o" },
-        &.{ "xsel", "-b", "-o" },
-        &.{"pbpaste"},
-    };
-    for (tries) |argv| {
-        var child = std.process.spawn(io, .{
-            .argv = argv,
-            .stdin = .ignore,
-            .stdout = .pipe,
-            .stderr = .ignore,
-        }) catch continue;
-        var out: std.ArrayList(u8) = .empty;
-        errdefer out.deinit(alloc);
-        if (child.stdout) |f| {
-            var buf: [4096]u8 = undefined;
-            while (true) {
-                const n = f.readStreaming(io, &.{&buf}) catch break;
-                if (n == 0) break;
-                out.appendSlice(alloc, buf[0..n]) catch break;
-                if (out.items.len > 1024 * 1024) break;
-            }
-        }
-        const term = child.wait(io) catch {
-            out.deinit(alloc);
-            continue;
-        };
-        switch (term) {
-            .exited => |code| if (code == 0) return out.toOwnedSlice(alloc) catch null,
-            else => {},
-        }
-        out.deinit(alloc);
-    }
-    return null;
-}
-
 fn queryCommand(alloc: std.mem.Allocator, sock_path: []const u8, cmd: protocol.CmdKind, name: []const u8) ![]u8 {
     try ensureServer(alloc, sock_path);
     const fd = try pty.connectUnix(sock_path);
@@ -365,6 +327,7 @@ fn sgrFor(out: *std.ArrayList(u8), alloc: std.mem.Allocator, cell: vt.Cell, last
     if (cell.attrs & vt.attr_underline != 0) add(&codes, &cl, ";4");
     if (cell.attrs & vt.attr_reverse != 0) add(&codes, &cl, ";7");
     if (cell.attrs & vt.attr_strike != 0) add(&codes, &cl, ";9");
+    if (cell.attrs & vt.attr_overline != 0) add(&codes, &cl, ";53");
     addColor(&codes, &cl, 38, cell.fg);
     addColor(&codes, &cl, 48, cell.bg);
     addColor(&codes, &cl, 58, cell.ul);
@@ -731,69 +694,6 @@ fn runSelf(alloc: std.mem.Allocator, io: std.Io, argv: []const []const u8) void 
     const res = std.process.run(alloc, io, .{ .argv = list.items }) catch return;
     alloc.free(res.stdout);
     alloc.free(res.stderr);
-}
-
-// Command-prompt completion candidates, in cycle order. Bare group names come
-// before their subcommands so `win<Tab>` offers `window` then `window ...`.
-const command_words = [_][]const u8{
-    "attach", "detach", "config", "server", "session", "window", "pane",
-    "next-window", "previous-window", "last-window", "new-window",
-    "select-window", "swap-window", "move-window", "select-pane",
-    "kill-window", "kill-pane", "kill-session", "respawn-pane", "respawn-window",
-    "zoom", "sync", "clear", "paste-buffer", "last-pane", "swap-pane",
-    "break-pane", "rotate", "next-layout", "select-layout", "source-file",
-    "resize-pane", "split-window", "vsplit", "hsplit", "rename-window",
-    "rename-session", "refresh", "redraw", "copy-mode", "display-panes",
-    "choose-pane", "choose-session", "list-sessions",
-    "window close", "window new", "window next", "window prev", "window rename",
-    "window move", "window sync", "window remain-on-exit", "window last",
-    "window select", "window respawn", "window rotate", "window monitor",
-    "window layout", "window id", "window name", "window list",
-    "pane select", "pane respawn", "pane swap", "pane break", "pane rotate",
-    "pane resize", "pane split", "pane copy-mode", "pane copy-exit", "pane paste",
-    "pane last", "pane kill", "pane zoom", "pane clear",
-    "pane search-next", "pane search-prev", "pane id", "pane title", "pane path",
-    "pane pid", "pane list",
-    "session new", "session close", "session detach", "session rename",
-    "session kill", "session list", "session clients", "session display",
-    "session name",
-    "config set", "config unset", "config get", "config list", "config path",
-    "config source-file", "config bind", "config unbind",
-    "server start", "server kill", "server path", "server status",
-};
-
-fn commandStartsWith(cmd: []const u8, prefix: []const u8) bool {
-    return prefix.len <= cmd.len and std.ascii.eqlIgnoreCase(cmd[0..prefix.len], prefix);
-}
-
-fn commandCompletionAt(prefix: []const u8, nth: usize) ?[]const u8 {
-    var k: usize = 0;
-    for (command_words) |cmd| {
-        if (!commandStartsWith(cmd, prefix)) continue;
-        if (k == nth) return cmd;
-        k += 1;
-    }
-    return null;
-}
-
-fn commandCompletionCount(prefix: []const u8) usize {
-    var n: usize = 0;
-    for (command_words) |cmd| {
-        if (commandStartsWith(cmd, prefix)) n += 1;
-    }
-    return n;
-}
-
-test "command prompt completion is case-insensitive and cycles" {
-    try std.testing.expectEqualStrings("window", commandCompletionAt("win", 0).?);
-    try std.testing.expectEqualStrings("window", commandCompletionAt("WIN", 0).?);
-    try std.testing.expectEqualStrings("window close", commandCompletionAt("window ", 0).?);
-    const n = commandCompletionCount("win");
-    try std.testing.expect(n > 1);
-    var k: usize = 0;
-    while (k < n) : (k += 1) try std.testing.expect(commandCompletionAt("win", k) != null);
-    try std.testing.expect(commandCompletionAt("win", n) == null);
-    try std.testing.expect(commandCompletionAt("zzzz", 0) == null);
 }
 
 fn execCommandLine(alloc: std.mem.Allocator, cl: *Client, io: std.Io, fd: i32, sock_path: []const u8, line: []const u8) !ExecResult {
@@ -1601,10 +1501,6 @@ const Client = struct {
     command_mode: bool = false,
     command_query: std.ArrayList(u8) = .empty,
     last_command: std.ArrayList(u8) = .empty,
-    completing: bool = false,
-    completion_base_len: usize = 0,
-    completion_query_len: usize = 0,
-    completion_idx: usize = 0,
 
     paste_capturing: bool = false,
     paste_state: u8 = 0,
@@ -2634,28 +2530,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                         } else if (!on_status) {
                             var ev = m.ev;
                             if (cl.status_top) ev.y -|= 1;
-                            const target = cl.paneAt(ev.x, ev.y);
-                            const tracks = if (target) |tp| tp.mouse_mode != 0 else false;
-                            if (ev.kind == mouse_press and ev.button == 1 and !tracks) {
-                                if (readExternalClipboard(io, alloc)) |txt| {
-                                    defer alloc.free(txt);
-                                    if (txt.len > 0) {
-                                        const want_bracket = if (target) |tp| tp.bracketed_paste else false;
-                                        if (want_bracket) {
-                                            var buf = std.ArrayList(u8).empty;
-                                            defer buf.deinit(alloc);
-                                            buf.appendSlice(alloc, "\x1b[200~") catch {};
-                                            buf.appendSlice(alloc, txt) catch {};
-                                            buf.appendSlice(alloc, "\x1b[201~") catch {};
-                                            sendFrame(alloc, fd, .input, buf.items) catch {};
-                                        } else {
-                                            sendFrame(alloc, fd, .input, txt) catch {};
-                                        }
-                                    }
-                                }
-                            } else {
-                                try sendMouse(alloc, fd, ev);
-                            }
+                            try sendMouse(alloc, fd, ev);
                         }
                     }
                     mi += m.len;
@@ -2782,25 +2657,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                             }
                             cl.drawAll() catch {};
                         },
-                        0x09 => { // Tab completes commands; repeated Tab cycles matches
-                            const q = cl.command_query.items;
-                            if (q.len == 0) continue;
-                            const cycling = cl.completing and q.len == cl.completion_query_len and q[q.len - 1] == ' ';
-                            const base_len = if (cycling) cl.completion_base_len else q.len;
-                            const prefix = q[0..base_len];
-                            const matches = commandCompletionCount(prefix);
-                            if (matches == 0) continue;
-                            if (!cycling) cl.completion_idx = 0;
-                            const pick = commandCompletionAt(prefix, cl.completion_idx % matches).?;
-                            cl.completion_idx += 1;
-                            cl.completion_base_len = base_len;
-                            cl.completing = true;
-                            cl.command_query.clearRetainingCapacity();
-                            cl.command_query.appendSlice(alloc, pick) catch {};
-                            cl.command_query.append(alloc, ' ') catch {};
-                            cl.completion_query_len = cl.command_query.items.len;
-                            cl.drawAll() catch {};
-                        },
+
                         0x15 => { // Ctrl-U clear
                             if (cl.command_query.items.len > 0) {
                                 cl.command_query.clearRetainingCapacity();
@@ -3164,7 +3021,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                                 cl.drawAll() catch {};
                             },
                             .command => {
-                                cl.command_mode = true; cl.completing = false;
+                                cl.command_mode = true;
                                 cl.command_query.clearRetainingCapacity();
                                 cl.command_query.appendSlice(alloc, cl.last_command.items) catch {};
                                 cl.drawAll() catch {};
@@ -3232,14 +3089,14 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                             cl.drawAll() catch {};
                         },
                         '$' => {
-                            cl.command_mode = true; cl.completing = false;
+                            cl.command_mode = true;
                             cl.command_query.clearRetainingCapacity();
                             cl.command_query.appendSlice(alloc, "rename-session ") catch {};
                             cl.command_query.appendSlice(alloc, cl.name) catch {};
                             cl.drawAll() catch {};
                         },
                         '.' => {
-                            cl.command_mode = true; cl.completing = false;
+                            cl.command_mode = true;
                             cl.command_query.clearRetainingCapacity();
                             cl.command_query.appendSlice(alloc, "move-window -t ") catch {};
                             cl.drawAll() catch {};
@@ -3261,7 +3118,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                             cl.drawAll() catch {};
                         },
                         ':' => {
-                            cl.command_mode = true; cl.completing = false;
+                            cl.command_mode = true;
                             cl.command_query.clearRetainingCapacity();
                             cl.command_query.appendSlice(alloc, cl.last_command.items) catch {};
                             cl.drawAll() catch {};
@@ -3285,7 +3142,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                             break :outer;
                         },
                         .search => { cl.search_mode = true; cl.search_reverse = false; cl.drawAll() catch {}; },
-                        .command => { cl.command_mode = true; cl.completing = false; cl.command_query.clearRetainingCapacity(); cl.command_query.appendSlice(alloc, cl.last_command.items) catch {}; cl.drawAll() catch {}; },
+                        .command => { cl.command_mode = true; cl.command_query.clearRetainingCapacity(); cl.command_query.appendSlice(alloc, cl.last_command.items) catch {}; cl.drawAll() catch {}; },
                         .session_menu => { cl.openSessionMenu(sock_path, 1, cl.rows) catch {}; cl.drawAll() catch {}; },
                         .pane_pick => { cl.pane_pick_mode = true; cl.pane_pick_val = 0; cl.pane_pick_len = 0; cl.drawAll() catch {}; },
                         .action => |act| {
