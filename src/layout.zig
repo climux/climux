@@ -89,6 +89,7 @@ pub fn splitLeafRatio(node: *Node, target: u32, vertical: bool, new_id: u32, bef
         .leaf => |id| {
             if (id != target) return false;
             const existing = try Node.leaf(alloc, id);
+            errdefer alloc.destroy(existing);
             const fresh = try Node.leaf(alloc, new_id);
             const l = if (before) fresh else existing;
             const r = if (before) existing else fresh;
@@ -103,24 +104,40 @@ pub fn splitLeafRatio(node: *Node, target: u32, vertical: bool, new_id: u32, bef
 }
 
 /// Remove leaf `target`; returns replacement subtree (sibling) or null if
-/// this node itself was the leaf. Caller replaces child pointer.
-/// Note: removed nodes are not freed here (caller owns lifetime in simple cases).
+/// this node itself was the leaf. Frees removed leaf + collapsed split nodes.
 pub fn removeLeaf(alloc: std.mem.Allocator, node: *Node, target: u32) ?*Node {
-    _ = alloc;
-    return removeInner(node, target);
+    return removeInner(alloc, node, target);
 }
-fn removeInner(node: *Node, target: u32) ?*Node {
+fn removeInner(alloc: std.mem.Allocator, node: *Node, target: u32) ?*Node {
     switch (node.kind) {
         .leaf => |id| return if (id == target) null else node,
         .split => |s| {
-            if (s.left.kind == .leaf and s.left.kind.leaf == target) return s.right;
-            if (s.right.kind == .leaf and s.right.kind.leaf == target) return s.left;
-            if (removeInner(s.left, target)) |nl| {
-                if (nl != s.left) node.kind.split.left = nl;
-            } else return s.right;
-            if (removeInner(s.right, target)) |nr| {
-                if (nr != s.right) node.kind.split.right = nr;
-            } else return s.left;
+            if (s.left.kind == .leaf and s.left.kind.leaf == target) {
+                const repl = s.right;
+                alloc.destroy(s.left);
+                alloc.destroy(node);
+                return repl;
+            }
+            if (s.right.kind == .leaf and s.right.kind.leaf == target) {
+                const repl = s.left;
+                alloc.destroy(s.right);
+                alloc.destroy(node);
+                return repl;
+            }
+            if (removeInner(alloc, s.left, target)) |nl| {
+                if (nl != s.left) { node.kind.split.left = nl; return node; }
+            } else {
+                const repl = s.right;
+                alloc.destroy(node);
+                return repl;
+            }
+            if (removeInner(alloc, s.right, target)) |nr| {
+                if (nr != s.right) { node.kind.split.right = nr; return node; }
+            } else {
+                const repl = s.left;
+                alloc.destroy(node);
+                return repl;
+            }
             return node;
         },
     }

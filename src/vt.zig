@@ -389,9 +389,12 @@ pub const Grid = struct {
         const c = max(cols, 1);
         const r = max(rows, 1);
         const g = try alloc.create(Grid);
+        errdefer alloc.destroy(g);
         g.* = .{ .alloc = alloc, .cols = c, .rows = r, .cells = try alloc.alloc(Cell, c * r), .scroll_bottom = r - 1 };
+        errdefer alloc.free(g.cells);
         @memset(g.cells, .{});
         g.tab_stops = try alloc.alloc(bool, c);
+        errdefer alloc.free(g.tab_stops);
         g.resetTabStops();
         g.row_wrap = try alloc.alloc(bool, r);
         @memset(g.row_wrap, false);

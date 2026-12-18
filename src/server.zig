@@ -602,10 +602,12 @@ pub const Server = struct {
         sess.* = .{ .name = try s.alloc.dupe(u8, name), .cols = cols, .rows = rows };
         errdefer s.alloc.free(sess.name);
         try s.sessions.append(s.alloc, sess);
+        errdefer { for (s.sessions.items, 0..) |ss, i| { if (ss == sess) { _ = s.sessions.swapRemove(i); break; } } }
         const w = try s.alloc.create(Window);
         errdefer s.alloc.destroy(w);
         const p = try s.newPaneWithCwd(sess, w, cols, rows, cwd);
-        w.* = .{ .tree = try layout.Node.leaf(s.alloc, p.id), .active_pane = p.id, .last_output = time(null) };
+        const tree = try layout.Node.leaf(s.alloc, p.id);
+        w.* = .{ .tree = tree, .active_pane = p.id, .last_output = time(null) };
         if (cwd) |d| {
             const bn = baseName(d);
             if (bn.len > 0) w.name = s.alloc.dupe(u8, bn) catch &.{};
@@ -810,7 +812,10 @@ pub const Server = struct {
         }
         var ids = std.ArrayList(u32).empty;
         defer ids.deinit(s.alloc);
-        layout.collectIds(win.tree, &ids, s.alloc) catch {};
+        layout.collectIds(win.tree, &ids, s.alloc) catch {
+            s.relayout(sess) catch {};
+            return;
+        };
         if (ids.items.len == 0) {
             removeWindowWithPanesGone(s, sess, win);
             return;
@@ -879,9 +884,9 @@ pub const Server = struct {
         defer doomed.deinit(s.alloc);
         for (s.panes.items) |p| if (p.session == sess) doomed.append(s.alloc, p) catch {};
         for (doomed.items) |p| {
-            pty.closeFd(p.fd);
+            if (p.fd >= 0) pty.closeFd(p.fd);
             if (p.pipe_fd >= 0) pty.closeFd(p.pipe_fd);
-            pty.killPid(p.pid, 9);
+            if (p.pid > 0) pty.killPid(p.pid, 9);
             if (p.cwd_cache.len > 0) s.alloc.free(p.cwd_cache);
             if (p.comm_cache.len > 0) s.alloc.free(p.comm_cache);
             p.grid.deinit();
