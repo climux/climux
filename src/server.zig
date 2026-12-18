@@ -546,6 +546,12 @@ pub const Server = struct {
         pane.fd = sp.fd;
         pane.dead = false;
         pane.window.last_output = time(null);
+        if (pane.cwd_cache.len > 0) s.alloc.free(pane.cwd_cache);
+        if (pane.comm_cache.len > 0) s.alloc.free(pane.comm_cache);
+        pane.cwd_cache = &.{};
+        pane.comm_cache = &.{};
+        pane.cwd_cache_ts = 0;
+        pane.comm_cache_ts = 0;
         pane.grid.deinit();
         pane.grid = try vt.Grid.init(s.alloc, @max(pane.rect.w, 1), @max(pane.rect.h, 1));
         try pane.grid.enableHistory();
@@ -735,6 +741,7 @@ pub const Server = struct {
         if (pane.fd >= 0) pty.closeFd(pane.fd);
         if (kill_child and pane.pid > 0) pty.killPid(pane.pid, 9);
         if (pane.cwd_cache.len > 0) s.alloc.free(pane.cwd_cache);
+        if (pane.comm_cache.len > 0) s.alloc.free(pane.comm_cache);
         pane.grid.deinit();
         for (s.panes.items, 0..) |p, i| {
             if (p == pane) { _ = s.panes.swapRemove(i); break; }

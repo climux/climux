@@ -2268,7 +2268,7 @@ fn flushPaste(cl: *Client, alloc: std.mem.Allocator, fd: i32) void {
 }
 
 fn filterPaste(cl: *Client, alloc: std.mem.Allocator, fd: i32, chunk: []const u8, out: *std.ArrayList(u8)) void {
-    // Detect ESC[200~ ... ESC[201~. State: 0 normal,1 esc,2 [,3 2,4 0,5 0(start)/1(end),6 ~
+    // Detect ESC[200~ ... ESC[201~. State: 0 normal,1 esc,2 [,3 2,4 0,5 0(start),6 ~
     for (chunk) |byte| {
         if (cl.paste_capturing) {
             cl.paste_buf.append(alloc, byte) catch {};
@@ -2292,6 +2292,20 @@ fn filterPaste(cl: *Client, alloc: std.mem.Allocator, fd: i32, chunk: []const u8
             } else { out.appendSlice(alloc, "\x1b[200") catch {}; out.append(alloc, byte) catch {}; cl.paste_state = 0; },
             else => { out.append(alloc, byte) catch {}; cl.paste_state = 0; },
         }
+    }
+    // Flush ambiguous partial start (common case: lone ESC key). Prefer delivering
+    // input over holding it forever; a paste marker split across reads falls back to raw.
+    if (!cl.paste_capturing and cl.paste_state != 0) {
+        const pending: []const u8 = switch (cl.paste_state) {
+            1 => "\x1b",
+            2 => "\x1b[",
+            3 => "\x1b[2",
+            4 => "\x1b[20",
+            5 => "\x1b[200",
+            else => "",
+        };
+        out.appendSlice(alloc, pending) catch {};
+        cl.paste_state = 0;
     }
 }
 
@@ -2963,7 +2977,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                             cl.prefix_param = 0;
                             if (byte == '[') { cl.prefix_seq = 2; }
                             else if (byte == 'O') { cl.prefix_seq = 3; }
-                            else { cl.prefix_seq = 0; reprocess = true; } // lone ESC cancelled prefix
+                            else { cl.prefix_seq = 0; try fwd.append(alloc, 0x1b); reprocess = true; } // bare ESC/Alt: forward ESC, reprocess
                         },
                         2 => { // CSI
                             if (byte >= '0' and byte <= '9') {
@@ -3171,6 +3185,10 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                     try actions.append(alloc, @intFromEnum(act));
                     if (act == .copy_exit or act == .copy_yank or act == .copy_yank_line or act == .copy_yank_end_of_line) cl.copy_mode = false;
                 }
+            }
+            if (cl.prefix_seq == 1) { // lone ESC after prefix: forward it
+                cl.prefix_seq = 0;
+                try fwd.append(alloc, 0x1b);
             }
             if (fwd.items.len > 0) sendFrame(alloc, fd, .input, fwd.items) catch {};
             for (actions.items) |a| {
