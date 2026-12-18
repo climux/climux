@@ -2647,6 +2647,19 @@ test "HTS/TBC custom tab stops used by tab CHT CBT" {
     try std.testing.expectEqual(@as(usize, 10), g.cx);
 }
 
+
+test "alt-screen exit restores row_wrap" {
+    const a = std.testing.allocator;
+    var g = try Grid.init(a, 4, 2);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    g.row_wrap[0] = true;
+    try g.feed("\x1b[?1049h", &resp);
+    try std.testing.expect(!g.row_wrap[0]);
+    try g.feed("\x1b[?1049l", &resp);
+    try std.testing.expect(g.row_wrap[0]);
+}
 test "alt-screen resize resets origin/scroll region" {
     const a = std.testing.allocator;
     const g = try Grid.init(a, 10, 6);

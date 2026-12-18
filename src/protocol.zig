@@ -604,6 +604,35 @@ test "snapshot round-trip" {
     try std.testing.expectEqualStrings("main", back.window_names[0]);
 }
 
+test "snapshot copy_view linear round-trip" {
+    const a = std.testing.allocator;
+    var cells = [_]vt.Cell{.{}} ** 2;
+    var panes = [_]PaneSnap{.{
+        .id = 1, .x = 0, .y = 0, .w = 2, .h = 1, .active = true,
+        .curx = 0, .cury = 0, .grid_cols = 2, .grid_rows = 1, .cells = &cells,
+        .copy_view = .{ .cursor_row = 0, .cursor_col = 1, .sel_row_start = 0, .sel_row_end = 1, .sel_col_start = 1, .sel_col_end = 0, .linear = true },
+    }};
+    const snap = Snapshot{ .cols = 2, .rows = 1, .active_win = 0, .win_count = 1, .name = "s", .panes = &panes, .cwd = "" };
+    const payload = try snapshotPayload(a, snap);
+    defer a.free(payload);
+    const back = try parseSnapshot(a, payload);
+    defer {
+        for (back.panes) |p| {
+            a.free(p.cells);
+            if (p.saved_main) |sm| a.free(sm);
+            for (p.links) |lnk| a.free(lnk);
+            if (p.links.len > 0) a.free(p.links);
+        }
+        a.free(back.panes);
+        if (back.window_names.len > 0) a.free(back.window_names);
+        if (back.window_flags.len > 0) a.free(back.window_flags);
+    }
+    const cv = back.panes[0].copy_view.?;
+    try std.testing.expect(cv.linear);
+    try std.testing.expectEqual(@as(u16, 1), cv.sel_col_start);
+    try std.testing.expectEqual(@as(u16, 0), cv.sel_col_end);
+}
+
 test "frame round-trip clipboard tag and new copy actions" {
     const a = std.testing.allocator;
     var buf = std.ArrayList(u8).empty;

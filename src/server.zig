@@ -557,14 +557,29 @@ pub const Server = struct {
         return p;
     }
 
+    fn discardPane(s: *Server, pane: *Pane) void {
+        for (s.panes.items, 0..) |p, i| {
+            if (p == pane) { _ = s.panes.swapRemove(i); break; }
+        }
+        if (pane.fd >= 0) pty.closeFd(pane.fd);
+        if (pane.pipe_fd >= 0) pty.closeFd(pane.pipe_fd);
+        if (pane.pid > 0) pty.killPid(pane.pid, 9);
+        if (pane.cwd_cache.len > 0) s.alloc.free(pane.cwd_cache);
+        if (pane.comm_cache.len > 0) s.alloc.free(pane.comm_cache);
+        pane.grid.deinit();
+        s.alloc.destroy(pane);
+    }
+
     fn respawnPane(s: *Server, pane: *Pane) !void {
         const cwd = if (!pane.dead and pane.pid > 0) s.paneCwd(pane) else "";
-        if (pane.fd >= 0) pty.closeFd(pane.fd);
-        if (pane.pid > 0) pty.killPid(pane.pid, 9);
-        pane.fd = -1;
-        pane.pid = 0;
-        pane.dead = true;
         const sp = try pty.spawnPane(s.alloc, s.shell, @max(pane.rect.w, 1), @max(pane.rect.h, 1), if (cwd.len > 0) cwd else null, s.extra_env);
+        errdefer { pty.closeFd(sp.fd); pty.killPid(sp.pid, 9); }
+        const new_grid = try vt.Grid.init(s.alloc, @max(pane.rect.w, 1), @max(pane.rect.h, 1));
+        errdefer new_grid.deinit();
+        try new_grid.enableHistory();
+        if (pane.fd >= 0) pty.closeFd(pane.fd);
+        if (pane.pipe_fd >= 0) { pty.closeFd(pane.pipe_fd); pane.pipe_fd = -1; }
+        if (pane.pid > 0) pty.killPid(pane.pid, 9);
         pane.pid = sp.pid;
         pane.fd = sp.fd;
         pane.dead = false;
@@ -575,9 +590,6 @@ pub const Server = struct {
         pane.comm_cache = &.{};
         pane.cwd_cache_ts = 0;
         pane.comm_cache_ts = 0;
-        const new_grid = try vt.Grid.init(s.alloc, @max(pane.rect.w, 1), @max(pane.rect.h, 1));
-        errdefer new_grid.deinit();
-        try new_grid.enableHistory();
         pane.grid.deinit();
         pane.grid = new_grid;
         if (pane.session.copy) |cp| { if (cp.pane == pane.id) pane.session.copy = null; }
@@ -587,7 +599,10 @@ pub const Server = struct {
         const w = try s.alloc.create(Window);
         errdefer s.alloc.destroy(w);
         const p = try s.newPaneWithCwd(sess, w, cols, rows, cwd);
-        w.* = .{ .tree = try layout.Node.leaf(s.alloc, p.id), .active_pane = p.id, .last_output = time(null) };
+        errdefer s.discardPane(p);
+        const tree = try layout.Node.leaf(s.alloc, p.id);
+        errdefer layout.freeTree(s.alloc, tree);
+        w.* = .{ .tree = tree, .active_pane = p.id, .last_output = time(null) };
         if (cwd) |d| {
             const bn = baseName(d);
             if (bn.len > 0) w.name = s.alloc.dupe(u8, bn) catch &.{};
@@ -606,7 +621,9 @@ pub const Server = struct {
         const w = try s.alloc.create(Window);
         errdefer s.alloc.destroy(w);
         const p = try s.newPaneWithCwd(sess, w, cols, rows, cwd);
+        errdefer s.discardPane(p);
         const tree = try layout.Node.leaf(s.alloc, p.id);
+        errdefer layout.freeTree(s.alloc, tree);
         w.* = .{ .tree = tree, .active_pane = p.id, .last_output = time(null) };
         if (cwd) |d| {
             const bn = baseName(d);
