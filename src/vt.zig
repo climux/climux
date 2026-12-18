@@ -628,7 +628,11 @@ pub const Grid = struct {
             g.alloc.free(s);
             g.saved_main = ns;
             if (g.saved_row_wrap) |rw| {
-                const nrw = try g.alloc.alloc(bool, new_rows);
+                const nrw = g.alloc.alloc(bool, new_rows) catch {
+                    g.alloc.free(rw);
+                    g.saved_row_wrap = null;
+                    return;
+                };
                 @memset(nrw, false);
                 const copy_n = @min(old_rows, new_rows);
                 @memcpy(nrw[0..copy_n], rw[0..copy_n]);
@@ -683,7 +687,11 @@ pub const Grid = struct {
             g.alloc.free(s);
             g.saved_main = ns;
             if (g.saved_row_wrap) |rw| {
-                const nrw = try g.alloc.alloc(bool, r);
+                const nrw = g.alloc.alloc(bool, r) catch {
+                    g.alloc.free(rw);
+                    g.saved_row_wrap = null;
+                    return;
+                };
                 @memset(nrw, false);
                 const copy_n = @min(g.rows, r);
                 @memcpy(nrw[0..copy_n], rw[0..copy_n]);
@@ -826,11 +834,12 @@ pub const Grid = struct {
     fn enterAlt(g: *Grid, save_cursor: bool) !void {
         if (g.alt) return;
         const s = try g.alloc.alloc(Cell, g.cells.len);
+        errdefer g.alloc.free(s);
         @memcpy(s, g.cells);
-        if (g.saved_main) |old| g.alloc.free(old);
-        g.saved_main = s;
         const rw = try g.alloc.alloc(bool, g.row_wrap.len);
         @memcpy(rw, g.row_wrap);
+        if (g.saved_main) |old| g.alloc.free(old);
+        g.saved_main = s;
         if (g.saved_row_wrap) |oldrw| g.alloc.free(oldrw);
         g.saved_row_wrap = rw;
         if (save_cursor) { g.alt_cx = g.cx; g.alt_cy = g.cy; }
@@ -899,6 +908,7 @@ pub const Grid = struct {
         @memset(g.cells, .{});
         @memset(g.row_wrap, false);
         if (g.saved_main) |s| { g.alloc.free(s); g.saved_main = null; }
+        if (g.saved_row_wrap) |rw| { g.alloc.free(rw); g.saved_row_wrap = null; }
         if (g.history) |*h| h.clear();
         for (g.links.items) |s| g.alloc.free(s);
         g.links.clearRetainingCapacity();

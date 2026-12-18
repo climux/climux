@@ -575,9 +575,11 @@ pub const Server = struct {
         pane.comm_cache = &.{};
         pane.cwd_cache_ts = 0;
         pane.comm_cache_ts = 0;
+        const new_grid = try vt.Grid.init(s.alloc, @max(pane.rect.w, 1), @max(pane.rect.h, 1));
+        errdefer new_grid.deinit();
+        try new_grid.enableHistory();
         pane.grid.deinit();
-        pane.grid = try vt.Grid.init(s.alloc, @max(pane.rect.w, 1), @max(pane.rect.h, 1));
-        try pane.grid.enableHistory();
+        pane.grid = new_grid;
         if (pane.session.copy) |cp| { if (cp.pane == pane.id) pane.session.copy = null; }
     }
 

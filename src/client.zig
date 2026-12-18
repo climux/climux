@@ -2278,6 +2278,7 @@ const Client = struct {
         for (self.panes.items) |p| {
             if (p.copy_view != null or p.copy_offset > 0) { in_copy = true; break; }
         }
+        if (!in_copy) self.copy_input = .{};
         self.copy_mode = in_copy;
         self.got_snapshot = true;
         try self.drawAll();
