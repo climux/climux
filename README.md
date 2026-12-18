@@ -4,7 +4,10 @@ A terminal multiplexer written in Zig. It ships as a single binary with three
 roles: attached client, one-shot command client, and the foreground `server
 start` daemon. The server owns sessions, windows and panes (each pane is a
 PTY); clients attach to a session over a Unix socket. Sessions survive client
-detach — they live in the server process until the server exits.
+detach — they live in the server process until the server exits. The VT layer
+supports 256-color and 24-bit truecolor (RGB SGR) passthrough. Alt-screen
+enter/exit resets origin/scroll region for common full-screen TUIs. CSI numeric
+params are saturated to avoid overflow. Origin-mode cursor moves (CUP/CUU/CUD/CNL/CPL/VPR/VPA, CHA/CUF/CUB/HPR/HPA horizontal-only) are clamped/verified for scroll region (VT-tested). Wide chars wrap cleanly at the last column (no clobber when autowrap is off; no out-of-row continuation write; overwriting/erasing wide-char lead/continuation clears orphan halves). Cursor moves and restores clear pending wrap.
 
 Supported platforms: Linux, macOS, FreeBSD (Windows not supported).
 
@@ -140,12 +143,15 @@ Prefix key: `Ctrl-A` (configurable with `prefix=C-<letter>`).
 | `prefix h/j/k/l` | focus left/down/up/right |
 | `prefix H/J/K/L` | resize pane left/down/up/right |
 | `prefix c` | new window |
-| `prefix n` / `prefix p` | next / previous window |
+| `prefix n` / `prefix p` / `prefix Tab` | next / previous window (Tab = next) |
+| `prefix 0-9` | select window by number (base-index aware) |
 | `prefix ,` | rename window (prompt; empty = auto-name; Ctrl-u clears, Ctrl-w deletes word, Ctrl-n clears, Ctrl-l redraws, Ctrl-d cancels when empty) |
+| `prefix $` | rename session (command prompt prefilled) |
+| `prefix .` | move window to session (command prompt prefilled) |
 | `prefix s` / `prefix w` | session selector |
-| `prefix x` | kill pane |
+| `prefix x` | kill pane (confirms y/n) |
 | `prefix R` | respawn pane |
-| `prefix &` | kill window |
+| `prefix &` | kill window (confirms y/n) |
 | `prefix !` | break pane into its own window |
 | `prefix z` | zoom active pane (toggle full window) |
 | `prefix Space` | cycle layout preset (tiled/even-h/even-v/main-h/main-v) |
@@ -158,6 +164,7 @@ Prefix key: `Ctrl-A` (configurable with `prefix=C-<letter>`).
 | `prefix /` | search prompt (Enter finds; Ctrl-u clears, Ctrl-w deletes word, Ctrl-n clears, Ctrl-l redraws, Ctrl-d cancels when empty; in copy mode `/`/`?` or `n`/`N` next/prev) |
 | `prefix :` | command mode (run climux command without `climux` prefix; leading `:` ignored; prefilled with last; Ctrl-u clears, Ctrl-w deletes word, Ctrl-p recalls last, Ctrl-n clears, Ctrl-l redraws; empty Enter/Ctrl-d cancels; `detach`/`d`/`detach-client`/`det`/`quit` detaches, `refresh`/`redraw`/`refresh-client` redraws, `copy`/`copy-mode` enters copy mode, `display-panes`/`choose-pane`/`list-panes`/`lsp` shows pane picker, `choose-session`/`sessions`/`list-sessions` opens session menu, `rename/renamew [NAME]` renames window (empty resets auto-name), `rename-session NAME` renames session, `new-window`/`neww [-n NAME] [-c DIR]` creates window, `split`/`split-window`/`split-pane`/`vsplit`/`hsplit [-h|-v] [-c DIR]` splits pane, `kill-window`/`killw`/`close-window` closes window, `kill-pane`/`killp`/`close-pane` closes pane, `kill-session`/`kill-ses [NAME]` kills session, `respawn`/`respawn-pane` respawns pane, `respawn-window`/`respawnw` respawns window, `zoom`/`zoom-pane`/`toggle-zoom` toggles zoom, `sync`/`sync-panes` toggles pane sync, `clear`/`clear-history`/`clear-pane` clears pane history, `paste-buffer` pastes buffer, `last-pane` switches pane, `swap-pane [-U|-D]` swaps pane, `break-pane` breaks pane, `rotate` rotates panes, `next-layout`/`layout-next`/`select-layout`/`layout [-n|NAME]` changes layout, `source-file PATH` loads config, `resize-pane -L/-R/-U/-D/-Z N` resizes pane (or toggles zoom), `next-window`/`nextw`/`previous-window`/`prev-window`/`prevw`/`last-window` (`next`/`prev`/`last`/`lastw`) switches window, `select-window`/`selectw N/-l/-n/-p`, `swap-window N [M]` swaps windows, `move-window [-t] SESSION` moves window, `select-pane`/`selectp ID/-l`, `window select N` / `pane select ID` selects) |
 | `Tab` (in command mode) | complete the command name; press again to cycle matches |
+| `prefix ?` | show key help overlay (any key closes) |
 | `prefix Ctrl-L` | refresh/redraw screen |
 | `prefix Ctrl-A` | send a literal `Ctrl-A` to the pane |
 
@@ -219,7 +226,7 @@ locally instead. Middle-click pastes the system clipboard into the pane when the
 Status row (tabs): left-press the session name to switch sessions; left-press/drag a
 window tab to activate it; middle-press a window tab to close it; right-press a
 window tab for a Rename/New window/Close menu (Rename opens a status-row prompt); right-click
-empty status opens the main menu; mouse wheel on status switches windows; middle-click
+empty status opens the main menu (incl. paste/respawn); mouse wheel on status switches windows; middle-click
 empty status or left-press `+` creates a window. Status-left/right are configurable
 (`status-left`/`status-right`, tokens `#S/#W/#I/#P/#T/#H/#h/#F/##`); right side defaults to the active pane's cwd (`$HOME` shortened to `~`), and `status-interval` controls periodic refresh. Tabs show `index:name` (auto-named from cwd when not renamed) plus state markers (`!` bell, `#` activity, `~` silence, `Z` zoomed, `S` sync, `R` remain, `X` remain-failed); status shows mode indicators (`[prefix]` when armed, `[copy]`/`[copy +N]` with scroll offset + `SEL` when selecting, match count while searching, `[RO]`, `[dead]` when the active pane has exited, and combined `[zoom]`/`[sync]`/`[mouse]` when active). Pane borders show pane id/title on the border gap (`*` = active, `Z` = zoomed, `C` = copy mode; title falls back to running command; `pane-border-status` top/bottom/off). Dead remain-on-exit panes show a centered `pane dead (exit/signal)` overlay (respawn with `prefix+R`). While attached, climux sets the outer terminal title to `session:window - climux` (cleared on detach/exit).
 

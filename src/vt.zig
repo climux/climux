@@ -2,12 +2,13 @@
 //! Device-status replies are appended to a caller-provided buffer.
 const std = @import("std");
 
-pub const default_color: u16 = 0xFFFF;
+pub const default_color: u32 = 0xFFFF_FFFF;
+pub const rgb_flag: u32 = 0x8000_0000;
 pub const Cell = struct {
     cp: u21 = ' ',
-    fg: u16 = default_color, // default or palette 0..255
-    bg: u16 = default_color,
-    ul: u16 = default_color,
+    fg: u32 = default_color, // default, palette 0..255, or rgb_flag|RGB
+    bg: u32 = default_color,
+    ul: u32 = default_color,
     attrs: u8 = 0, // bit0 bold bit1 reverse bit2 underline bit3 italic bit4 dim bit5 strike
     link: u16 = 0, // index into Grid.links (0 = none)
 };
@@ -18,13 +19,13 @@ pub const attr_italic: u8 = 8;
 pub const attr_dim: u8 = 16;
 pub const attr_strike: u8 = 32;
 
-pub fn rgbColor(r: u8, g: u8, b: u8) u16 {
-    return rgbTo256(r, g, b);
+pub fn rgbColor(r: u8, g: u8, b: u8) u32 {
+    return rgb_flag | (@as(u32, r) << 16) | (@as(u32, g) << 8) | @as(u32, b);
 }
-pub fn isRgb(_: u16) bool { return false; }
-pub fn rgbR(_: u16) u8 { return 0; }
-pub fn rgbG(_: u16) u8 { return 0; }
-pub fn rgbB(_: u16) u8 { return 0; }
+pub fn isRgb(c: u32) bool { return c & rgb_flag != 0 and c != default_color; }
+pub fn rgbR(c: u32) u8 { return @intCast((c >> 16) & 0xff); }
+pub fn rgbG(c: u32) u8 { return @intCast((c >> 8) & 0xff); }
+pub fn rgbB(c: u32) u8 { return @intCast(c & 0xff); }
 
 /// Scrollback lines retained per server pane. Constant by decision (no config key).
 pub const history_cap: usize = 2000;
@@ -133,7 +134,7 @@ pub const History = struct {
 
     /// Encode retained history lines for persistence:
     /// `[u32 len][u16 cols][len*cols cells]`; each cell is
-    /// `[u32 cp][u16 fg][u16 bg][u16 ul][u8 attrs][u16 link]`.
+    /// `[u32 cp][u32 fg][u32 bg][u32 ul][u8 attrs][u16 link]`.
     pub fn encode(h: *History) ![]u8 {
         var b = std.ArrayList(u8).empty;
         defer b.deinit(h.alloc);
@@ -143,9 +144,9 @@ pub const History = struct {
             const ln = h.line(i);
             for (ln) |cell| {
                 try histW32(&b, h.alloc, @intCast(cell.cp));
-                try histW16(&b, h.alloc, cell.fg);
-                try histW16(&b, h.alloc, cell.bg);
-                try histW16(&b, h.alloc, cell.ul);
+                try histW32(&b, h.alloc, cell.fg);
+                try histW32(&b, h.alloc, cell.bg);
+                try histW32(&b, h.alloc, cell.ul);
                 try b.appendSlice(h.alloc, &[_]u8{cell.attrs});
                 try histW16(&b, h.alloc, cell.link);
             }
@@ -160,7 +161,8 @@ pub const History = struct {
         const cols = std.mem.readInt(u16, bytes[4..6], .little);
         if (cols == 0) return error.BadHistory;
         if (len > history_cap) return error.BadHistory;
-        const need = 6 + len * cols * 13;
+        const cell_sz: usize = 19; // u32 cp + u32 fg + u32 bg + u32 ul + u8 attrs + u16 link
+        const need = 6 + len * cols * cell_sz;
         if (bytes.len < need) return error.BadHistory;
         var h = try History.init(alloc, history_cap, cols);
         var pos: usize = 6;
@@ -168,18 +170,18 @@ pub const History = struct {
             const ln = try alloc.alloc(Cell, cols);
             var bad = false;
             for (0..cols) |x| {
-                if (pos + 13 > need) {
+                if (pos + cell_sz > need) {
                     bad = true;
                     break;
                 }
                 const cp = std.mem.readInt(u32, bytes[pos..][0..4], .little);
                 pos += 4;
-                const fg = std.mem.readInt(u16, bytes[pos..][0..2], .little);
-                pos += 2;
-                const bg = std.mem.readInt(u16, bytes[pos..][0..2], .little);
-                pos += 2;
-                const ul = std.mem.readInt(u16, bytes[pos..][0..2], .little);
-                pos += 2;
+                const fg = std.mem.readInt(u32, bytes[pos..][0..4], .little);
+                pos += 4;
+                const bg = std.mem.readInt(u32, bytes[pos..][0..4], .little);
+                pos += 4;
+                const ul = std.mem.readInt(u32, bytes[pos..][0..4], .little);
+                pos += 4;
                 const attrs = bytes[pos];
                 pos += 1;
                 const link = std.mem.readInt(u16, bytes[pos..][0..2], .little);
@@ -211,7 +213,7 @@ fn rgbTo256(r: u8, g: u8, b: u8) u16 {
 }
 
 const State = enum { ground, esc, csi, osc, osc_esc, dcs, dcs_esc, esc_skip, hash_skip };
-const SgrState = struct { fg: u16, bg: u16, ul: u16, attrs: u8 };
+const SgrState = struct { fg: u32, bg: u32, ul: u32, attrs: u8 };
 
 pub const Grid = struct {
     alloc: std.mem.Allocator,
@@ -225,9 +227,9 @@ pub const Grid = struct {
     alt_cy: usize = 0,
     cx: usize = 0,
     cy: usize = 0,
-    cur_fg: u16 = default_color,
-    cur_bg: u16 = default_color,
-    cur_ul: u16 = default_color,
+    cur_fg: u32 = default_color,
+    cur_bg: u32 = default_color,
+    cur_ul: u32 = default_color,
     cur_attrs: u8 = 0,
     scroll_top: usize = 0,
     scroll_bottom: usize,
@@ -404,21 +406,25 @@ pub const Grid = struct {
         // Wide char at last column: wrap/clear last col then place.
         if (w == 2 and g.cx + 1 >= g.cols) {
             if (g.autowrap) {
-                g.cells[g.cy * g.cols + g.cx] = .{ .fg = g.cur_fg, .bg = g.cur_bg, .ul = g.cur_ul, .attrs = g.cur_attrs };
+                g.cells[g.cy * g.cols + g.cx] = .{ .cp = ' ', .fg = g.cur_fg, .bg = g.cur_bg, .ul = g.cur_ul, .attrs = g.cur_attrs, .link = g.cur_link };
                 g.cx = 0;
                 g.linefeed();
                 if (g.cy >= g.rows) return;
             } else {
-                // no room for wide char in last col
-                g.cells[g.cy * g.cols + g.cx] = .{ .cp = ' ', .fg = g.cur_fg, .bg = g.cur_bg, .ul = g.cur_ul, .attrs = g.cur_attrs, .link = g.cur_link };
-                g.last_cp = cp;
+                // no room for wide char in last col with autowrap off: don't clobber cell
                 return;
             }
         }
+        // Overwriting a wide-char continuation clears the orphaned lead.
+        if (g.cx > 0 and g.cells[g.cy * g.cols + g.cx].cp == 0) g.cells[g.cy * g.cols + g.cx - 1] = g.blank();
+        // Overwriting a wide-char lead with a narrow char clears stale continuation.
+        if (w != 2 and g.cx + 1 < g.cols and g.cells[g.cy * g.cols + g.cx + 1].cp == 0 and g.cells[g.cy * g.cols + g.cx].cp != 0) g.cells[g.cy * g.cols + g.cx + 1] = g.blank();
         g.cells[g.cy * g.cols + g.cx] = .{ .cp = cp, .fg = g.cur_fg, .bg = g.cur_bg, .ul = g.cur_ul, .attrs = g.cur_attrs, .link = g.cur_link };
         g.last_cp = cp;
         if (w == 2) {
-            g.cells[g.cy * g.cols + g.cx + 1] = .{ .cp = 0, .fg = g.cur_fg, .bg = g.cur_bg, .ul = g.cur_ul, .attrs = g.cur_attrs, .link = g.cur_link };
+            if (g.cx + 1 < g.cols) {
+                g.cells[g.cy * g.cols + g.cx + 1] = .{ .cp = 0, .fg = g.cur_fg, .bg = g.cur_bg, .ul = g.cur_ul, .attrs = g.cur_attrs, .link = g.cur_link };
+            }
             if (g.cx + 2 >= g.cols) {
                 g.cx = g.cols - 1;
                 g.pending_wrap = g.autowrap;
@@ -435,7 +441,11 @@ pub const Grid = struct {
         }
     }
     fn eraseRange(g: *Grid, from: usize, to_excl: usize) void {
-        for (from..@min(to_excl, g.cells.len)) |i| g.cells[i] = g.blank();
+        const to = @min(to_excl, g.cells.len);
+        const start = @min(from, to);
+        if (start > 0 and start < g.cells.len and g.cells[start].cp == 0 and g.cells[start - 1].cp != 0) g.cells[start - 1] = g.blank();
+        if (to > 0 and to < g.cells.len and g.cells[to - 1].cp != 0 and g.cells[to].cp == 0) g.cells[to] = g.blank();
+        for (start..to) |i| g.cells[i] = g.blank();
     }
 
     fn enterAlt(g: *Grid) !void {
@@ -449,6 +459,7 @@ pub const Grid = struct {
         g.alt = true;
         g.cx = 0; g.cy = 0; g.pending_wrap = false;
         g.scroll_top = 0; g.scroll_bottom = g.rows - 1;
+        g.origin_mode = false;
     }
     fn exitAlt(g: *Grid) void {
         if (!g.alt) return;
@@ -460,6 +471,7 @@ pub const Grid = struct {
         g.alt = false;
         g.cx = @min(g.cols - 1, g.alt_cx); g.cy = @min(g.rows - 1, g.alt_cy); g.pending_wrap = false;
         g.scroll_top = 0; g.scroll_bottom = g.rows - 1;
+        g.origin_mode = false;
     }
     fn softReset(g: *Grid) void {
         // DECSTR: reset modes/attrs/scroll; keep screen content + cursor.
@@ -524,7 +536,7 @@ pub const Grid = struct {
                 38, 48, 58 => {
                     const target: u8 = if (v == 38) 0 else if (v == 48) 1 else 2;
                     if (i + 2 < n and ps[i + 1] == 5) {
-                        const idx: u16 = @intCast(@max(0, @min(255, ps[i + 2])));
+                        const idx: u32 = @intCast(@as(u16, @intCast(@max(0, @min(255, ps[i + 2])))));
                         g.setColor(target, idx);
                         i += 2;
                     } else if (i + 4 < n and ps[i + 1] == 2) {
@@ -545,7 +557,7 @@ pub const Grid = struct {
             }
         }
     }
-    fn setColor(g: *Grid, target: u8, color: u16) void {
+    fn setColor(g: *Grid, target: u8, color: u32) void {
         switch (target) {
             0 => g.cur_fg = color,
             1 => g.cur_bg = color,
@@ -565,7 +577,11 @@ pub const Grid = struct {
             if (ch == ';' or ch == ':') {
                 if (count < buf.len) buf[count] = if (has) cur else 0;
                 count += 1; cur = 0; has = false;
-            } else if (ch >= '0' and ch <= '9') { has = true; cur = cur * 10 + @as(i32, ch - '0'); }
+            } else if (ch >= '0' and ch <= '9') {
+                has = true;
+                const digit: i32 = @as(i32, ch - '0');
+                cur = if (cur > @divTrunc(std.math.maxInt(i32) - digit, 10)) std.math.maxInt(i32) else cur * 10 + digit;
+            }
             // '?' handled via csi_private; other bytes ignored
         }
         return @min(count, buf.len);
@@ -583,19 +599,46 @@ pub const Grid = struct {
         switch (final) {
             'A' => {
                 const top = if (g.origin_mode) g.scroll_top else 0;
-                g.cy = if (g.cy >= top + @as(usize, @intCast(@max(0, p0)))) g.cy - @as(usize, @intCast(@max(0, p0))) else top;
+                const bot = if (g.origin_mode) g.scroll_bottom else g.rows - 1;
+                const cy = @min(g.cy, bot);
+                g.cy = if (cy >= top + @as(usize, @intCast(@max(0, p0)))) cy - @as(usize, @intCast(@max(0, p0))) else top;
+                g.pending_wrap = false;
             },
             'B' => {
+                const top = if (g.origin_mode) g.scroll_top else 0;
                 const bot = if (g.origin_mode) g.scroll_bottom else g.rows - 1;
-                g.cy = @min(bot, g.cy + @as(usize, @intCast(@max(0, p0))));
+                const cy = @max(g.cy, top);
+                g.cy = @min(bot, cy + @as(usize, @intCast(@max(0, p0))));
+                g.pending_wrap = false;
             },
-            'C' => g.cx = @min(g.cols - 1, g.cx + @as(usize, @intCast(@max(0, p0)))),
-            'D' => g.cx = g.cx -| @as(usize, @intCast(@max(0, p0))),
-            'E' => { const bot = if (g.origin_mode) g.scroll_bottom else g.rows - 1; g.cy = @min(bot, g.cy + @as(usize, @intCast(@max(0, p0)))); g.cx = 0; },
-            'F' => { const top = if (g.origin_mode) g.scroll_top else 0; const nup: usize = @intCast(@max(0, p0)); g.cy = if (g.cy >= top + nup) g.cy - nup else top; g.cx = 0; },
-            'G', '`' => g.cx = @min(g.cols - 1, @as(usize, @intCast(@max(0, p0))) -| 1),
-            'a' => g.cx = @min(g.cols - 1, g.cx + @as(usize, @intCast(@max(0, p0)))),
-            'e' => { const bot = if (g.origin_mode) g.scroll_bottom else g.rows - 1; g.cy = @min(bot, g.cy + @as(usize, @intCast(@max(0, p0)))); },
+            'C' => { g.cx = @min(g.cols - 1, g.cx + @as(usize, @intCast(@max(0, p0)))); g.pending_wrap = false; },
+            'D' => { g.cx = g.cx -| @as(usize, @intCast(@max(0, p0))); g.pending_wrap = false; },
+            'E' => {
+                const top = if (g.origin_mode) g.scroll_top else 0;
+                const bot = if (g.origin_mode) g.scroll_bottom else g.rows - 1;
+                const cy = @max(g.cy, top);
+                g.cy = @min(bot, cy + @as(usize, @intCast(@max(0, p0))));
+                g.cx = 0;
+                g.pending_wrap = false;
+            },
+            'F' => {
+                const top = if (g.origin_mode) g.scroll_top else 0;
+                const bot = if (g.origin_mode) g.scroll_bottom else g.rows - 1;
+                const cy = @min(g.cy, bot);
+                const nup: usize = @intCast(@max(0, p0));
+                g.cy = if (cy >= top + nup) cy - nup else top;
+                g.cx = 0;
+                g.pending_wrap = false;
+            },
+            'G', '`' => { g.cx = @min(g.cols - 1, @as(usize, @intCast(@max(0, p0))) -| 1); g.pending_wrap = false; },
+            'a' => { g.cx = @min(g.cols - 1, g.cx + @as(usize, @intCast(@max(0, p0)))); g.pending_wrap = false; },
+            'e' => {
+                const top = if (g.origin_mode) g.scroll_top else 0;
+                const bot = if (g.origin_mode) g.scroll_bottom else g.rows - 1;
+                const cy = @max(g.cy, top);
+                g.cy = @min(bot, cy + @as(usize, @intCast(@max(0, p0))));
+                g.pending_wrap = false;
+            },
             'I' => {
                 var count: usize = @intCast(@max(0, p0));
                 while (count > 0) : (count -= 1) g.cx = @min(g.cols - 1, (g.cx / 8 + 1) * 8);
@@ -610,6 +653,7 @@ pub const Grid = struct {
             'd' => {
                 const rr: usize = @as(usize, @intCast(@max(0, p0))) -| 1;
                 g.cy = if (g.origin_mode) @min(g.scroll_bottom, g.scroll_top + rr) else @min(g.rows - 1, rr);
+                g.pending_wrap = false;
             },
             'H', 'f' => {
                 const row = paramOr(params, 0, 1);
@@ -617,6 +661,7 @@ pub const Grid = struct {
                 const rr: usize = @as(usize, @intCast(@max(0, row))) -| 1;
                 g.cy = if (g.origin_mode) @min(g.scroll_bottom, g.scroll_top + rr) else @min(g.rows - 1, rr);
                 g.cx = @min(g.cols - 1, @as(usize, @intCast(@max(0, col))) -| 1);
+                g.pending_wrap = false;
             },
             'J' => {
                 const mode = if (params.len > 0 and n > 0) params[0] else 0;
@@ -667,7 +712,8 @@ pub const Grid = struct {
             'T' => g.scrollDown(g.scroll_top, g.scroll_bottom, @intCast(@max(0, p0))),
             'X' => {
                 const cnt: usize = @min(g.cols - g.cx, @as(usize, @intCast(@max(0, p0))));
-                for (g.cx..g.cx + cnt) |x| g.cells[g.cy * g.cols + x] = g.blank();
+                const base = g.cy * g.cols;
+                g.eraseRange(base + g.cx, base + g.cx + cnt);
             },
             'b' => if (!g.csi_special) {
                 const cnt: usize = @intCast(@max(0, p0));
@@ -719,6 +765,7 @@ pub const Grid = struct {
                     }
                 } else if (!g.csi_special) {
                     g.cx = @min(g.cols - 1, g.saved_cx); g.cy = @min(g.rows - 1, g.saved_cy);
+                    g.pending_wrap = false;
                 }
             },
             'h', 'l' => {
@@ -1057,7 +1104,7 @@ pub const Grid = struct {
                         'E' => { g.cx = 0; g.linefeed(); g.state = .ground; },
                         'M' => { g.reverseIndex(); g.state = .ground; },
                         '7' => { g.saved_cx = g.cx; g.saved_cy = g.cy; g.state = .ground; },
-                        '8' => { g.cx = @min(g.cols - 1, g.saved_cx); g.cy = @min(g.rows - 1, g.saved_cy); g.state = .ground; },
+                        '8' => { g.cx = @min(g.cols - 1, g.saved_cx); g.cy = @min(g.rows - 1, g.saved_cy); g.pending_wrap = false; g.state = .ground; },
                         0x20...0x22, 0x24...0x27, 0x2C => { g.esc_intermediate = true; }, // stay in esc until final
                         else => g.state = .ground,
                     }
@@ -1665,4 +1712,372 @@ test "IL/DL respect the scroll region and no-op outside it" {
     try std.testing.expectEqualStrings("c", trimmed(g, 2, &buf));
     try std.testing.expectEqualStrings("", trimmed(g, 3, &buf));
     try std.testing.expectEqualStrings("e", trimmed(g, 4, &buf));
+}
+
+test "DECOM clamps CUP/CUU/CUD to scroll region" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 10, 6);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("\x1b[2;4r\x1b[?6h", &resp); // region rows 2-4 (1-based), origin mode on
+    try g.feed("\x1b[1;1H", &resp);
+    try std.testing.expectEqual(@as(usize, 1), g.cy); // top of region
+    try std.testing.expectEqual(@as(usize, 0), g.cx);
+    try g.feed("\x1b[99;1H", &resp);
+    try std.testing.expectEqual(@as(usize, 3), g.cy); // bottom of region
+    try g.feed("\x1b[99A", &resp);
+    try std.testing.expectEqual(@as(usize, 1), g.cy); // CUU clamps at top
+    try g.feed("\x1b[99B", &resp);
+    try std.testing.expectEqual(@as(usize, 3), g.cy); // CUD clamps at bottom
+}
+
+test "DECOM clamps CNL/CPL to scroll region" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 10, 6);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("\x1b[2;4r\x1b[?6h", &resp);
+    try g.feed("\x1b[1;5H", &resp);
+    try std.testing.expectEqual(@as(usize, 1), g.cy);
+    try g.feed("\x1b[99E", &resp);
+    try std.testing.expectEqual(@as(usize, 3), g.cy);
+    try std.testing.expectEqual(@as(usize, 0), g.cx);
+    try g.feed("\x1b[99F", &resp);
+    try std.testing.expectEqual(@as(usize, 1), g.cy);
+    try std.testing.expectEqual(@as(usize, 0), g.cx);
+}
+
+test "DECOM clamps VPR to scroll region" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 10, 6);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("\x1b[2;4r\x1b[?6h", &resp);
+    try g.feed("\x1b[1;1H", &resp);
+    try g.feed("\x1b[99e", &resp); // VPR clamps bottom
+    try std.testing.expectEqual(@as(usize, 3), g.cy);
+    try g.feed("\x1b[99A", &resp);
+    try std.testing.expectEqual(@as(usize, 1), g.cy); // back to top
+}
+
+test "DECOM clamps VPA to scroll region" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 10, 6);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("\x1b[2;4r\x1b[?6h", &resp);
+    try g.feed("\x1b[1d", &resp);
+    try std.testing.expectEqual(@as(usize, 1), g.cy);
+    try g.feed("\x1b[99d", &resp);
+    try std.testing.expectEqual(@as(usize, 3), g.cy);
+}
+
+test "DECOM clamps CUP/HVP to scroll region" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 10, 6);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("\x1b[2;4r\x1b[?6h", &resp);
+    try g.feed("\x1b[1;3H", &resp); // CUP relative to region
+    try std.testing.expectEqual(@as(usize, 1), g.cy);
+    try std.testing.expectEqual(@as(usize, 2), g.cx);
+    try g.feed("\x1b[99;99H", &resp);
+    try std.testing.expectEqual(@as(usize, 3), g.cy);
+    try std.testing.expectEqual(@as(usize, 9), g.cx);
+}
+
+test "DECOM keeps CHA horizontal-only within scroll region" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 10, 6);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("\x1b[2;4r\x1b[?6h", &resp);
+    try g.feed("\x1b[2;2H", &resp); // inside region
+    try g.feed("\x1b[9G", &resp); // CHA
+    try std.testing.expectEqual(@as(usize, 2), g.cy);
+    try std.testing.expectEqual(@as(usize, 8), g.cx);
+}
+
+test "DECOM keeps CUF/CUB horizontal-only within scroll region" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 10, 6);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("\x1b[2;4r\x1b[?6h", &resp);
+    try g.feed("\x1b[2;3H", &resp);
+    try g.feed("\x1b[2C", &resp); // CUF
+    try std.testing.expectEqual(@as(usize, 2), g.cy);
+    try std.testing.expectEqual(@as(usize, 4), g.cx);
+    try g.feed("\x1b[3D", &resp); // CUB
+    try std.testing.expectEqual(@as(usize, 2), g.cy);
+    try std.testing.expectEqual(@as(usize, 1), g.cx);
+}
+
+test "DECOM keeps HPR horizontal-only within scroll region" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 10, 6);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("\x1b[2;4r\x1b[?6h", &resp);
+    try g.feed("\x1b[2;3H", &resp);
+    try g.feed("\x1b[2a", &resp); // HPR
+    try std.testing.expectEqual(@as(usize, 2), g.cy);
+    try std.testing.expectEqual(@as(usize, 4), g.cx);
+}
+
+test "DECOM keeps HPA backtick horizontal-only within scroll region" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 10, 6);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("\x1b[2;4r\x1b[?6h", &resp);
+    try g.feed("\x1b[2;2H", &resp);
+    try g.feed("\x1b[7`", &resp); // HPA (`)
+    try std.testing.expectEqual(@as(usize, 2), g.cy);
+    try std.testing.expectEqual(@as(usize, 6), g.cx);
+}
+
+test "wide char wraps at last column when DECAWM on" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 5, 3);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("\x1b[1;5H", &resp); // last column of row 1
+    try g.feed("界", &resp); // wide char
+    try std.testing.expectEqual(@as(u21, ' '), g.cellAt(4, 0).cp);
+    try std.testing.expectEqual(@as(u21, 0x754C), g.cellAt(0, 1).cp);
+    try std.testing.expectEqual(@as(u21, 0), g.cellAt(1, 1).cp);
+    try std.testing.expectEqual(@as(usize, 1), g.cy);
+    try std.testing.expectEqual(@as(usize, 2), g.cx);
+}
+
+test "wide char at last column does not clobber when DECAWM off" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 5, 2);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("\x1b[?7l", &resp); // autowrap off
+    try g.feed("\x1b[1;5H", &resp); // last column
+    try g.feed("A", &resp);
+    try g.feed("界", &resp); // wide char can't fit
+    try std.testing.expectEqual(@as(u21, 'A'), g.cellAt(4, 0).cp);
+    try std.testing.expectEqual(@as(usize, 0), g.cy);
+    try std.testing.expectEqual(@as(usize, 4), g.cx);
+}
+
+test "CUP clears pending wrap" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 3, 2);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("ABC", &resp); // fills row, sets pending_wrap
+    try std.testing.expect(g.pending_wrap);
+    try g.feed("\x1b[1;1H", &resp); // CUP
+    try std.testing.expect(!g.pending_wrap);
+    try g.feed("Z", &resp);
+    try std.testing.expectEqual(@as(u21, 'Z'), g.cellAt(0, 0).cp);
+    try std.testing.expectEqual(@as(u21, 'B'), g.cellAt(1, 0).cp);
+    try std.testing.expectEqual(@as(usize, 0), g.cy);
+}
+
+test "CHA clears pending wrap" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 3, 2);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("ABC", &resp);
+    try std.testing.expect(g.pending_wrap);
+    try g.feed("\x1b[1G", &resp); // CHA col 1
+    try std.testing.expect(!g.pending_wrap);
+    try g.feed("Z", &resp);
+    try std.testing.expectEqual(@as(u21, 'Z'), g.cellAt(0, 0).cp);
+    try std.testing.expectEqual(@as(usize, 0), g.cy);
+}
+
+test "CUF/CUB clear pending wrap" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 3, 2);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("ABC", &resp);
+    try std.testing.expect(g.pending_wrap);
+    try g.feed("\x1b[2D", &resp); // CUB
+    try std.testing.expect(!g.pending_wrap);
+    try g.feed("Z", &resp);
+    try std.testing.expectEqual(@as(u21, 'Z'), g.cellAt(0, 0).cp);
+    try std.testing.expectEqual(@as(usize, 0), g.cy);
+}
+
+test "HPR clears pending wrap" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 3, 2);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("ABC", &resp);
+    try std.testing.expect(g.pending_wrap);
+    try g.feed("\x1b[1a", &resp); // HPR
+    try std.testing.expect(!g.pending_wrap);
+    try g.feed("Z", &resp);
+    try std.testing.expectEqual(@as(u21, 'Z'), g.cellAt(2, 0).cp);
+}
+
+test "VPA clears pending wrap" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 3, 2);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("ABC", &resp);
+    try std.testing.expect(g.pending_wrap);
+    try g.feed("\x1b[1d", &resp); // VPA row 1
+    try std.testing.expect(!g.pending_wrap);
+    try g.feed("Z", &resp);
+    try std.testing.expectEqual(@as(u21, 'Z'), g.cellAt(2, 0).cp);
+}
+
+test "CUU/CUD clear pending wrap" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 3, 3);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("\x1b[2;1H", &resp); // row 2
+    try g.feed("ABC", &resp);
+    try std.testing.expect(g.pending_wrap);
+    try g.feed("\x1b[1A", &resp); // CUU
+    try std.testing.expect(!g.pending_wrap);
+    try g.feed("\x1b[3;1H", &resp);
+    try g.feed("ABC", &resp);
+    try std.testing.expect(g.pending_wrap);
+    try g.feed("\x1b[1B", &resp); // CUD (clamped)
+    try std.testing.expect(!g.pending_wrap);
+}
+
+test "CNL/CPL clear pending wrap" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 3, 3);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("\x1b[2;1H", &resp);
+    try g.feed("ABC", &resp);
+    try std.testing.expect(g.pending_wrap);
+    try g.feed("\x1b[1E", &resp); // CNL
+    try std.testing.expect(!g.pending_wrap);
+    try g.feed("\x1b[2;1H", &resp);
+    try g.feed("ABC", &resp);
+    try std.testing.expect(g.pending_wrap);
+    try g.feed("\x1b[1F", &resp); // CPL
+    try std.testing.expect(!g.pending_wrap);
+}
+
+test "VPR clears pending wrap" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 3, 3);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("\x1b[2;1H", &resp);
+    try g.feed("ABC", &resp);
+    try std.testing.expect(g.pending_wrap);
+    try g.feed("\x1b[1e", &resp); // VPR
+    try std.testing.expect(!g.pending_wrap);
+}
+
+test "CSI s/u restore clears pending wrap" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 3, 2);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("\x1b[1;1H\x1b[s", &resp); // save at 1,1
+    try g.feed("ABC", &resp); // pending wrap
+    try std.testing.expect(g.pending_wrap);
+    try g.feed("\x1b[u", &resp); // restore
+    try std.testing.expect(!g.pending_wrap);
+    try std.testing.expectEqual(@as(usize, 0), g.cx);
+    try std.testing.expectEqual(@as(usize, 0), g.cy);
+}
+
+test "DECRC clears pending wrap" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 3, 2);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("\x1b[1;1H\x1b7", &resp); // save
+    try g.feed("ABC", &resp);
+    try std.testing.expect(g.pending_wrap);
+    try g.feed("\x1b8", &resp); // DECRC
+    try std.testing.expect(!g.pending_wrap);
+    try std.testing.expectEqual(@as(usize, 0), g.cx);
+    try std.testing.expectEqual(@as(usize, 0), g.cy);
+}
+
+test "wide char in 1-col grid does not write past row" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 1, 2);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("界", &resp);
+    try std.testing.expectEqual(@as(u21, ' '), g.cellAt(0, 0).cp);
+    try std.testing.expectEqual(@as(u21, 0x754C), g.cellAt(0, 1).cp);
+    try std.testing.expectEqual(@as(usize, 0), g.cx);
+    try std.testing.expect(g.pending_wrap);
+}
+
+test "overwriting wide-char continuation clears lead" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 5, 2);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("界", &resp); // wide at 0,0-0,1
+    try g.feed("\x1b[1;2H", &resp); // move to continuation cell
+    try g.feed("A", &resp);
+    try std.testing.expectEqual(@as(u21, ' '), g.cellAt(0, 0).cp);
+    try std.testing.expectEqual(@as(u21, 'A'), g.cellAt(1, 0).cp);
+}
+
+test "overwriting wide-char lead clears stale continuation" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 5, 2);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("界", &resp); // wide at 0,0-0,1
+    try g.feed("\x1b[1;1H", &resp); // move to lead
+    try g.feed("A", &resp);
+    try std.testing.expectEqual(@as(u21, 'A'), g.cellAt(0, 0).cp);
+    try std.testing.expectEqual(@as(u21, ' '), g.cellAt(1, 0).cp);
+}
+
+test "ECH erase continuation clears orphan lead" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 5, 2);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("界B", &resp); // wide + B
+    try g.feed("\x1b[1;2H", &resp); // on continuation
+    try g.feed("\x1b[1X", &resp); // ECH 1
+    try std.testing.expectEqual(@as(u21, ' '), g.cellAt(0, 0).cp);
+    try std.testing.expectEqual(@as(u21, ' '), g.cellAt(1, 0).cp);
+    try std.testing.expectEqual(@as(u21, 'B'), g.cellAt(2, 0).cp);
 }
