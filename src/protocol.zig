@@ -72,9 +72,6 @@ pub const Action = enum(u8) {
     swap_pane_up = 50,
     swap_pane_down = 51,
     select_layout = 52, // payload: preset name or layout string
-    display_popup = 53, // payload: [w u16][h u16][x u16][y u16][style u8][cmd bytes]
-    close_popup = 54,
-    toggle_popup = 55,
     copy_line_start = 56,
     copy_line_end = 57,
     copy_word_next = 58,
@@ -90,11 +87,8 @@ pub const Action = enum(u8) {
     respawn_window = 68,
     toggle_monitor_activity = 69,
     toggle_monitor_bell = 70,
-    toggle_monitor_silence = 71,
     clear_history = 73,
     paste_buffer = 74, // paste last yank buffer into active pane
-    copy_prev_prompt = 75,
-    copy_next_prompt = 76,
     copy_search_next = 77,
     copy_search_prev = 78,
     swap_window = 79, // payload: [u16 window_index LE]
@@ -130,8 +124,6 @@ pub const CmdKind = enum(u8) {
     next_window = 18,
     prev_window = 19,
     do_action = 21, // name=target session, dir=action payload bytes
-    list_clients = 22,
-    show_buffer = 23,
     detach_session = 25,
 };
 
@@ -268,7 +260,6 @@ pub const PaneSnap = struct {
     copy_view: ?CopyView = null,
     links: []const []u8 = &.{},
     title: []const u8 = "",
-    floating: bool = false,
     border_style: u8 = 1, // 0=none 1=single 2=double 3=heavy
     dead: bool = false,
 };
@@ -289,12 +280,10 @@ pub const CopyView = struct {
 pub const WindowFlags = struct {
     pub const activity: u8 = 1;
     pub const bell: u8 = 2;
-    pub const silence: u8 = 4;
     pub const zoomed: u8 = 8;
     pub const sync: u8 = 16;
     pub const remain: u8 = 32;
     pub const remain_failed: u8 = 64;
-    pub const marked: u8 = 128;
 };
 
 pub const Snapshot = struct {
@@ -349,7 +338,6 @@ pub fn snapshotPayloadInto(alloc: std.mem.Allocator, b: *std.ArrayList(u8), s: S
         try w16(b, alloc, @intCast(p.links.len));
         for (p.links) |lnk| { try w16(b, alloc, @intCast(lnk.len)); try b.appendSlice(alloc, lnk); }
         try w16(b, alloc, @intCast(p.title.len)); try b.appendSlice(alloc, p.title);
-        try b.append(alloc, @intFromBool(p.floating));
         try b.append(alloc, p.border_style);
     }
     try w16(b, alloc, @intCast(s.cwd.len)); try b.appendSlice(alloc, s.cwd);
@@ -447,10 +435,7 @@ pub fn parseSnapshot(alloc: std.mem.Allocator, p: []const u8) !Snapshot {
             const tlen = try r.rd16();
             panes[i].title = try r.take(tlen);
         }
-        if (r.i + 2 <= r.p.len) {
-            panes[i].floating = (try r.rd8()) != 0;
-            panes[i].border_style = try r.rd8();
-        }
+        if (r.i + 1 <= r.p.len) panes[i].border_style = try r.rd8();
     }
     var cwd: []const u8 = "";
     if (r.i + 2 <= r.p.len) {

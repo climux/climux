@@ -248,7 +248,6 @@ pub const Grid = struct {
     links: std.ArrayList([]u8) = .empty, // 1-based ids stored in Cell.link (0 = none)
     cur_link: u16 = 0,
     title: []u8 = &.{}, // OSC 0/2
-    prompt_marks: std.ArrayList(usize) = .empty, // OSC 133;A absolute line ids
     modify_other_keys: u8 = 0, // CSI > 4;Ps m
     kitty_kbd_flags: u16 = 0,
     kitty_kbd_stack: [16]u16 = [_]u16{0} ** 16,
@@ -286,7 +285,6 @@ pub const Grid = struct {
         for (g.links.items) |s| g.alloc.free(s);
         g.links.deinit(g.alloc);
         if (g.title.len > 0) g.alloc.free(g.title);
-        g.prompt_marks.deinit(g.alloc);
         if (g.history) |*h| h.deinit();
         g.alloc.destroy(g);
     }
@@ -909,15 +907,6 @@ pub const Grid = struct {
             const copy = g.alloc.dupe(u8, uri) catch return;
             g.links.append(g.alloc, copy) catch { g.alloc.free(copy); return; };
             g.cur_link = @intCast(g.links.items.len);
-            return;
-        }
-        // OSC 133 shell integration marks (prompt start A recorded as abs line id)
-        if (p.len >= 5 and std.mem.startsWith(u8, p, "133;")) {
-            if (p[4] == 'A') {
-                const hlen: usize = if (g.history) |h| h.len else 0;
-                g.prompt_marks.append(g.alloc, hlen + g.cy) catch {};
-                if (g.prompt_marks.items.len > 128) _ = g.prompt_marks.orderedRemove(0);
-            }
             return;
         }
         // OSC 52 clipboard set/query.

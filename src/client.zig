@@ -285,7 +285,6 @@ const PaneState = struct {
     copy_view: ?protocol.CopyView = null, // selection rect + copy cursor (viewport coords)
     mouse_mode: u8 = 0, // app-requested mouse tracking bits (vt.mouse_*)
     title: []const u8 = "",
-    floating: bool = false,
     border_style: u8 = 1,
     dead: bool = false,
 };
@@ -478,8 +477,6 @@ const CopyInput = struct {
                 'H' => return .copy_top,
                 'M' => return .copy_middle,
                 'L' => return .copy_bottom,
-                'p' => return .copy_prev_prompt,
-                'P' => return .copy_next_prompt,
                 'n' => return .copy_search_next,
                 'N' => return .copy_search_prev,
                 'y', '\r' => return .copy_yank,
@@ -748,7 +745,7 @@ const command_words = [_][]const u8{
     "window layout", "window id", "window name", "window list",
     "pane select", "pane respawn", "pane swap", "pane break", "pane rotate",
     "pane resize", "pane split", "pane copy-mode", "pane copy-exit", "pane paste",
-    "pane last", "pane kill", "pane zoom", "pane clear", "pane mark",
+    "pane last", "pane kill", "pane zoom", "pane clear",
     "pane search-next", "pane search-prev", "pane id", "pane title", "pane path",
     "pane pid", "pane list",
     "session new", "session close", "session detach", "session rename",
@@ -1106,7 +1103,6 @@ fn execCommandLine(alloc: std.mem.Allocator, cl: *Client, io: std.Io, fd: i32, s
             } else if (std.mem.eql(u8, t[1], "monitor")) {
                 const kind = if (t.len >= 3) t[2] else "activity";
                 const act: protocol.Action = if (std.mem.eql(u8, kind, "bell")) .toggle_monitor_bell
-                    else if (std.mem.eql(u8, kind, "silence")) .toggle_monitor_silence
                     else .toggle_monitor_activity;
                 const one = [_]u8{@intFromEnum(act)};
                 sendFrame(alloc, fd, .action, &one) catch {};
@@ -1666,7 +1662,7 @@ const Client = struct {
             var tbuf: [96]u8 = undefined;
             const wname: []const u8 = if (wi < self.win_names.items.len and self.win_names.items[wi].len > 0) self.win_names.items[wi] else "";
             const flag: u8 = if (wi < self.win_flags.items.len) self.win_flags.items[wi] else 0;
-            const mark: []const u8 = if (flag & protocol.WindowFlags.bell != 0) "!" else if (flag & protocol.WindowFlags.activity != 0) "#" else if (flag & protocol.WindowFlags.silence != 0) "~" else "";
+            const mark: []const u8 = if (flag & protocol.WindowFlags.bell != 0) "!" else if (flag & protocol.WindowFlags.activity != 0) "#" else "";
             const t = if (wname.len > 0)
                 (std.fmt.bufPrint(&tbuf, " {s}{s} ", .{ wname, mark }) catch " ? ")
             else
@@ -1695,14 +1691,8 @@ const Client = struct {
     }
 
     fn paneAt(self: *Client, x: u16, y: u16) ?PaneState {
-        var i: usize = self.panes.items.len;
-        while (i > 0) {
-            i -= 1;
-            const p = self.panes.items[i];
-            if (p.floating and x >= p.x and x < p.x + p.w and y >= p.y and y < p.y + p.h) return p;
-        }
         for (self.panes.items) |p| {
-            if (!p.floating and x >= p.x and x < p.x + p.w and y >= p.y and y < p.y + p.h) return p;
+            if (x >= p.x and x < p.x + p.w and y >= p.y and y < p.y + p.h) return p;
         }
         return null;
     }
@@ -1811,48 +1801,6 @@ const Client = struct {
                     try out.appendSlice(self.alloc, if (p.active) "\x1b[0;1;32m" else "\x1b[0;90m");
                     try out.append(self.alloc, label[ti2]);
                 }
-            }
-        }
-        // floating pane border/title overlay
-        for (self.panes.items) |p| {
-            if (!p.floating) continue;
-            const bc = bchars(p.border_style);
-            const top = p.y -| 1;
-            const bot = p.y + p.h;
-            const left = p.x -| 1;
-            const right = p.x + p.w;
-            const draw = struct { fn f(o: *std.ArrayList(u8), a: std.mem.Allocator, row: u16, col: u16, style: []const u8, ch: []const u8, y_off: u16) void {
-                var b: [32]u8 = undefined;
-                const s = std.fmt.bufPrint(&b, "\x1b[{d};{d}H{s}{s}", .{ row + 1 + y_off, col + 1, style, ch }) catch return;
-                o.appendSlice(a, s) catch {};
-            } }.f;
-            // top/bottom
-            var x: u16 = p.x;
-            while (x < p.x + p.w and x < self.cols) : (x += 1) {
-                const bstyle = borderAccent(self.theme, p.active);
-                if (p.y > 0) draw(&out, self.alloc, top, x, bstyle, bc.h, yoff);
-                if (bot < self.rows) draw(&out, self.alloc, bot, x, bstyle, bc.h, yoff);
-            }
-            // sides
-            var yy2: u16 = p.y;
-            while (yy2 < p.y + p.h and yy2 < self.rows) : (yy2 += 1) {
-                const bstyle2 = borderAccent(self.theme, p.active);
-                if (p.x > 0) draw(&out, self.alloc, yy2, left, bstyle2, bc.v, yoff);
-                if (right < self.cols) draw(&out, self.alloc, yy2, right, bstyle2, bc.v, yoff);
-            }
-            // corners
-            const cstyle = borderAccent(self.theme, true);
-            if (p.y > 0 and p.x > 0) draw(&out, self.alloc, top, left, cstyle, "┌", yoff);
-            if (p.y > 0 and right < self.cols) draw(&out, self.alloc, top, right, cstyle, "┐", yoff);
-            if (bot < self.rows and p.x > 0) draw(&out, self.alloc, bot, left, cstyle, "└", yoff);
-            if (bot < self.rows and right < self.cols) draw(&out, self.alloc, bot, right, cstyle, "┘", yoff);
-            // title
-            var tbuf2: [64]u8 = undefined;
-            const t = if (p.title.len > 0) p.title else "popup";
-            const label2 = std.fmt.bufPrint(&tbuf2, " {s} ", .{t}) catch " popup ";
-            var ti: usize = 0;
-            while (ti < label2.len and p.x + @as(u16, @intCast(ti)) < p.x + p.w) : (ti += 1) {
-                if (p.y > 0) draw(&out, self.alloc, top, p.x + @as(u16, @intCast(ti)), cstyle, label2[ti .. ti + 1], yoff);
             }
         }
         for (self.panes.items) |p| {
@@ -1981,16 +1929,15 @@ const Client = struct {
             else
                 "";
             const flag: u8 = if (widx < self.win_flags.items.len) self.win_flags.items[widx] else 0;
-            const mark: []const u8 = if (flag & protocol.WindowFlags.bell != 0) "!" else if (flag & protocol.WindowFlags.activity != 0) "#" else if (flag & protocol.WindowFlags.silence != 0) "~" else "";
+            const mark: []const u8 = if (flag & protocol.WindowFlags.bell != 0) "!" else if (flag & protocol.WindowFlags.activity != 0) "#" else "";
             const zmark: []const u8 = if (flag & protocol.WindowFlags.zoomed != 0) "Z" else "";
             const smark: []const u8 = if (flag & protocol.WindowFlags.sync != 0) "S" else "";
             const rmark: []const u8 = if (flag & protocol.WindowFlags.remain_failed != 0) "X" else if (flag & protocol.WindowFlags.remain != 0) "R" else "";
-            const mmark: []const u8 = if (flag & protocol.WindowFlags.marked != 0) "M" else "";
             const wnum = @as(u16, widx) + self.base_index;
             const t = if (wname.len > 0)
-                (std.fmt.bufPrint(&tbuf, " {d}:{s}{s}{s}{s}{s}{s} ", .{ wnum, wname, mark, zmark, smark, rmark, mmark }) catch " ? ")
+                (std.fmt.bufPrint(&tbuf, " {d}:{s}{s}{s}{s}{s} ", .{ wnum, wname, mark, zmark, smark, rmark }) catch " ? ")
             else
-                (std.fmt.bufPrint(&tbuf, " {d}{s}{s}{s}{s}{s} ", .{ wnum, mark, zmark, smark, rmark, mmark }) catch " ? ");
+                (std.fmt.bufPrint(&tbuf, " {d}{s}{s}{s}{s} ", .{ wnum, mark, zmark, smark, rmark }) catch " ? ");
             if (widx == self.win) {
                 try out.appendSlice(self.alloc, "\x1b[0m");
                 try out.appendSlice(self.alloc, t);
@@ -2295,7 +2242,7 @@ const Client = struct {
             }
             const tdup = try self.alloc.dupe(u8, sp.title);
             errdefer self.alloc.free(tdup);
-            try self.panes.append(self.alloc, .{ .id = sp.id, .x = sp.x, .y = sp.y, .w = sp.w, .h = sp.h, .active = sp.active, .grid = g, .copy_offset = sp.copy_offset, .copy_view = sp.copy_view, .mouse_mode = sp.mouse_mode, .title = tdup, .floating = sp.floating, .border_style = sp.border_style, .dead = sp.dead });
+            try self.panes.append(self.alloc, .{ .id = sp.id, .x = sp.x, .y = sp.y, .w = sp.w, .h = sp.h, .active = sp.active, .grid = g, .copy_offset = sp.copy_offset, .copy_view = sp.copy_view, .mouse_mode = sp.mouse_mode, .title = tdup, .border_style = sp.border_style, .dead = sp.dead });
         }
         // Any-motion reporting on the outer terminal only while some pane app
         // asked for it (1003 floods the socket otherwise).
@@ -2501,7 +2448,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                             var tbuf: [96]u8 = undefined;
                             const wname: []const u8 = if (wi < cl.win_names.items.len and cl.win_names.items[wi].len > 0) cl.win_names.items[wi] else "";
                             const flag: u8 = if (wi < cl.win_flags.items.len) cl.win_flags.items[wi] else 0;
-                            const mark: []const u8 = if (flag & protocol.WindowFlags.bell != 0) "!" else if (flag & protocol.WindowFlags.activity != 0) "#" else if (flag & protocol.WindowFlags.silence != 0) "~" else "";
+                            const mark: []const u8 = if (flag & protocol.WindowFlags.bell != 0) "!" else if (flag & protocol.WindowFlags.activity != 0) "#" else "";
                             const t = if (wname.len > 0)
                                 (std.fmt.bufPrint(&tbuf, " {s}{s} ", .{ wname, mark }) catch " ? ")
                             else

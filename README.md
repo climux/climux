@@ -180,7 +180,6 @@ active.
 | `0`, `^`, `$`, `Ctrl-E` | line start / first non-blank / line end (last non-blank) |
 | `w`/`W`, `B`, `e`/`E` | next word / previous word / word end |
 | `H`, `M`, `L` | viewport top / middle / bottom |
-| `p`, `P` | previous / next OSC 133 prompt mark |
 | `/`, `?` | search forward / backward |
 | `Ctrl-L` | refresh/redraw screen |
 | `v` | start, extend or clear a character-wise selection |
@@ -204,7 +203,7 @@ name case-insensitively from the built-in climux command list; pressing it
 again cycles through the matches (e.g. `win<Tab>` → `window ` → `window close `).
 
 Examples: `window close|rename|move|swap|sync|remain|last|respawn|monitor|rotate|layoutnew|id|name|list` (list shows window flags incl. last/copy/named and size),
-`pane respawn|mark|swap|swap-marked|break|rotate|resize|zoom|clear|last|select|id|title|path|pid|split|copy-mode|copy-exit|paste|search-next|search-prev` (`pane list` shows command/title/cwd/size/flags incl. active/last/copy/sync/dead-status),
+`pane respawn|swap|break|rotate|resize|zoom|clear|last|select|id|title|path|pid|split|copy-mode|copy-exit|paste|search-next|search-prev` (`pane list` shows command/title/cwd/size/flags incl. active/last/copy/sync/dead-status),
 `session close|rename|clients|detach|display|name|buffer|list ...` (list shows windows/size and attached/current marker/count; `clients` shows size/current marker/empty-state), (`display` expands `#{pane_id}`, `#{pane_index}`, `#{pane_pid}`, `#{pane_current_command}`, `#{pane_active}`, `#{pane_last}`, `#{pane_dead}`, `#{pane_dead_status}`, `#{session_name}`/`#{client_session}`, `#{session_attached}`, `#{session_many_attached}`, `#{session_activity}`, `#{session_count}`, `#{host}`/`#{host_short}`, `#{pid}`/`#{server_pid}`, `#{version}`, `#{socket_path}`, `#{window_name}`, `#{window_index}`/`#{window_id}`, `#{window_count}/#{session_windows}`, `#{window_panes}`, `#{window_width}`, `#{window_height}`, `#{window_zoomed}`/`#{pane_zoomed}`, `#{window_active}`, `#{window_last_flag}`, `#{window_idle}`, `#{window_activity}`, `#{window_activity_flag}`, `#{window_bell_flag}`, `#{window_silence_flag}`, `#{pane_title}` (falls back to command), `#{pane_width}`, `#{pane_height}`, `#{pane_left}`, `#{pane_top}`, `#{pane_at_left}`, `#{pane_at_top}`, `#{pane_at_right}`, `#{pane_at_bottom}`, `#{cursor_x}`, `#{cursor_y}`, `#{cursor_flag}`, `#{wrap_flag}`, `#{mouse_any_flag}`, `#{pane_in_mode}`, `#{pane_mode}`, `#{selection_present}`, `#{pane_synchronized}`/`#{window_sync_flag}`, `#{scroll_position}`/`#{copy_scroll_offset}`, `#{search_query}`/`#{search_string}`, `#{search_present}`, `#{alternate_on}`/`#{pane_in_alternate_screen}`, `#{history_size}`, `#{history_limit}`, `#{cwd}`/`#{pane_current_path}`/`#{pane_path}`, `#{pane_current_path_short}`), `config set shell /bin/bash`.
 Layout example: `window layout tiled` (or a layout string like `V500(1,2)`).
 Split/new examples: `pane split -h -p 30 -c /tmp` (or `-v`, `-b` before, `-f` full window), `window new -n work -c /tmp`, `window swap 0 2`. Resize: `pane resize -L 10` or `pane resize -Z` (toggle zoom).

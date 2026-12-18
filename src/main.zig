@@ -252,15 +252,6 @@ fn runSessionList(ctx: *cli.Context) !u8 {
     return try client.runCommand(a.alloc, a.sock_path, .list_sessions, "");
 }
 
-fn runSessionClients(ctx: *cli.Context) !u8 {
-    const a = getApp(ctx);
-    if (ctx.positionals.len > 0) {
-        std.debug.print("climux: unknown argument '{s}'\n", .{ctx.positionals[0]});
-        return 1;
-    }
-    return try client.runCommand(a.alloc, a.sock_path, .list_clients, "");
-}
-
 fn runSessionKill(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
     if (ctx.positionals.len != 1) {
@@ -294,21 +285,10 @@ fn runSessionRename(ctx: *cli.Context) !u8 {
     return try client.runCommandWithDir(a.alloc, a.sock_path, .rename_session, ctx.positionals[0], ctx.positionals[1]);
 }
 
-fn runSessionDisplay(ctx: *cli.Context) !u8 {
-    const a = getApp(ctx);
-    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else "default";
-    const msg = if (ctx.positionals.len > 1) ctx.positionals[1] else "";
-    return try client.runCommandWithDir(a.alloc, a.sock_path, .display_message, t, msg);
-}
 fn runSessionName(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
     const t = if (ctx.positionals.len > 0) ctx.positionals[0] else "default";
     return try client.runCommandWithDir(a.alloc, a.sock_path, .display_message, t, "#{session_name}");
-}
-fn runSessionBuffer(ctx: *cli.Context) !u8 {
-    const a = getApp(ctx);
-    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else "default";
-    return try client.runCommand(a.alloc, a.sock_path, .show_buffer, t);
 }
 fn runSessionDetach(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
@@ -615,7 +595,6 @@ fn runWindowMonitor(ctx: *cli.Context) !u8 {
     const kind = if (ctx.positionals.len > 0) ctx.positionals[0] else "activity";
     const t = if (ctx.positionals.len > 1) ctx.positionals[1] else "default";
     const act: protocol.Action = if (std.mem.eql(u8, kind, "bell")) .toggle_monitor_bell
-        else if (std.mem.eql(u8, kind, "silence")) .toggle_monitor_silence
         else .toggle_monitor_activity;
     const payload = [_]u8{@intFromEnum(act)};
     return try client.runAction(a.alloc, a.sock_path, t, &payload);
@@ -697,7 +676,7 @@ const session_cmd = cli.Command{
     .about = "Manage sessions",
     .run = runSession,
     .on_unknown_command = unknownSession,
-    .commands = &.{ &session_new, &session_list, &session_kill, &session_has, &session_rename, &session_display, &session_name_cmd, &session_clients, &session_buffer, &session_detach },
+    .commands = &.{ &session_new, &session_list, &session_kill, &session_has, &session_rename, &session_name_cmd, &session_detach },
 };
 
 const attach_cmd = cli.Command{
@@ -749,10 +728,7 @@ const version_cmd = cli.Command{ .name = "version", .about = "Print version", .r
 
 const session_has = cli.Command{ .name = "has", .about = "Exit 0 if session exists", .run = runSessionHas };
 const session_rename = cli.Command{ .name = "rename", .about = "Rename session: session rename OLD NEW", .run = runSessionRename };
-const session_display = cli.Command{ .name = "display", .about = "Display message/info: session display [TARGET] [MSG]", .run = runSessionDisplay };
 const session_name_cmd = cli.Command{ .name = "name", .about = "Print session name: session name [TARGET]", .run = runSessionName };
-const session_clients = cli.Command{ .name = "clients", .about = "List attached clients", .run = runSessionClients };
-const session_buffer = cli.Command{ .name = "buffer", .about = "Show last paste buffer: session buffer [TARGET]", .run = runSessionBuffer };
 const session_detach = cli.Command{ .name = "detach", .about = "Detach attached clients: session detach [TARGET]", .run = runSessionDetach };
 
 fn unknownWindow(cmd: *const cli.Command, name: []const u8) anyerror!u8 {
@@ -779,7 +755,7 @@ const window_next = cli.Command{ .name = "next", .about = "Next window: window n
 const window_prev = cli.Command{ .name = "prev", .about = "Previous window: window prev [SESSION]", .run = runWindowPrev };
 const window_last = cli.Command{ .name = "last", .about = "Select last window: window last [SESSION]", .run = runWindowLast };
 const window_respawn = cli.Command{ .name = "respawn", .about = "Respawn window panes: window respawn [TARGET]", .run = runWindowRespawn };
-const window_monitor = cli.Command{ .name = "monitor", .about = "Toggle monitor flag: window monitor <activity|bell|silence> [TARGET]", .run = runWindowMonitor };
+const window_monitor = cli.Command{ .name = "monitor", .about = "Toggle monitor flag: window monitor <activity|bell> [TARGET]", .run = runWindowMonitor };
 const window_remain = cli.Command{ .name = "remain", .about = "Cycle remain-on-exit mode (off/on/failed): window remain [TARGET]", .run = runWindowRemain };
 const window_sync = cli.Command{ .name = "sync", .about = "Toggle synchronize-panes: window sync [TARGET]", .run = runWindowSync };
 const window_rotate = cli.Command{ .name = "rotate", .about = "Rotate panes: window rotate [TARGET]", .run = runWindowRotate };
