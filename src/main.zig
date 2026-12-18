@@ -99,13 +99,14 @@ pub fn main(init: std.process.Init) void {
             std.process.exit(1);
         }
         const arena_alloc = init.arena.allocator();
+        const aa = std.heap.smp_allocator; // persistent: freeing allocator (not arena) so caches/temp frees actually reclaim
         const file_cfg = config.read(arena_alloc, init.io, init.environ_map); // values only, no hook
         const shell = if (!std.mem.eql(u8, file_cfg.shell, "/bin/bash")) file_cfg.shell else shellFromEnv(init.environ_map);
         const sock = pty.socketPathNamed(arena_alloc, socket_name, socket_path_opt) catch |e| die(e);
         const state_path = (state_mod.path(arena_alloc, init.environ_map) catch |e| die(e)) orelse "";
         var extra_env = std.ArrayList(pty.EnvEntry).empty;
         for (file_cfg.env) |e| extra_env.append(arena_alloc, .{ .name = e.name, .value = e.value }) catch oom();
-        var srv = server_mod.Server{ .alloc = arena_alloc, .shell = shell, .extra_env = extra_env.items, .state_path = state_path, .io = init.io };
+        var srv = server_mod.Server{ .alloc = aa, .shell = shell, .extra_env = extra_env.items, .state_path = state_path, .io = init.io };
         srv.runSocket(sock) catch |e| die(e);
         return;
     }
@@ -378,16 +379,48 @@ fn runPaneSelect(ctx: *cli.Context) !u8 {
 }
 fn runPaneSend(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
-    if (ctx.positionals.len < 2) { std.debug.print("climux: pane send needs TARGET TEXT...\n", .{}); return 1; }
-    var buf = std.ArrayList(u8).empty;
-    defer buf.deinit(a.alloc);
-    for (ctx.positionals[1..], 0..) |p, i| { if (i > 0) try buf.append(a.alloc, ' '); try buf.appendSlice(a.alloc, p); }
-    return try client.runCommandWithDir(a.alloc, a.sock_path, .send_keys, ctx.positionals[0], buf.items);
+    var t: []const u8 = "default";
+    var text = std.ArrayList(u8).empty;
+    defer text.deinit(a.alloc);
+    var got_target = false;
+    var i: usize = 0;
+    const pos = ctx.positionals;
+    while (i < pos.len) : (i += 1) {
+        const p = pos[i];
+        if (std.mem.eql(u8, p, "-t") and i + 1 < pos.len) { i += 1; t = pos[i]; got_target = true; continue; }
+        if (std.mem.eql(u8, p, "-l")) continue; // literal (default)
+        if (!got_target) { t = p; got_target = true; continue; }
+        if (text.items.len > 0) try text.append(a.alloc, ' ');
+        try text.appendSlice(a.alloc, p);
+    }
+    if (!got_target or text.items.len == 0) { std.debug.print("climux: pane send needs TARGET TEXT...\n", .{}); return 1; }
+    return try client.runCommandWithDir(a.alloc, a.sock_path, .send_keys, t, text.items);
 }
 fn runPaneCapture(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
-    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else "default";
-    return try client.runCommand(a.alloc, a.sock_path, .capture_pane, t);
+    var t: []const u8 = "default";
+    var s_start: i32 = 0;
+    var s_end: i32 = 2147483647;
+    var have_range = false;
+    var save_path: []const u8 = "";
+    var i: usize = 0;
+    const pos = ctx.positionals;
+    while (i < pos.len) : (i += 1) {
+        const p = pos[i];
+        if (std.mem.eql(u8, p, "-t") and i + 1 < pos.len) { i += 1; t = pos[i]; }
+        else if ((std.mem.eql(u8, p, "-S") or std.mem.eql(u8, p, "--start")) and i + 1 < pos.len) { i += 1; s_start = std.fmt.parseInt(i32, pos[i], 10) catch 0; have_range = true; }
+        else if ((std.mem.eql(u8, p, "-E") or std.mem.eql(u8, p, "--end")) and i + 1 < pos.len) { i += 1; s_end = std.fmt.parseInt(i32, pos[i], 10) catch 2147483647; have_range = true; }
+        else if ((std.mem.eql(u8, p, "--save") or std.mem.eql(u8, p, "-f")) and i + 1 < pos.len) { i += 1; save_path = pos[i]; have_range = true; }
+        else if (p.len > 0 and p[0] != '-') t = p;
+    }
+    if (!have_range) return try client.runCommand(a.alloc, a.sock_path, .capture_pane, t);
+    var dir = std.ArrayList(u8).empty;
+    defer dir.deinit(a.alloc);
+    var b: [4]u8 = undefined;
+    std.mem.writeInt(i32, &b, s_start, .little); try dir.appendSlice(a.alloc, &b);
+    std.mem.writeInt(i32, &b, s_end, .little); try dir.appendSlice(a.alloc, &b);
+    if (save_path.len > 0) try dir.appendSlice(a.alloc, save_path);
+    return try client.runCommandWithDir(a.alloc, a.sock_path, .capture_pane, t, dir.items);
 }
 fn runPaneId(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
@@ -398,6 +431,12 @@ fn runPaneTitle(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
     const t = if (ctx.positionals.len > 0) ctx.positionals[0] else "default";
     return try client.runCommandWithDir(a.alloc, a.sock_path, .display_message, t, "#{pane_title}");
+}
+fn runPaneRename(ctx: *cli.Context) !u8 {
+    const a = getApp(ctx);
+    if (ctx.positionals.len < 1 or ctx.positionals.len > 2) { std.debug.print("climux: pane rename needs TARGET [NEW-NAME]\n", .{}); return 1; }
+    const new_name = if (ctx.positionals.len == 2) ctx.positionals[1] else "";
+    return try client.runCommandWithDir(a.alloc, a.sock_path, .rename_pane, ctx.positionals[0], new_name);
 }
 fn runPanePath(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
@@ -489,11 +528,54 @@ fn runPaneBreak(ctx: *cli.Context) !u8 {
     const payload = [_]u8{@intFromEnum(protocol.Action.break_pane)};
     return try client.runAction(a.alloc, a.sock_path, t, &payload);
 }
+fn runPaneJoin(ctx: *cli.Context) !u8 {
+    const a = getApp(ctx);
+    var src: []const u8 = "default";
+    var dst: ?[]const u8 = null;
+    var i: usize = 0;
+    const pos = ctx.positionals;
+    while (i < pos.len) : (i += 1) {
+        const p = pos[i];
+        if (std.mem.eql(u8, p, "-t") and i + 1 < pos.len) { i += 1; dst = pos[i]; }
+        else if (p.len > 0 and p[0] != '-') {
+            if (dst == null) dst = p else src = p;
+        }
+    }
+    const d = dst orelse {
+        std.debug.print("usage: climux pane join -t DST [SRC]\n", .{});
+        return 2;
+    };
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(a.alloc);
+    try buf.append(a.alloc, @intFromEnum(protocol.Action.join_pane));
+    try buf.appendSlice(a.alloc, d);
+    return try client.runAction(a.alloc, a.sock_path, src, buf.items);
+}
 fn runPaneRespawn(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
     const t = if (ctx.positionals.len > 0) ctx.positionals[0] else "default";
     const payload = [_]u8{@intFromEnum(protocol.Action.respawn_pane)};
     return try client.runAction(a.alloc, a.sock_path, t, &payload);
+}
+fn runPanePipe(ctx: *cli.Context) !u8 {
+    const a = getApp(ctx);
+    var t: []const u8 = "default";
+    var path: []const u8 = "";
+    var i: usize = 0;
+    const pos = ctx.positionals;
+    while (i < pos.len) : (i += 1) {
+        const p = pos[i];
+        if (std.mem.eql(u8, p, "-t") and i + 1 < pos.len) { i += 1; t = pos[i]; }
+        else if (p.len > 0 and p[0] != '-') {
+            if (path.len == 0) path = p else t = p;
+        }
+    }
+    // usage: pane pipe [-t TARGET] [PATH]  (empty PATH stops)
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(a.alloc);
+    try buf.append(a.alloc, @intFromEnum(protocol.Action.pipe_pane));
+    try buf.appendSlice(a.alloc, path);
+    return try client.runAction(a.alloc, a.sock_path, t, buf.items);
 }
 fn runLayout(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
@@ -708,6 +790,20 @@ fn runServerStatus(ctx: *cli.Context) !u8 {
     std.debug.print("running {s}\n", .{a.sock_path});
     return 0;
 }
+fn runClientList(ctx: *cli.Context) !u8 {
+    const a = getApp(ctx);
+    return try client.runCommand(a.alloc, a.sock_path, .list_clients, "");
+}
+fn runBufferList(ctx: *cli.Context) !u8 {
+    const a = getApp(ctx);
+    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else "default";
+    return try client.runCommand(a.alloc, a.sock_path, .list_buffers, t);
+}
+fn runBufferShow(ctx: *cli.Context) !u8 {
+    const a = getApp(ctx);
+    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else "default";
+    return try client.runCommand(a.alloc, a.sock_path, .show_buffer, t);
+}
 
 fn runServer(ctx: *cli.Context) !u8 {
     _ = ctx;
@@ -723,6 +819,17 @@ const server_cmd = cli.Command{
     .on_unknown_command = unknownServer,
     .commands = &.{ &server_kill, &server_path, &server_status },
 };
+
+const client_list_cmd = cli.Command{ .name = "list", .about = "List attached clients", .run = runClientList };
+fn runClient(ctx: *cli.Context) !u8 { _ = ctx; std.debug.print("climux: unknown command 'client'\n", .{}); try client_cmd.printHelp(); return 1; }
+fn unknownClient(cmd: *const cli.Command, name: []const u8) anyerror!u8 { std.debug.print("climux: unknown command 'client {s}'\n", .{name}); try cmd.printHelp(); return 1; }
+const client_cmd = cli.Command{ .name = "client", .about = "Manage clients", .run = runClient, .on_unknown_command = unknownClient, .commands = &.{ &client_list_cmd } };
+
+const buffer_list_cmd = cli.Command{ .name = "list", .about = "List paste buffers: buffer list [SESSION]", .run = runBufferList };
+const buffer_show_cmd = cli.Command{ .name = "show", .about = "Show paste buffer: buffer show [SESSION]", .run = runBufferShow };
+fn runBuffer(ctx: *cli.Context) !u8 { _ = ctx; std.debug.print("climux: unknown command 'buffer'\n", .{}); try buffer_cmd.printHelp(); return 1; }
+fn unknownBuffer(cmd: *const cli.Command, name: []const u8) anyerror!u8 { std.debug.print("climux: unknown command 'buffer {s}'\n", .{name}); try cmd.printHelp(); return 1; }
+const buffer_cmd = cli.Command{ .name = "buffer", .about = "Manage paste buffers", .run = runBuffer, .on_unknown_command = unknownBuffer, .commands = &.{ &buffer_list_cmd, &buffer_show_cmd } };
 
 const version_cmd = cli.Command{ .name = "version", .about = "Print version", .run = runVersion };
 
@@ -776,6 +883,8 @@ const pane_swap = cli.Command{ .name = "swap", .about = "Swap pane: pane swap [-
 const pane_resize = cli.Command{ .name = "resize", .about = "Resize pane: pane resize [-L|-R|-U|-D|-Z] [PCT] [TARGET]", .run = runPaneResize };
 const pane_split = cli.Command{ .name = "split", .about = "Split pane: pane split [-h|-v] [-b] [-f] [-p PCT] [-c DIR] [-t TARGET] [TARGET]", .run = runPaneSplit };
 const pane_break = cli.Command{ .name = "break", .about = "Break pane to window: pane break [TARGET]", .run = runPaneBreak };
+const pane_join = cli.Command{ .name = "join", .about = "Join pane into target window: pane join -t DST [SRC]", .run = runPaneJoin };
+const pane_pipe = cli.Command{ .name = "pipe", .about = "Pipe pane output to file: pane pipe [-t TARGET] [PATH] (empty stops)", .run = runPanePipe };
 const pane_respawn = cli.Command{ .name = "respawn", .about = "Respawn pane: pane respawn [TARGET]", .run = runPaneRespawn };
 
 const pane_list = cli.Command{ .name = "list", .about = "List panes: pane list [TARGET]", .run = runPaneList };
@@ -785,16 +894,17 @@ const pane_send = cli.Command{ .name = "send", .about = "Send text: pane send TA
 const pane_capture = cli.Command{ .name = "capture", .about = "Capture pane text: pane capture [TARGET]", .run = runPaneCapture };
 const pane_id = cli.Command{ .name = "id", .about = "Print active pane id: pane id [TARGET]", .run = runPaneId };
 const pane_title = cli.Command{ .name = "title", .about = "Print active pane title: pane title [TARGET]", .run = runPaneTitle };
+const pane_rename = cli.Command{ .name = "rename", .about = "Rename pane: pane rename TARGET [NEW-NAME]", .run = runPaneRename };
 const pane_path = cli.Command{ .name = "path", .about = "Print active pane path: pane path [TARGET]", .run = runPanePath };
 const pane_pid = cli.Command{ .name = "pid", .about = "Print active pane pid: pane pid [TARGET]", .run = runPanePid };
 
 const window_cmd = cli.Command{ .name = "window", .about = "Manage windows", .run = runWindow, .on_unknown_command = unknownWindow, .commands = &.{ &window_new, &window_list, &window_kill, &window_select, &window_id, &window_name_cmd, &window_rename, &window_next, &window_prev, &window_last, &window_respawn, &window_monitor, &window_remain, &window_sync, &window_rotate, &window_layout, &window_move, &window_swap } };
-const pane_cmd = cli.Command{ .name = "pane", .about = "Manage panes", .run = runPane, .on_unknown_command = unknownPane, .commands = &.{ &pane_list, &pane_kill, &pane_select, &pane_send, &pane_capture, &pane_id, &pane_title, &pane_path, &pane_pid, &pane_swap, &pane_resize, &pane_split, &pane_break, &pane_respawn, &pane_last, &pane_zoom, &pane_clear, &pane_copy_mode, &pane_paste, &pane_copy_exit, &pane_search_next, &pane_search_prev } };
+const pane_cmd = cli.Command{ .name = "pane", .about = "Manage panes", .run = runPane, .on_unknown_command = unknownPane, .commands = &.{ &pane_list, &pane_kill, &pane_select, &pane_send, &pane_capture, &pane_id, &pane_title, &pane_rename, &pane_path, &pane_pid, &pane_swap, &pane_resize, &pane_split, &pane_break, &pane_join, &pane_pipe, &pane_respawn, &pane_last, &pane_zoom, &pane_clear, &pane_copy_mode, &pane_paste, &pane_copy_exit, &pane_search_next, &pane_search_prev } };
 
 const root = cli.Command{
     .name = "climux",
     .about = "Terminal multiplexer",
     .run = runDefault,
     .on_unknown_command = unknownRoot,
-    .commands = &.{ &session_cmd, &attach_cmd, &window_cmd, &pane_cmd, &server_cmd, &version_cmd },
+    .commands = &.{ &session_cmd, &attach_cmd, &window_cmd, &pane_cmd, &client_cmd, &buffer_cmd, &server_cmd, &version_cmd },
 };

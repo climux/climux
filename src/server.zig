@@ -1,6 +1,7 @@
 //! Daemon: owns sessions/windows/panes, poll loop over [signalfd, listener,
-//! clients..., pane masters...]. Single-threaded; allocations from an arena
-//! (shortcut: server-lifetime allocations are never individually freed).
+//! clients..., pane masters...]. Single-threaded.
+//! Memory: persistent objects use a freeing allocator (s.alloc); temp work uses
+//! short-lived arenas (e.g. saveState) so RSS stays bounded.
 const std = @import("std");
 const protocol = @import("protocol.zig");
 const layout = @import("layout.zig");
@@ -33,6 +34,7 @@ const Pane = struct {
     rect: layout.Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 }, // last laid-out screen box
     dead: bool = false,
     border_style: u8 = 0, // 0 = inherit session
+    pipe_fd: std.posix.fd_t = -1,
     cwd_cache: []u8 = &.{},
     cwd_cache_ts: i64 = 0,
     comm_cache: []u8 = &.{},
@@ -772,6 +774,7 @@ pub const Server = struct {
             if (cp.pane == pane.id) sess.copy = null;
         }
         if (pane.fd >= 0) pty.closeFd(pane.fd);
+        if (pane.pipe_fd >= 0) { pty.closeFd(pane.pipe_fd); pane.pipe_fd = -1; }
         if (kill_child and pane.pid > 0) pty.killPid(pane.pid, 9);
         if (pane.cwd_cache.len > 0) s.alloc.free(pane.cwd_cache);
         if (pane.comm_cache.len > 0) s.alloc.free(pane.comm_cache);
@@ -1371,6 +1374,8 @@ pub const Server = struct {
                     }
                 }
             },
+            .join_pane => {}, // needs dest payload; handled in do_action/.action paths
+            .pipe_pane => {}, // needs path payload
             .break_pane => {
                 const active = s.activePane(sess) orelse return;
                 var ids = std.ArrayList(u32).empty;
@@ -1771,6 +1776,39 @@ pub const Server = struct {
                         s.sendText(cl.fd, .result, out.items);
                         cl.close_after = true;
                     },
+                    .list_clients => {
+                        var out = std.ArrayList(u8).empty;
+                        defer out.deinit(s.alloc);
+                        for (s.clients.items) |ccl| {
+                            if (!ccl.attached) continue;
+                            const sname = ccl.session_name orelse "(none)";
+                            var tmp: [128]u8 = undefined;
+                            const line = std.fmt.bufPrint(&tmp, "{s}: {d}x{d}{s}{s}\n", .{ sname, ccl.cols, ccl.rows, if (ccl.readonly) " readonly" else "", if (cl == ccl) " (current)" else "" }) catch continue;
+                            try out.appendSlice(s.alloc, line);
+                        }
+                        if (out.items.len == 0) try out.appendSlice(s.alloc, "no clients\n");
+                        s.sendText(cl.fd, .result, out.items);
+                        cl.close_after = true;
+                    },
+                    .list_buffers => {
+                        const name = if (h.name.len > 0) h.name else "default";
+                        const sess = s.findSession(name) orelse { s.sendText(cl.fd, .err, "no such session"); cl.close_after = true; return; };
+                        var out = std.ArrayList(u8).empty;
+                        defer out.deinit(s.alloc);
+                        if (sess.paste_buf) |b| {
+                            var tmp: [64]u8 = undefined;
+                            const line = std.fmt.bufPrint(&tmp, "0: {d} bytes\n", .{b.len}) catch "0: buffer\n";
+                            try out.appendSlice(s.alloc, line);
+                        } else try out.appendSlice(s.alloc, "no buffers\n");
+                        s.sendText(cl.fd, .result, out.items);
+                        cl.close_after = true;
+                    },
+                    .show_buffer => {
+                        const name = if (h.name.len > 0) h.name else "default";
+                        const sess = s.findSession(name) orelse { s.sendText(cl.fd, .err, "no such session"); cl.close_after = true; return; };
+                        if (sess.paste_buf) |b| s.sendText(cl.fd, .result, b) else s.sendText(cl.fd, .err, "no buffer");
+                        cl.close_after = true;
+                    },
                     .detach_session => {
                         const name = if (h.name.len > 0) h.name else "default";
                         const sess = s.findSession(name) orelse { s.sendText(cl.fd, .err, "no such session"); cl.close_after = true; return; };
@@ -1952,6 +1990,16 @@ pub const Server = struct {
                         s.sendText(cl.fd, .result, "ok");
                         cl.close_after = true;
                     },
+                    .rename_pane => {
+                        const t = s.resolveTarget(h.name) orelse { s.sendText(cl.fd, .err, "no such target"); cl.close_after = true; return; };
+                        const p = t.pane orelse { s.sendText(cl.fd, .err, "no such pane"); cl.close_after = true; return; };
+                        const nn = s.alloc.dupe(u8, h.dir) catch { s.sendText(cl.fd, .err, "oom"); cl.close_after = true; return; };
+                        if (p.grid.title.len > 0) p.grid.alloc.free(p.grid.title);
+                        p.grid.title = nn;
+                        s.sendSnapshot(t.sess) catch {};
+                        s.sendText(cl.fd, .result, "ok");
+                        cl.close_after = true;
+                    },
                     .list_windows => {
                         const t = s.resolveTarget(if (h.name.len > 0) h.name else "default") orelse { s.sendText(cl.fd, .err, "no such session"); cl.close_after = true; return; };
                         var out = std.ArrayList(u8).empty;
@@ -2020,8 +2068,24 @@ pub const Server = struct {
                         defer out.deinit(s.alloc);
                         const g = p.grid;
                         const hlen: usize = if (g.history) |hist| hist.len else 0;
-                        var li: usize = 0;
-                        while (li < hlen + g.rows) : (li += 1) {
+                        const total: isize = @intCast(hlen + g.rows);
+                        var start: isize = 0;
+                        var end: isize = total - 1;
+                        var save_path: []const u8 = "";
+                        if (h.dir.len >= 8) {
+                            start = std.mem.readInt(i32, h.dir[0..4], .little);
+                            end = std.mem.readInt(i32, h.dir[4..8], .little);
+                            if (h.dir.len > 8) save_path = h.dir[8..];
+                        }
+                        if (start < 0) start = @max(0, total + start);
+                        if (end < 0) end = @max(0, total + end);
+                        if (start >= total) start = total - 1;
+                        if (end >= total) end = total - 1;
+                        if (start < 0) start = 0;
+                        if (end < start) end = start;
+                        var li: usize = @intCast(start);
+                        const end_u: usize = @intCast(end);
+                        while (li <= end_u and li < hlen + g.rows) : (li += 1) {
                             var x: usize = 0;
                             while (x < g.cols) : (x += 1) {
                                 const cell = absCell(g, li, x);
@@ -2035,7 +2099,17 @@ pub const Server = struct {
                         }
                         while (out.items.len > 0 and out.items[out.items.len - 1] == '\n') _ = out.pop();
                         if (out.items.len > 0) try out.append(s.alloc, '\n');
-                        s.sendText(cl.fd, .result, out.items);
+                        if (save_path.len > 0) {
+                            const cpath = s.alloc.dupeZ(u8, save_path) catch { s.sendText(cl.fd, .err, "capture: bad path"); cl.close_after = true; return; };
+                            defer s.alloc.free(cpath);
+                            const fd2 = std.c.open(cpath.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
+                            if (fd2 < 0) { s.sendText(cl.fd, .err, "capture: open failed"); cl.close_after = true; return; }
+                            _ = std.c.write(fd2, out.items.ptr, out.items.len);
+                            _ = std.c.close(fd2);
+                            s.sendText(cl.fd, .result, "ok");
+                        } else {
+                            s.sendText(cl.fd, .result, out.items);
+                        }
                         cl.close_after = true;
                     },
                     .display_message => {
@@ -2144,6 +2218,55 @@ pub const Server = struct {
                                     s.saveState();
                                 }
                             }
+                        } else if (act == .pipe_pane) {
+                            const path = adir[1..];
+                            const p = if (t.pane) |pp| pp else s.activePane(t.sess) orelse { s.sendText(cl.fd, .err, "no pane"); cl.close_after = true; return; };
+                            if (p.pipe_fd >= 0) { pty.closeFd(p.pipe_fd); p.pipe_fd = -1; }
+                            if (path.len > 0) {
+                                const cpath = s.alloc.dupeZ(u8, path) catch { s.sendText(cl.fd, .err, "pipe failed"); cl.close_after = true; return; };
+                                defer s.alloc.free(cpath);
+                                const fd2 = std.c.open(cpath.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true }, @as(std.c.mode_t, 0o644));
+                                if (fd2 < 0) { s.sendText(cl.fd, .err, "pipe: open failed"); cl.close_after = true; return; }
+                                p.pipe_fd = fd2;
+                            }
+                        } else if (act == .join_pane) {
+                            const dst_spec = adir[1..];
+                            if (dst_spec.len == 0) { s.sendText(cl.fd, .err, "usage: pane join -t DST [SRC]"); cl.close_after = true; return; }
+                            const dst = s.resolveTarget(dst_spec) orelse { s.sendText(cl.fd, .err, "no such target"); cl.close_after = true; return; };
+                            const src_win = activeWindow(t.sess) orelse { s.sendText(cl.fd, .err, "no window"); cl.close_after = true; return; };
+                            const src_pane = if (t.pane) |p| p else s.activePane(t.sess) orelse { s.sendText(cl.fd, .err, "no pane"); cl.close_after = true; return; };
+                            const dst_win = dst.win orelse activeWindow(dst.sess) orelse { s.sendText(cl.fd, .err, "no target window"); cl.close_after = true; return; };
+                            if (src_pane.window == dst_win) { s.sendText(cl.fd, .err, "pane already in window"); cl.close_after = true; return; }
+                            var ids = std.ArrayList(u32).empty;
+                            layout.collectIds(src_win.tree, &ids, s.alloc) catch { s.sendText(cl.fd, .err, "join failed"); cl.close_after = true; return; };
+                            if (ids.items.len <= 1) { s.sendText(cl.fd, .err, "can't join only pane; use window move"); cl.close_after = true; return; }
+                            const replacement = layout.removeLeaf(src_win.tree, src_pane.id, src_win.tree) orelse { s.sendText(cl.fd, .err, "join failed"); cl.close_after = true; return; };
+                            src_win.tree = replacement;
+                            src_win.zoomed = false;
+                            var ids2 = std.ArrayList(u32).empty;
+                            layout.collectIds(src_win.tree, &ids2, s.alloc) catch {};
+                            if (ids2.items.len > 0) {
+                                if (src_win.active_pane == src_pane.id) src_win.active_pane = ids2.items[0];
+                            }
+                            const dst_active = dst_win.active_pane;
+                            const inserted = layout.splitLeaf(dst_win.tree, dst_active, true, src_pane.id, false, s.alloc) catch false;
+                            if (!inserted) {
+                                var dids = std.ArrayList(u32).empty;
+                                layout.collectIds(dst_win.tree, &dids, s.alloc) catch {};
+                                dids.append(s.alloc, src_pane.id) catch { s.sendText(cl.fd, .err, "join failed"); cl.close_after = true; return; };
+                                dst_win.tree = layout.buildEvenH(s.alloc, dids.items) catch { s.sendText(cl.fd, .err, "join failed"); cl.close_after = true; return; };
+                            }
+                            dst_win.zoomed = false;
+                            src_pane.window = dst_win;
+                            src_pane.session = dst.sess;
+                            dst_win.active_pane = src_pane.id;
+                            dst_win.last_output = time(null);
+                            s.sendFocus(src_pane, true);
+                            s.relayout(t.sess) catch {};
+                            if (dst.sess != t.sess) s.relayout(dst.sess) catch {};
+                            s.sendSnapshot(t.sess) catch {};
+                            if (dst.sess != t.sess) s.sendSnapshot(dst.sess) catch {};
+                            s.saveState();
                         } else if (act == .swap_window) {
                             if (adir.len >= 5) {
                                 const wa: usize = std.mem.readInt(u16, adir[1..3], .little);
@@ -2290,6 +2413,41 @@ pub const Server = struct {
                                 win.zoomed = false;
                                 if (layout.grow(win.tree, win.active_pane, dir, d)) s.relayout(sess) catch {};
                             }
+                        } else if (act == .join_pane) {
+                            const dst_spec = payload[1..];
+                            if (dst_spec.len == 0) return;
+                            const dst = s.resolveTarget(dst_spec) orelse return;
+                            const src_win = activeWindow(sess) orelse return;
+                            const src_pane = s.activePane(sess) orelse return;
+                            const dst_win = dst.win orelse activeWindow(dst.sess) orelse return;
+                            if (src_pane.window == dst_win) return;
+                            var ids = std.ArrayList(u32).empty;
+                            layout.collectIds(src_win.tree, &ids, s.alloc) catch return;
+                            if (ids.items.len <= 1) return;
+                            const replacement = layout.removeLeaf(src_win.tree, src_pane.id, src_win.tree) orelse return;
+                            src_win.tree = replacement;
+                            src_win.zoomed = false;
+                            var ids2 = std.ArrayList(u32).empty;
+                            layout.collectIds(src_win.tree, &ids2, s.alloc) catch {};
+                            if (ids2.items.len > 0 and src_win.active_pane == src_pane.id) src_win.active_pane = ids2.items[0];
+                            const inserted = layout.splitLeaf(dst_win.tree, dst_win.active_pane, true, src_pane.id, false, s.alloc) catch false;
+                            if (!inserted) {
+                                var dids = std.ArrayList(u32).empty;
+                                layout.collectIds(dst_win.tree, &dids, s.alloc) catch return;
+                                dids.append(s.alloc, src_pane.id) catch return;
+                                dst_win.tree = layout.buildEvenH(s.alloc, dids.items) catch return;
+                            }
+                            dst_win.zoomed = false;
+                            src_pane.window = dst_win;
+                            src_pane.session = dst.sess;
+                            dst_win.active_pane = src_pane.id;
+                            dst_win.last_output = time(null);
+                            s.sendFocus(src_pane, true);
+                            s.relayout(sess) catch {};
+                            if (dst.sess != sess) s.relayout(dst.sess) catch {};
+                            s.sendSnapshot(sess) catch {};
+                            if (dst.sess != sess) s.sendSnapshot(dst.sess) catch {};
+                            s.saveState();
                         } else if (act == .rename_window) {
                             if (payload.len >= 3) {
                                 const idx = std.mem.readInt(u16, payload[1..3], .little);
@@ -2519,6 +2677,9 @@ pub const Server = struct {
             state_mod.unlink(s.io, s.state_path);
             return;
         }
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
         var sess_out = std.ArrayList(state_mod.Session).empty;
         for (s.sessions.items) |sess| {
             var win_out = std.ArrayList(state_mod.Window).empty;
@@ -2526,7 +2687,7 @@ pub const Server = struct {
                 var pane_out = std.ArrayList(state_mod.Pane).empty;
                 // collect panes in tree order for stable/complete save
                 var ids = std.ArrayList(u32).empty;
-                layout.collectIds(win.tree, &ids, s.alloc) catch continue;
+                layout.collectIds(win.tree, &ids, a) catch continue;
                 for (ids.items) |id| {
                     const pane = s.findPane(id) orelse continue;
                     var hist_cols: u16 = 0;
@@ -2539,7 +2700,7 @@ pub const Server = struct {
                         while (li < hh.len) : (li += 1) {
                             const line = hh.line(li);
                             for (line) |cell| {
-                                cells.append(s.alloc, .{ .cp = cell.cp, .fg = cell.fg, .bg = cell.bg, .ul = cell.ul, .attrs = cell.attrs }) catch {};
+                                cells.append(a, .{ .cp = cell.cp, .fg = cell.fg, .bg = cell.bg, .ul = cell.ul, .attrs = cell.attrs }) catch {};
                             }
                         }
                     }
@@ -2548,7 +2709,7 @@ pub const Server = struct {
                         cells.clearRetainingCapacity();
                     }
                     const cwd = s.paneCwd(pane);
-                    pane_out.append(s.alloc, .{
+                    pane_out.append(a, .{
                         .id = pane.id,
                         .grid_cols = @intCast(pane.grid.cols),
                         .grid_rows = @intCast(pane.grid.rows),
@@ -2558,8 +2719,8 @@ pub const Server = struct {
                     }) catch {};
                 }
                 var tree_buf = std.ArrayList(u8).empty;
-                layout.encode(win.tree, &tree_buf, s.alloc) catch continue;
-                win_out.append(s.alloc, .{
+                layout.encode(win.tree, &tree_buf, a) catch continue;
+                win_out.append(a, .{
                     .zoomed = win.zoomed,
                     .active_pane = win.active_pane,
                     .tree = tree_buf.items,
@@ -2568,7 +2729,7 @@ pub const Server = struct {
                 }) catch {};
             }
             if (win_out.items.len == 0) continue;
-            sess_out.append(s.alloc, .{
+            sess_out.append(a, .{
                 .name = sess.name,
                 .cols = sess.cols,
                 .rows = sess.rows,
@@ -2580,7 +2741,7 @@ pub const Server = struct {
             state_mod.unlink(s.io, s.state_path);
             return;
         }
-        const bytes = state_mod.encode(s.alloc, .{ .sessions = sess_out.items }) catch return;
+        const bytes = state_mod.encode(a, .{ .sessions = sess_out.items }) catch return;
         state_mod.save(s.io, s.state_path, bytes) catch {};
     }
 
@@ -2803,6 +2964,7 @@ pub const Server = struct {
                         };
                         if (nr == 0) { s.destroyPane(p, false); continue; }
                         const data = readbuf[0..nr];
+                        if (p.pipe_fd >= 0) pty.writeAllRaw(p.pipe_fd, data) catch { pty.closeFd(p.pipe_fd); p.pipe_fd = -1; };
                         const sess = p.session;
                         const win = p.window;
                         const is_active_win = (sess.windows.items.len > 0 and sess.windows.items[@min(sess.active_win, sess.windows.items.len - 1)] == win);
@@ -2812,6 +2974,7 @@ pub const Server = struct {
                         s.resp_scratch.clearRetainingCapacity();
                         const total_before: u64 = if (p.grid.history) |h| h.total else 0;
                         const sync_before = p.grid.sync_update;
+                        p.grid.sync_seen = false;
                         p.grid.feed(data, &s.resp_scratch) catch {};
                         if (p.grid.clipboard) |clip| {
                             p.grid.clipboard = null;
@@ -2832,10 +2995,11 @@ pub const Server = struct {
                         }
                         if (s.resp_scratch.items.len > 0) pty.writeAllRaw(fd, s.resp_scratch.items) catch {};
                         // Synchronized update (?2026): suppress incremental pane_output while
-                        // active; send a snapshot when sync ends so clients catch up atomically.
+                        // active; send a snapshot when sync ends (or toggled within chunk) so clients catch up atomically.
                         if (p.grid.sync_update) {
                             // buffered; client will be refreshed on sync end
-                        } else if (sync_before) {
+                        } else if (sync_before or p.grid.sync_seen) {
+                            p.grid.sync_seen = false;
                             s.sendSnapshot(sess) catch {};
                         } else {
                             var hdr: [9]u8 = undefined;

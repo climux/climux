@@ -825,6 +825,22 @@ fn execCommandLine(alloc: std.mem.Allocator, cl: *Client, io: std.Io, fd: i32, s
         return .none;
     }
     if (std.mem.eql(u8, t[0], "break-pane") or std.mem.eql(u8, t[0], "breakp")) { const one = [_]u8{@intFromEnum(protocol.Action.break_pane)}; sendFrame(alloc, fd, .action, &one) catch {}; return .none; }
+    if (std.mem.eql(u8, t[0], "join-pane") or std.mem.eql(u8, t[0], "joinp") or std.mem.eql(u8, t[0], "join")) {
+        var dst: ?[]const u8 = null;
+        var j: usize = 1;
+        while (j < t.len) : (j += 1) {
+            if (std.mem.eql(u8, t[j], "-t") and j + 1 < t.len) { j += 1; dst = t[j]; }
+            else if (dst == null and t[j].len > 0 and t[j][0] != '-') dst = t[j];
+        }
+        if (dst) |d| {
+            var p = std.ArrayList(u8).empty;
+            defer p.deinit(alloc);
+            p.append(alloc, @intFromEnum(protocol.Action.join_pane)) catch return .none;
+            p.appendSlice(alloc, d) catch return .none;
+            sendFrame(alloc, fd, .action, p.items) catch {};
+        }
+        return .none;
+    }
     if (std.mem.eql(u8, t[0], "rotate-window") or std.mem.eql(u8, t[0], "rotate") or std.mem.eql(u8, t[0], "rotatew")) { const one = [_]u8{@intFromEnum(protocol.Action.rotate_panes)}; sendFrame(alloc, fd, .action, &one) catch {}; return .none; }
     if (std.mem.eql(u8, t[0], "next-layout") or std.mem.eql(u8, t[0], "layout-next")) { const one = [_]u8{@intFromEnum(protocol.Action.layout_next)}; sendFrame(alloc, fd, .action, &one) catch {}; return .none; }
     if (std.mem.eql(u8, t[0], "select-layout") or std.mem.eql(u8, t[0], "layout")) {

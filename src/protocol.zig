@@ -99,6 +99,8 @@ pub const Action = enum(u8) {
     copy_line_first_nonblank = 84,
     copy_yank_line = 85,
     copy_yank_end_of_line = 86,
+    join_pane = 87, // payload: [dst target bytes]
+    pipe_pane = 88, // payload: [file path bytes] (empty = stop)
 };
 
 pub const HelloMode = enum(u8) { attach = 0, command = 1 };
@@ -123,8 +125,12 @@ pub const CmdKind = enum(u8) {
     display_message = 17,
     next_window = 18,
     prev_window = 19,
+    rename_pane = 20,
     do_action = 21, // name=target session, dir=action payload bytes
     detach_session = 25,
+    list_clients = 26,
+    show_buffer = 27,
+    list_buffers = 28,
 };
 
 /// Semantic mouse event carried by Tag.mouse:

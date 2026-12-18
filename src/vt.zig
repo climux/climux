@@ -303,6 +303,8 @@ pub const Grid = struct {
     saved_g0_line_drawing: bool = false,
     saved_g1_line_drawing: bool = false,
     saved_g1_active: bool = false,
+    saved_cursor_style: u8 = 0,
+    saved_cursor_blink: bool = true,
     alt_cx: usize = 0, // alt-screen enter slot, independent of DECSC and CSI s
     alt_cy: usize = 0,
     cx: usize = 0,
@@ -322,6 +324,7 @@ pub const Grid = struct {
     bracketed_paste: bool = false, // ?2004
     focus_events: bool = false, // ?1004
     sync_update: bool = false, // ?2026 (buffered by caller; we track for DECRQM)
+    sync_seen: bool = false, // set when 2026 turned on; caller clears after snapshot
     irm: bool = false, // IRM mode 4
     lnm: bool = false, // LNM mode 20
     last_cp: u21 = ' ', // for REP (CSI b)
@@ -814,12 +817,14 @@ pub const Grid = struct {
         g.saved_fg = g.cur_fg; g.saved_bg = g.cur_bg; g.saved_ul = g.cur_ul; g.saved_attrs = g.cur_attrs;
         g.saved_autowrap = g.autowrap; g.saved_origin = g.origin_mode;
         g.saved_g0_line_drawing = g.g0_line_drawing; g.saved_g1_line_drawing = g.g1_line_drawing; g.saved_g1_active = g.g1_active;
+        g.saved_cursor_style = g.cursor_style; g.saved_cursor_blink = g.cursor_blink;
     }
     fn restoreCursor(g: *Grid) void {
         g.cx = @min(g.cols - 1, g.saved_cx); g.cy = @min(g.rows - 1, g.saved_cy);
         g.cur_fg = g.saved_fg; g.cur_bg = g.saved_bg; g.cur_ul = g.saved_ul; g.cur_attrs = g.saved_attrs;
         g.autowrap = g.saved_autowrap; g.origin_mode = g.saved_origin;
         g.g0_line_drawing = g.saved_g0_line_drawing; g.g1_line_drawing = g.saved_g1_line_drawing; g.g1_active = g.saved_g1_active;
+        g.cursor_style = g.saved_cursor_style; g.cursor_blink = g.saved_cursor_blink;
         g.pending_wrap = false;
     }
 
@@ -1169,7 +1174,10 @@ pub const Grid = struct {
                             2004 => g.bracketed_paste = on,
                             1004 => g.focus_events = on,
                             1 => {}, // DECCKM - cursor key mode; client forwards raw keys, no-op
-                            2026 => g.sync_update = on, // tracked for DECRQM; rendering is snapshot-atomic
+                            2026 => {
+                                g.sync_update = on; // tracked for DECRQM; rendering is snapshot-atomic
+                                if (on) g.sync_seen = true;
+                            },
                             12 => g.cursor_blink = on,
                             3, 4, 5, 40, 45, 69, 80, 1007, 1016, 1034, 1042, 2006, 2027, 2031 => {}, // recognized (DEC parity), no-op behavior
                             // Mouse tracking: button/drag/motion and the
