@@ -70,7 +70,7 @@ Prefix is `Ctrl-A` (change with `climux config set prefix C-b`).
 
 ### Copy mode
 
-`[` enters scrollback (2000 lines per pane). Move with arrows/`hjkl`/word motions (`w`/`b`/`e`), page with `PgUp/PgDn`, search with `/` `?` `n` `N`, select char/line/rect with `v`/`V`/`Ctrl-V`, yank with `y` (also `Y`/`D`), quit with `q`/`Esc`. `]` pastes the last yank (server buffer; yank also copies via OSC 52).
+`[` enters scrollback (2000 lines per pane). Move with arrows/`hjkl`/word motions (`w`/`b`/`e`), page with `PgUp/PgDn`, search with `/` `?` `n` `N`, select char/line/rect with `v`/`V`/`Ctrl-V`, yank with `y` (also `Y`/`D`), quit with `q`/`Esc`. `]` pastes the last yank (server buffer; yank also copies via OSC 52). Copy selection tracks its content as the ring drops old lines; a resize reflow clears copy state so absolute line ids never point at the wrong line.
 
 ### Command prompt
 
@@ -116,8 +116,8 @@ Binary: `zig-out/bin/climux`. On Linux hosts the default target is `x86_64-linux
 
 Grounded in tmux's change history, but kept small:
 
-- **TUI correctness:** finish scroll-region/origin edge cases, insert/delete line/char behavior, and predictable resize/reflow (normal-screen height shrink now preserves lines into scrollback; origin-mode cursor clamped on resize; full width reflow still pending; alt-screen stable).
-- **Input reliability:** keep bracketed paste/mouse/keyboard paths lossless (lone `Esc` no longer hangs on paste-start detection); answer common terminal queries so apps don’t hang.
+- **TUI correctness:** scroll-region/origin edge cases, insert/delete/linefeed/wrap behavior, and predictable resize/reflow (normal-screen height shrink preserves into scrollback; width change does basic soft-wrap reflow for visible rows+history with wrap flags; alt-screen stable; DECSC/DECRC restores cursor+SGR+wrap/origin subset; LNM supported).
+- **Input reliability:** keep bracketed paste/mouse/keyboard paths lossless (lone `Esc` no longer hangs on paste-start detection); answer common terminal queries so apps don’t hang. Kitty keyboard / modifyOtherKeys: tracked minimally (no full protocol), but safe/no-hang.
 - **Copy/search that feels instant:** fast scrollback search, clear selection modes, yank/paste that works across local/SSH terminals.
 - **Simple layouts + resize:** a few solid layouts and keyboard/mouse resize; no layout DSL.
 - **Config that stays tiny:** key=value, binds, env, status tokens — no scripting language.

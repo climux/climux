@@ -46,6 +46,7 @@ pub const mouse_urxvt: u8 = 1 << 6; // 1015
 pub const History = struct {
     alloc: std.mem.Allocator,
     cells: []Cell, // stride * cap, flat ring
+    wrap: []bool, // cap, soft-wrap flag per line
     stride: usize, // allocated line width
     cols: usize, // logical line width (<= stride)
     cap: usize,
@@ -58,50 +59,61 @@ pub const History = struct {
         const maxc = @max(cap, 1);
         const c = @min(maxc, @as(usize, 64)); // grow lazily to maxc
         const w = @max(cols, 1);
-        const h = History{ .alloc = alloc, .cells = try alloc.alloc(Cell, c * w), .stride = w, .cols = w, .cap = c, .max_cap = maxc };
+        const h = History{ .alloc = alloc, .cells = try alloc.alloc(Cell, c * w), .wrap = try alloc.alloc(bool, c), .stride = w, .cols = w, .cap = c, .max_cap = maxc };
         @memset(h.cells, .{});
+        @memset(h.wrap, false);
         return h;
     }
     pub fn deinit(h: *History) void {
         h.alloc.free(h.cells);
+        h.alloc.free(h.wrap);
     }
     fn slot(h: *History, i: usize) []Cell {
         return h.cells[((h.head + i) % h.cap) * h.stride ..][0..h.stride];
     }
+    fn wrapIdx(h: *History, i: usize) usize { return (h.head + i) % h.cap; }
     /// Line i in 0..len, 0 = oldest retained.
     pub fn line(h: *History, i: usize) []Cell {
         return h.slot(i)[0..h.cols];
     }
+    pub fn lineWrapped(h: *History, i: usize) bool { return h.wrap[h.wrapIdx(i)]; }
     fn grow(h: *History) void {
         if (h.cap >= h.max_cap) return;
         const new_cap = @min(h.cap * 2, h.max_cap);
         const cells = h.alloc.alloc(Cell, new_cap * h.stride) catch return;
+        const wrap = h.alloc.alloc(bool, new_cap) catch { h.alloc.free(cells); return; };
         @memset(cells, .{});
+        @memset(wrap, false);
         for (0..h.len) |i| {
             const src = h.line(i);
             @memcpy(cells[i * h.stride .. i * h.stride + src.len], src);
+            wrap[i] = h.lineWrapped(i);
         }
         h.alloc.free(h.cells);
+        h.alloc.free(h.wrap);
         h.cells = cells;
+        h.wrap = wrap;
         h.cap = new_cap;
         h.head = 0;
     }
-    pub fn push(h: *History, src: []const Cell) void {
+    pub fn push(h: *History, src: []const Cell) void { h.pushWrapped(src, false); }
+    pub fn pushWrapped(h: *History, src: []const Cell, wrapped: bool) void {
         if (h.len == h.cap and h.cap < h.max_cap) h.grow();
         const dst = h.slot(h.len); // when full, (head + cap) % cap == head
         @memset(dst, .{});
         const n = @min(h.cols, src.len);
         @memcpy(dst[0..n], src[0..n]);
+        const wi = h.wrapIdx(h.len); // before advancing
         if (h.len == h.cap) h.head = (h.head + 1) % h.cap else h.len += 1;
+        h.wrap[wi] = wrapped;
         h.total += 1;
     }
     pub fn clear(h: *History) void {
         h.len = 0;
         h.head = 0;
     }
-    /// Width change without reflow: truncate/pad retained lines in place, or
-    /// reallocate only when the new width exceeds the allocated stride.
-    pub fn resize(h: *History, new_cols: usize) !void {
+    /// Width change without reflow (truncate/pad). Used for alt-screen stability.
+    pub fn resizeNoReflow(h: *History, new_cols: usize) !void {
         const nc = @max(new_cols, 1);
         if (nc == h.cols) return;
         if (nc <= h.stride) {
@@ -110,16 +122,75 @@ pub const History = struct {
             return;
         }
         const cells = try h.alloc.alloc(Cell, h.cap * nc);
+        const wrap = try h.alloc.alloc(bool, h.cap);
         @memset(cells, .{});
+        @memset(wrap, false);
         for (0..h.len) |i| {
             const src = h.line(i);
             @memcpy(cells[i * nc .. i * nc + src.len], src);
+            wrap[i] = h.lineWrapped(i);
         }
         h.alloc.free(h.cells);
+        h.alloc.free(h.wrap);
         h.cells = cells;
+        h.wrap = wrap;
         h.stride = nc;
         h.cols = nc;
         h.head = 0;
+    }
+
+    /// Width change with basic soft-wrap reflow (keeps hard newlines).
+    pub fn resize(h: *History, new_cols: usize) !void {
+        const nc = @max(new_cols, 1);
+        if (nc == h.cols) return;
+        if (h.len == 0) {
+            if (nc <= h.stride) { h.cols = nc; return; }
+            const cells = try h.alloc.alloc(Cell, h.cap * nc);
+            const wrap = try h.alloc.alloc(bool, h.cap);
+            @memset(cells, .{});
+            @memset(wrap, false);
+            h.alloc.free(h.cells); h.alloc.free(h.wrap);
+            h.cells = cells; h.wrap = wrap; h.stride = nc; h.cols = nc; h.head = 0;
+            return;
+        }
+        // Reflow into a fresh ring (cap may grow by line count pressure; keep max_cap).
+        var out = try History.init(h.alloc, h.max_cap, nc);
+        errdefer out.deinit();
+        var i: usize = 0;
+        while (i < h.len) {
+            // Collect one logical line.
+            var logical = std.ArrayList(Cell).empty;
+            defer logical.deinit(h.alloc);
+            while (true) {
+                const src = h.line(i);
+                const wrapped = h.lineWrapped(i);
+                const end: usize = if (wrapped) h.cols else blk: {
+                    var e: usize = 0;
+                    for (src, 0..) |c, x| { if (c.cp != ' ' or c.fg != default_color or c.bg != default_color or c.ul != default_color or c.attrs != 0 or c.link != 0) e = x + 1; }
+                    break :blk e;
+                };
+                if (end > 0) try logical.appendSlice(h.alloc, src[0..end]);
+                i += 1;
+                if (!wrapped or i >= h.len) break;
+            }
+            if (logical.items.len == 0) try logical.append(h.alloc, .{});
+            var pos: usize = 0;
+            var emitted = false;
+            while (pos < logical.items.len or !emitted) {
+                emitted = true;
+                const remaining = logical.items.len - @min(pos, logical.items.len);
+                const take = @min(nc, remaining);
+                const continues = (pos + take) < logical.items.len;
+                const chunk = if (take > 0) logical.items[pos..][0..take] else &[_]Cell{};
+                out.pushWrapped(chunk, continues);
+                pos += take;
+                if (take == 0) break;
+                if (pos >= logical.items.len) break;
+            }
+        }
+        h.alloc.free(h.cells);
+        h.alloc.free(h.wrap);
+        h.* = out;
     }
     fn histW16(b: *std.ArrayList(u8), a: std.mem.Allocator, v: u16) !void {
         var t: [2]u8 = undefined;
@@ -134,7 +205,7 @@ pub const History = struct {
     }
 
     /// Encode retained history lines for persistence:
-    /// `[u32 len][u16 cols][len*cols cells]`; each cell is
+    /// `[u32 len][u16 cols][len*cols cells][len wrap bytes]`; each cell is
     /// `[u32 cp][u32 fg][u32 bg][u32 ul][u8 attrs][u16 link]`.
     pub fn encode(h: *History) ![]u8 {
         var b = std.ArrayList(u8).empty;
@@ -152,6 +223,7 @@ pub const History = struct {
                 try histW16(&b, h.alloc, cell.link);
             }
         }
+        for (0..h.len) |i| try b.append(h.alloc, @intFromBool(h.lineWrapped(i)));
         return b.toOwnedSlice(h.alloc);
     }
 
@@ -165,16 +237,16 @@ pub const History = struct {
         const cell_sz: usize = 19; // u32 cp + u32 fg + u32 bg + u32 ul + u8 attrs + u16 link
         const need = 6 + len * cols * cell_sz;
         if (bytes.len < need) return error.BadHistory;
+        const has_wrap = bytes.len == need + len;
+        if (bytes.len != need and !has_wrap) return error.BadHistory;
         var h = try History.init(alloc, history_cap, cols);
+        errdefer h.deinit();
         var pos: usize = 6;
         for (0..len) |_| {
             const ln = try alloc.alloc(Cell, cols);
-            var bad = false;
+            defer alloc.free(ln);
             for (0..cols) |x| {
-                if (pos + cell_sz > need) {
-                    bad = true;
-                    break;
-                }
+                if (pos + cell_sz > need) return error.BadHistory;
                 const cp = std.mem.readInt(u32, bytes[pos..][0..4], .little);
                 pos += 4;
                 const fg = std.mem.readInt(u32, bytes[pos..][0..4], .little);
@@ -189,14 +261,12 @@ pub const History = struct {
                 pos += 2;
                 ln[x] = .{ .cp = @intCast(cp), .fg = fg, .bg = bg, .ul = ul, .attrs = attrs, .link = link };
             }
-            if (bad) {
-                alloc.free(ln);
-                return error.BadHistory;
-            }
             h.push(ln);
-            alloc.free(ln);
         }
         if (pos != need) return error.BadHistory;
+        if (has_wrap) {
+            for (0..len) |i| h.wrap[h.wrapIdx(i)] = bytes[need + i] != 0;
+        }
         return h;
     }
 };
@@ -224,6 +294,15 @@ pub const Grid = struct {
     saved_main: ?[]Cell = null,
     saved_cx: usize = 0, // DECSC / CSI s (serialized in PaneSnap)
     saved_cy: usize = 0,
+    saved_fg: u32 = default_color,
+    saved_bg: u32 = default_color,
+    saved_ul: u32 = default_color,
+    saved_attrs: u8 = 0,
+    saved_autowrap: bool = true,
+    saved_origin: bool = false,
+    saved_g0_line_drawing: bool = false,
+    saved_g1_line_drawing: bool = false,
+    saved_g1_active: bool = false,
     alt_cx: usize = 0, // alt-screen enter slot, independent of DECSC and CSI s
     alt_cy: usize = 0,
     cx: usize = 0,
@@ -244,6 +323,7 @@ pub const Grid = struct {
     focus_events: bool = false, // ?1004
     sync_update: bool = false, // ?2026 (buffered by caller; we track for DECRQM)
     irm: bool = false, // IRM mode 4
+    lnm: bool = false, // LNM mode 20
     last_cp: u21 = ' ', // for REP (CSI b)
     sgr_stack: [16]SgrState = [_]SgrState{.{ .fg = default_color, .bg = default_color, .ul = default_color, .attrs = 0 }} ** 16,
     sgr_stack_len: u8 = 0,
@@ -394,16 +474,164 @@ pub const Grid = struct {
         for (0..rr) |y| @memcpy(cells[y * c .. y * c + cc], old[(src0 + y) * oc .. (src0 + y) * oc + cc]);
         return cells;
     }
+
+    fn rowEnd(g: *Grid, y: usize) usize {
+        if (y >= g.rows) return 0;
+        if (y < g.row_wrap.len and g.row_wrap[y]) return g.cols;
+        var end: usize = 0;
+        for (0..g.cols) |x| {
+            const c = g.cells[y * g.cols + x];
+            if (c.cp != ' ' or c.fg != default_color or c.bg != default_color or c.ul != default_color or c.attrs != 0 or c.link != 0) end = x + 1;
+        }
+        return end;
+    }
+    fn reflowResize(g: *Grid, new_cols: usize, new_rows: usize) !void {
+        const old_cols = g.cols;
+        const old_rows = g.rows;
+        var out_cells = std.ArrayList(Cell).empty;
+        defer out_cells.deinit(g.alloc);
+        var out_wrap = std.ArrayList(bool).empty;
+        defer out_wrap.deinit(g.alloc);
+
+        var new_cy: usize = 0;
+        var new_cx: usize = @min(g.cx, new_cols - 1);
+        var y: usize = 0;
+        var out_row_count: usize = 0;
+        while (y < old_rows) {
+            var line = std.ArrayList(Cell).empty;
+            defer line.deinit(g.alloc);
+            var cursor_in_line: ?usize = null;
+            while (true) {
+                const wrapped = y < g.row_wrap.len and g.row_wrap[y];
+                var end = if (wrapped) old_cols else g.rowEnd(y);
+                if (y == g.cy) end = @max(end, @min(g.cx + 1, old_cols));
+                const start_len = line.items.len;
+                const src = g.cells[y * old_cols .. (y + 1) * old_cols];
+                const take = @min(end, old_cols);
+                if (take > 0) try line.appendSlice(g.alloc, src[0..take]);
+                if (y == g.cy) {
+                    const cx = @min(g.cx, old_cols - 1);
+                    cursor_in_line = start_len + cx;
+                }
+                y += 1;
+                if (!wrapped or y >= old_rows) break;
+            }
+            if (line.items.len == 0) try line.append(g.alloc, .{});
+
+            const line_len = line.items.len;
+            var pos: usize = 0;
+            var emitted_any = false;
+            const logical_first_row = out_row_count;
+            while (pos < line_len or !emitted_any) {
+                emitted_any = true;
+                const remaining = line_len - @min(pos, line_len);
+                const take = @min(new_cols, remaining);
+                try out_cells.ensureTotalCapacity(g.alloc, (out_row_count + 1) * new_cols);
+                try out_cells.appendNTimes(g.alloc, .{}, new_cols);
+                const row_base = out_row_count * new_cols;
+                if (take > 0) @memcpy(out_cells.items[row_base..][0..take], line.items[pos..][0..take]);
+                const continues = (pos + take) < line_len;
+                try out_wrap.append(g.alloc, continues);
+
+                if (cursor_in_line) |ci| {
+                    if (ci >= pos and ci < pos + new_cols) {
+                        new_cy = out_row_count;
+                        new_cx = ci - pos;
+                        cursor_in_line = null;
+                    } else if (!continues and ci >= pos + take) {
+                        // cursor was past trimmed end; clamp to row end
+                        new_cy = out_row_count;
+                        new_cx = @min(ci - pos, new_cols - 1);
+                        cursor_in_line = null;
+                    }
+                }
+
+                out_row_count += 1;
+                pos += take;
+                if (take == 0) break;
+                if (pos >= line_len) break;
+            }
+            _ = logical_first_row;
+        }
+
+        // Fit to new_rows. Keep cursor visible; on shrink push overflow top into history.
+        var drop_rows: usize = 0;
+        if (out_row_count > new_rows) {
+            // Prefer keeping cursor on screen.
+            if (new_cy + 1 > new_rows) drop_rows = new_cy + 1 - new_rows;
+            // If still too many rows below, keep tail (bottom) by dropping more from top.
+            const max_drop = out_row_count - new_rows;
+            if (drop_rows > max_drop) drop_rows = max_drop;
+            // If cursor is near top but content overflows bottom, drop from top only as needed.
+            if (drop_rows < max_drop and new_cy < drop_rows) drop_rows = @min(max_drop, new_cy);
+        }
+        if (!g.alt) {
+            if (g.history) |*h| {
+                var i: usize = 0;
+                while (i < drop_rows and (i + 1) * new_cols <= out_cells.items.len) : (i += 1) {
+                    h.pushWrapped(out_cells.items[i * new_cols .. (i + 1) * new_cols], if (i < out_wrap.items.len) out_wrap.items[i] else false);
+                }
+            }
+        }
+
+        const kept = if (out_row_count > drop_rows) out_row_count - drop_rows else 0;
+        const copy_rows = @min(kept, new_rows);
+        const dst_start: usize = if (copy_rows < new_rows) new_rows - copy_rows else 0;
+        var new_cells = try g.alloc.alloc(Cell, new_cols * new_rows);
+        @memset(new_cells, .{});
+        var new_wrap = try g.alloc.alloc(bool, new_rows);
+        @memset(new_wrap, false);
+        for (0..copy_rows) |i| {
+            const src_i = drop_rows + i;
+            if ((src_i + 1) * new_cols <= out_cells.items.len) {
+                @memcpy(new_cells[(dst_start + i) * new_cols .. (dst_start + i + 1) * new_cols], out_cells.items[src_i * new_cols .. (src_i + 1) * new_cols]);
+            }
+            if (src_i < out_wrap.items.len) new_wrap[dst_start + i] = out_wrap.items[src_i];
+        }
+
+        new_cy = if (new_cy >= drop_rows) new_cy - drop_rows + dst_start else dst_start;
+        new_cy = @min(new_cy, new_rows - 1);
+        new_cx = @min(new_cx, new_cols - 1);
+
+        g.alloc.free(g.cells);
+        g.alloc.free(g.row_wrap);
+        g.cells = new_cells;
+        g.row_wrap = new_wrap;
+        if (g.saved_main) |s| {
+            const ns = try resizeCopy(g.alloc, s, old_cols, new_cols, new_rows, old_rows, 0);
+            g.alloc.free(s);
+            g.saved_main = ns;
+        }
+        if (new_cols != old_cols) {
+            const nt = try g.alloc.alloc(bool, new_cols);
+            for (nt, 0..) |*t, i| t.* = if (i < g.tab_stops.len) g.tab_stops[i] else (i % 8 == 0);
+            if (g.tab_stops.len > 0) g.alloc.free(g.tab_stops);
+            g.tab_stops = nt;
+        }
+        g.cols = new_cols;
+        g.rows = new_rows;
+        g.cx = new_cx;
+        g.cy = new_cy;
+        if (g.history) |*h| try h.resize(new_cols);
+        g.scroll_top = 0;
+        g.scroll_bottom = new_rows - 1;
+        g.pending_wrap = false;
+    }
+
     pub fn resize(g: *Grid, cols: usize, rows: usize) !void {
         const c = max(cols, 1);
         const r = max(rows, 1);
         if (c == g.cols and r == g.rows) return;
+        if (!g.alt and c != g.cols) {
+            try g.reflowResize(c, r);
+            return;
+        }
         // Normal-screen height shrink: push dropped top lines into scrollback, keep cursor visible.
         var drop: usize = 0;
         if (!g.alt and g.rows > r) {
             drop = @min(g.rows - r, g.cy);
             if (g.history) |*h| {
-                for (0..drop) |y| h.push(g.cells[y * g.cols .. (y + 1) * g.cols]);
+                for (0..drop) |y| h.pushWrapped(g.cells[y * g.cols .. (y + 1) * g.cols], y < g.row_wrap.len and g.row_wrap[y]);
             }
         }
         const nc = try resizeCopy(g.alloc, g.cells, g.cols, c, r, g.rows, drop);
@@ -431,7 +659,11 @@ pub const Grid = struct {
         g.cx = @min(g.cx, c - 1);
         g.cy = if (g.cy >= drop) g.cy - drop else 0;
         g.cy = @min(g.cy, r - 1);
-        if (g.history) |*h| try h.resize(c);
+        if (g.history) |*h| {
+            if (g.alt) { // alt stays stable; keep history shape but width must match
+                if (c != h.cols) try h.resizeNoReflow(c);
+            } else try h.resize(c);
+        }
         g.scroll_top = @min(g.scroll_top, r - 1);
         g.scroll_bottom = @min(g.scroll_bottom, r - 1);
         if (g.scroll_top >= g.scroll_bottom) { g.scroll_top = 0; g.scroll_bottom = r - 1; }
@@ -465,7 +697,7 @@ pub const Grid = struct {
         if (g.cy == g.scroll_bottom) {
             // Only a full-screen, normal-screen scroll becomes scrollback.
             if (!g.alt and g.scroll_top == 0 and g.scroll_bottom == g.rows - 1) {
-                if (g.history) |*h| h.push(g.cells[0..g.cols]);
+                if (g.history) |*h| h.pushWrapped(g.cells[0..g.cols], g.row_wrap.len > 0 and g.row_wrap[0]);
             }
             g.scrollUp(g.scroll_top, g.scroll_bottom, 1);
         } else if (g.cy + 1 < g.rows) g.cy += 1;
@@ -577,6 +809,20 @@ pub const Grid = struct {
         g.scroll_top = 0; g.scroll_bottom = g.rows - 1;
         g.origin_mode = false;
     }
+    fn saveCursor(g: *Grid) void {
+        g.saved_cx = g.cx; g.saved_cy = g.cy;
+        g.saved_fg = g.cur_fg; g.saved_bg = g.cur_bg; g.saved_ul = g.cur_ul; g.saved_attrs = g.cur_attrs;
+        g.saved_autowrap = g.autowrap; g.saved_origin = g.origin_mode;
+        g.saved_g0_line_drawing = g.g0_line_drawing; g.saved_g1_line_drawing = g.g1_line_drawing; g.saved_g1_active = g.g1_active;
+    }
+    fn restoreCursor(g: *Grid) void {
+        g.cx = @min(g.cols - 1, g.saved_cx); g.cy = @min(g.rows - 1, g.saved_cy);
+        g.cur_fg = g.saved_fg; g.cur_bg = g.saved_bg; g.cur_ul = g.saved_ul; g.cur_attrs = g.saved_attrs;
+        g.autowrap = g.saved_autowrap; g.origin_mode = g.saved_origin;
+        g.g0_line_drawing = g.saved_g0_line_drawing; g.g1_line_drawing = g.saved_g1_line_drawing; g.g1_active = g.saved_g1_active;
+        g.pending_wrap = false;
+    }
+
     fn softReset(g: *Grid) void {
         // DECSTR: reset modes/attrs/scroll; keep screen content + cursor.
         g.cur_fg = default_color; g.cur_bg = default_color; g.cur_ul = default_color; g.cur_attrs = 0;
@@ -584,10 +830,13 @@ pub const Grid = struct {
         g.pending_wrap = false;
         g.autowrap = true; g.origin_mode = false; g.cursor_visible = true;
         g.bracketed_paste = false; g.focus_events = false; g.sync_update = false;
-        g.irm = false;
+        g.irm = false; g.lnm = false;
         g.mouse_mode = 0;
         g.cursor_style = 0; g.cursor_blink = true;
         g.saved_cx = 0; g.saved_cy = 0;
+        g.saved_fg = default_color; g.saved_bg = default_color; g.saved_ul = default_color; g.saved_attrs = 0;
+        g.saved_autowrap = true; g.saved_origin = false;
+        g.saved_g0_line_drawing = false; g.saved_g1_line_drawing = false; g.saved_g1_active = false;
         g.sgr_stack_len = 0;
         g.cur_link = 0;
         g.modify_other_keys = 0;
@@ -607,9 +856,13 @@ pub const Grid = struct {
         g.scroll_top = 0; g.scroll_bottom = g.rows - 1;
         g.pending_wrap = false;
         g.autowrap = true; g.origin_mode = false; g.cursor_visible = true;
-        g.bracketed_paste = false; g.focus_events = false; g.sync_update = false; g.irm = false; g.last_cp = ' ';
+        g.bracketed_paste = false; g.focus_events = false; g.sync_update = false; g.irm = false; g.lnm = false; g.last_cp = ' ';
         g.mouse_mode = 0;
         g.cursor_style = 0; g.cursor_blink = true;
+        g.saved_cx = 0; g.saved_cy = 0;
+        g.saved_fg = default_color; g.saved_bg = default_color; g.saved_ul = default_color; g.saved_attrs = 0;
+        g.saved_autowrap = true; g.saved_origin = false;
+        g.saved_g0_line_drawing = false; g.saved_g1_line_drawing = false; g.saved_g1_active = false;
         g.sgr_stack_len = 0;
         g.modify_other_keys = 0;
         g.kitty_kbd_flags = 0; g.kitty_kbd_stack_len = 0;
@@ -800,33 +1053,55 @@ pub const Grid = struct {
             'L' => if (g.cy >= g.scroll_top and g.cy <= g.scroll_bottom) {
                 const cnt: usize = @intCast(@max(0, p0));
                 g.scrollDown(g.cy, g.scroll_bottom, cnt);
+                g.pending_wrap = false;
             },
             'M' => if (g.cy >= g.scroll_top and g.cy <= g.scroll_bottom) {
                 const cnt: usize = @intCast(@max(0, p0));
                 g.scrollUp(g.cy, g.scroll_bottom, cnt);
+                g.pending_wrap = false;
             },
             'P' => {
                 const cnt: usize = @min(g.cols - g.cx, @as(usize, @intCast(@max(0, p0))));
                 const base = g.cy * g.cols;
                 if (cnt > 0) {
+                    // clear orphan wide pair at deletion boundaries
+                    if (g.cx > 0 and g.cells[base + g.cx].cp == 0) g.cells[base + g.cx - 1] = g.blank();
+                    const src = g.cx + cnt;
+                    if (src < g.cols and g.cells[base + src].cp == 0 and src > 0) g.cells[base + src - 1] = g.blank();
+                    const end = base + g.cols - cnt;
+                    if (end > base and end < base + g.cols and g.cells[end - 1].cp != 0 and g.cells[end].cp == 0) g.cells[end - 1] = g.blank();
                     std.mem.copyForwards(Cell, g.cells[base + g.cx .. base + g.cols - cnt], g.cells[base + g.cx + cnt .. base + g.cols]);
+                    // if copy left a continuation at cx, clear orphan pair
+                    if (g.cx > 0 and g.cells[base + g.cx].cp == 0) { g.cells[base + g.cx - 1] = g.blank(); g.cells[base + g.cx] = g.blank(); }
                     for (g.cols - cnt..g.cols) |x| g.cells[base + x] = g.blank();
                 }
+                g.pending_wrap = false;
             },
             '@' => {
                 const cnt: usize = @min(g.cols - g.cx, @as(usize, @intCast(@max(0, p0))));
                 const base = g.cy * g.cols;
                 if (cnt > 0) {
+                    if (g.cx > 0 and g.cells[base + g.cx].cp == 0) g.cells[base + g.cx - 1] = g.blank();
+                    const last = g.cols - 1;
+                    if (g.cells[base + last].cp == 0 and last > 0) g.cells[base + last - 1] = g.blank();
                     std.mem.copyBackwards(Cell, g.cells[base + g.cx + cnt .. base + g.cols], g.cells[base + g.cx .. base + g.cols - cnt]);
                     for (g.cx..g.cx + cnt) |x| g.cells[base + x] = g.blank();
+                    const edge = g.cx + cnt;
+                    if (edge < g.cols and g.cells[base + edge].cp == 0) {
+                        g.cells[base + edge] = g.blank();
+                        if (edge > 0) g.cells[base + edge - 1] = g.blank();
+                    }
+                    if (g.cells[base + last].cp == 0 and last > 0) { g.cells[base + last - 1] = g.blank(); g.cells[base + last] = g.blank(); }
                 }
+                g.pending_wrap = false;
             },
-            'S' => g.scrollUp(g.scroll_top, g.scroll_bottom, @intCast(@max(0, p0))),
-            'T' => g.scrollDown(g.scroll_top, g.scroll_bottom, @intCast(@max(0, p0))),
+            'S' => { g.scrollUp(g.scroll_top, g.scroll_bottom, @intCast(@max(0, p0))); g.pending_wrap = false; },
+            'T' => { g.scrollDown(g.scroll_top, g.scroll_bottom, @intCast(@max(0, p0))); g.pending_wrap = false; },
             'X' => {
                 const cnt: usize = @min(g.cols - g.cx, @as(usize, @intCast(@max(0, p0))));
                 const base = g.cy * g.cols;
                 g.eraseRange(base + g.cx, base + g.cx + cnt);
+                g.pending_wrap = false;
             },
             'b' => if (!g.csi_special) {
                 const cnt: usize = @intCast(@max(0, p0));
@@ -851,7 +1126,7 @@ pub const Grid = struct {
                     g.cx = 0; g.cy = if (g.origin_mode) g.scroll_top else 0; g.pending_wrap = false;
                 }
             },
-            's' => if (!g.csi_special) { g.saved_cx = g.cx; g.saved_cy = g.cy; },
+            's' => if (!g.csi_special) { g.saveCursor(); },
             'u' => {
                 if (g.csi_private and !g.csi_dollar) {
                     // Kitty keyboard query: CSI ? u -> report flags.
@@ -877,8 +1152,7 @@ pub const Grid = struct {
                         g.kitty_kbd_flags = g.kitty_kbd_stack[g.kitty_kbd_stack_len];
                     }
                 } else if (!g.csi_special) {
-                    g.cx = @min(g.cols - 1, g.saved_cx); g.cy = @min(g.rows - 1, g.saved_cy);
-                    g.pending_wrap = false;
+                    g.restoreCursor();
                 }
             },
             'h', 'l' => {
@@ -886,7 +1160,7 @@ pub const Grid = struct {
                     const on = final == 'h';
                     for (params) |mode| {
                         switch (mode) {
-                            1048 => if (on) { g.saved_cx = g.cx; g.saved_cy = g.cy; } else { g.cx = @min(g.cols - 1, g.saved_cx); g.cy = @min(g.rows - 1, g.saved_cy); g.pending_wrap = false; },
+                            1048 => if (on) { g.saveCursor(); } else { g.restoreCursor(); },
                             47, 1047 => if (on) try g.enterAlt(false) else g.exitAlt(false),
                             1049 => if (on) try g.enterAlt(true) else g.exitAlt(true),
                             6 => { g.origin_mode = on; g.cx = 0; g.cy = if (on) g.scroll_top else 0; g.pending_wrap = false; },
@@ -929,6 +1203,7 @@ pub const Grid = struct {
                     for (params) |mode| {
                         switch (mode) {
                             4 => g.irm = on,
+                            20 => g.lnm = on,
                             else => {},
                         }
                     }
@@ -1228,7 +1503,7 @@ pub const Grid = struct {
                     switch (b) {
                         0x1B => g.state = .esc,
                         '\r' => { g.cx = 0; g.pending_wrap = false; },
-                        '\n', 0x0B, 0x0C => { g.row_wrap[g.cy] = false; g.linefeed(); g.pending_wrap = false; },
+                        '\n', 0x0B, 0x0C => { g.row_wrap[g.cy] = false; if (g.lnm) g.cx = 0; g.linefeed(); g.pending_wrap = false; },
                         0x08 => { if (g.cx > 0) g.cx -= 1; g.pending_wrap = false; },
                         '\t' => g.nextTab(),
                         0x0E => g.g1_active = true,
@@ -1252,8 +1527,8 @@ pub const Grid = struct {
                         'E' => { g.row_wrap[g.cy] = false; g.cx = 0; g.linefeed(); g.state = .ground; },
                         'H' => { if (g.cx < g.tab_stops.len) g.tab_stops[g.cx] = true; g.state = .ground; },
                         'M' => { g.reverseIndex(); g.state = .ground; },
-                        '7' => { g.saved_cx = g.cx; g.saved_cy = g.cy; g.state = .ground; },
-                        '8' => { g.cx = @min(g.cols - 1, g.saved_cx); g.cy = @min(g.rows - 1, g.saved_cy); g.pending_wrap = false; g.state = .ground; },
+                        '7' => { g.saveCursor(); g.state = .ground; },
+                        '8' => { g.restoreCursor(); g.state = .ground; },
                         0x20...0x22, 0x24...0x27, 0x2C => { g.esc_intermediate = true; }, // stay in esc until final
                         else => g.state = .ground,
                     }
@@ -1518,19 +1793,32 @@ test "history resize truncates/pads without reflow" {
     defer h.deinit();
     h.push(&.{ .{ .cp = 'a' }, .{ .cp = 'b' }, .{ .cp = 'c' } });
     h.push(&.{ .{ .cp = 'd' }, .{ .cp = 'e' }, .{ .cp = 'f' } });
-    try h.resize(5); // grow within stride: pad
+    try h.resizeNoReflow(5); // grow within stride: pad
     try std.testing.expectEqual(@as(usize, 5), h.line(0).len);
     try std.testing.expectEqual(@as(u21, 'c'), h.line(0)[2].cp);
     try std.testing.expectEqual(@as(u21, ' '), h.line(0)[3].cp);
-    try h.resize(2); // shrink: truncate
+    try h.resizeNoReflow(2); // shrink: truncate
     try std.testing.expectEqual(@as(usize, 2), h.line(0).len);
     try std.testing.expectEqual(@as(u21, 'b'), h.line(0)[1].cp);
     try std.testing.expectEqual(@as(u21, 'e'), h.line(1)[1].cp);
-    try h.resize(6); // grow beyond stride: reallocate, order preserved
+    try h.resizeNoReflow(6); // grow beyond stride: reallocate, order preserved
     try std.testing.expectEqual(@as(usize, 6), h.line(1).len);
     try std.testing.expectEqual(@as(u21, 'd'), h.line(1)[0].cp);
     try std.testing.expectEqual(@as(u21, 'e'), h.line(1)[1].cp);
     try std.testing.expectEqual(@as(u21, ' '), h.line(1)[2].cp);
+}
+
+test "history resize reflows wrapped lines" {
+    const a = std.testing.allocator;
+    var h = try History.init(a, 8, 5);
+    defer h.deinit();
+    h.pushWrapped(&.{ .{ .cp = 'a' }, .{ .cp = 'b' }, .{ .cp = 'c' }, .{ .cp = 'd' }, .{ .cp = ' ' } }, true);
+    h.pushWrapped(&.{ .{ .cp = 'e' }, .{ .cp = 'f' }, .{ .cp = 'g' }, .{ .cp = 'h' }, .{ .cp = ' ' } }, false);
+    try h.resize(10);
+    try std.testing.expectEqual(@as(usize, 1), h.len);
+    try std.testing.expectEqual(@as(u21, 'a'), h.line(0)[0].cp);
+    try std.testing.expectEqual(@as(u21, 'h'), h.line(0)[8].cp);
+    try std.testing.expect(!h.lineWrapped(0));
 }
 
 test "history captures full-screen linefeed only" {
@@ -2420,3 +2708,83 @@ test "normal resize keeps origin-mode cursor inside scroll region" {
 }
 
 
+
+test "normal width resize reflows wrapped lines and keeps cursor" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 5, 3);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("abcd efgh", &resp); // wraps: "abcd " / "efgh"
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("abcd ", lineStr(g, 0, &buf));
+    try std.testing.expect(g.row_wrap[0]);
+    try g.resize(10, 3);
+    try std.testing.expectEqualStrings("abcd efgh", trimmed(g, 1, &buf));
+    try std.testing.expect(!g.row_wrap[1]);
+    try std.testing.expectEqual(@as(usize, 1), g.cy);
+    try std.testing.expectEqual(@as(usize, 9), g.cx);
+}
+
+test "DECSC/DECRC restore attrs wrap origin subset and LNM" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 10, 4);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("\x1b[1;31m\x1b[?7h\x1b[?6h", &resp); // bold+red, autowrap, origin
+    try g.feed("\x1b7", &resp); // save
+    try g.feed("\x1b[0m\x1b[?7l\x1b[?6l", &resp);
+    try g.feed("\x1b8", &resp); // restore
+    try std.testing.expect(g.autowrap);
+    try std.testing.expect(g.origin_mode);
+    try std.testing.expect(g.cur_attrs & attr_bold != 0);
+    try std.testing.expectEqual(@as(u32, 1), g.cur_fg);
+    // LNM: LF acts as CR+LF
+    g.resetAll();
+    try g.feed("AB\x1b[20h\n", &resp);
+    try std.testing.expectEqual(@as(usize, 0), g.cx);
+    try std.testing.expectEqual(@as(usize, 1), g.cy);
+}
+
+test "IL/DL respect scroll region and origin mode" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 4, 5);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("1\r\n2\r\n3\r\n4\r\n5", &resp);
+    try g.feed("\x1b[2;4r\x1b[?6h\x1b[2;1H\x1b[1L", &resp); // region 2-4, origin mode, cursor at region row 2 => screen row 2
+    var b: [8]u8 = undefined;
+    try std.testing.expectEqualStrings("1", trimmed(g, 0, &b));
+    try std.testing.expectEqualStrings("2", trimmed(g, 1, &b));
+    try std.testing.expectEqualStrings("", trimmed(g, 2, &b));
+    try std.testing.expectEqualStrings("3", trimmed(g, 3, &b));
+    try std.testing.expectEqualStrings("5", trimmed(g, 4, &b)); // outside region
+    try g.feed("\x1b[1M", &resp); // delete line at cursor in region
+    try std.testing.expectEqualStrings("2", trimmed(g, 1, &b));
+    try std.testing.expectEqualStrings("3", trimmed(g, 2, &b));
+    try std.testing.expectEqualStrings("", trimmed(g, 3, &b));
+}
+
+test "ICH/DCH/ECH clear wide-char orphans" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 6, 1);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    // U+4E00 '一' is wide
+    try g.feed("A\u{4E00}B", &resp); // A, wide(2 cols), B => "A一B"
+    try g.feed("\x1b[1;2H\x1b[1P", &resp); // cursor on wide lead, DCH 1
+    try std.testing.expect(g.cells[1].cp != 0); // no orphan continuation left behind
+    g.resetAll();
+    try g.feed("A\u{4E00}B", &resp);
+    try g.feed("\x1b[1;2H\x1b[1@", &resp); // ICH at wide lead
+    try std.testing.expect(g.cells[1].cp == ' ' or g.cells[1].cp == 0);
+    try std.testing.expect(g.cells[2].cp != 0);
+    g.resetAll();
+    try g.feed("A\u{4E00}B", &resp);
+    try g.feed("\x1b[1;2H\x1b[1X", &resp); // ECH at wide lead
+    try std.testing.expect(g.cells[1].cp == ' ');
+    try std.testing.expect(g.cells[2].cp == ' ');
+}

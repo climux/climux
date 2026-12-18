@@ -1173,6 +1173,24 @@ fn sendMouse(alloc: std.mem.Allocator, fd: i32, ev: MouseEvent) !void {
     try sendFrame(alloc, fd, .mouse, &p);
 }
 
+
+test "parseMouseAt parses X10 release" {
+    const rel = parseMouseAt("\x1b[M\x23\x21\x21").?; // 0x23-32 = 3 => release
+    try std.testing.expectEqual(@as(u8, mouse_release), rel.ev.kind);
+    try std.testing.expectEqual(@as(u16, 0), rel.ev.x);
+    try std.testing.expectEqual(@as(u16, 0), rel.ev.y);
+}
+test "parseMouseAt parses SGR modifiers/release/drag" {
+    const mods = parseMouseAt("\x1b[<60;2;3M").?; // drag+shift+alt+ctrl
+    try std.testing.expectEqual(@as(u8, mouse_drag), mods.ev.kind);
+    try std.testing.expect(mods.ev.mods & 1 != 0);
+    try std.testing.expect(mods.ev.mods & 2 != 0);
+    try std.testing.expect(mods.ev.mods & 4 != 0);
+    const rel = parseMouseAt("\x1b[<0;2;3m").?;
+    try std.testing.expectEqual(@as(u8, mouse_release), rel.ev.kind);
+    const wheel = parseMouseAt("\x1b[<65;1;1M").?;
+    try std.testing.expectEqual(@as(u8, mouse_wheel_down), wheel.ev.kind);
+}
 test "parseMouseAt parses SGR, X10 and rejects non-mouse" {
     const p = parseMouseAt("\x1b[<0;10;5M").?;
     try std.testing.expectEqual(mouse_press, p.ev.kind);
@@ -1920,6 +1938,8 @@ const Client = struct {
         const dead_pane = if (self.activePane()) |ap| ap.dead else false;
         const zoomed = if (self.win < self.win_flags.items.len) (self.win_flags.items[self.win] & protocol.WindowFlags.zoomed != 0) else false;
         const synced = if (self.win < self.win_flags.items.len) (self.win_flags.items[self.win] & protocol.WindowFlags.sync != 0) else false;
+        const remain_failed = if (self.win < self.win_flags.items.len) (self.win_flags.items[self.win] & protocol.WindowFlags.remain_failed != 0) else false;
+        const remain_on = if (self.win < self.win_flags.items.len) (self.win_flags.items[self.win] & protocol.WindowFlags.remain != 0) else false;
         var cbuf: [64]u8 = undefined;
         var cdraw: [96]u8 = undefined;
         const selm: []const u8 = if (copy_sel) " SEL" else "";
@@ -1955,6 +1975,8 @@ const Client = struct {
         var mdr: usize = 0;
         const mode_label: []const u8 = if (self.prefix) "[prefix] " else if (in_copy) copy_label else if (self.readonly) "[RO] " else blk: {
             if (dead_pane) { const t = "[dead] "; @memcpy(mlbuf[mll..][0..t.len], t); mll += t.len; const d = "\x1b[1m[dead]\x1b[22m "; @memcpy(mdrbuf[mdr..][0..d.len], d); mdr += d.len; }
+            if (remain_failed) { const t = "[remain-failed] "; @memcpy(mlbuf[mll..][0..t.len], t); mll += t.len; const d = "\x1b[2m[remain-failed]\x1b[22m "; @memcpy(mdrbuf[mdr..][0..d.len], d); mdr += d.len; }
+            else if (remain_on) { const t = "[remain] "; @memcpy(mlbuf[mll..][0..t.len], t); mll += t.len; const d = "\x1b[2m[remain]\x1b[22m "; @memcpy(mdrbuf[mdr..][0..d.len], d); mdr += d.len; }
             if (zoomed) { const t = "[zoom] "; @memcpy(mlbuf[mll..][0..t.len], t); mll += t.len; const d = "\x1b[1m[zoom]\x1b[22m "; @memcpy(mdrbuf[mdr..][0..d.len], d); mdr += d.len; }
             if (synced) { const t = "[sync] "; @memcpy(mlbuf[mll..][0..t.len], t); mll += t.len; const d = "\x1b[1m[sync]\x1b[22m "; @memcpy(mdrbuf[mdr..][0..d.len], d); mdr += d.len; }
             if (mouse_on) { const t = "[mouse] "; @memcpy(mlbuf[mll..][0..t.len], t); mll += t.len; const d = "\x1b[2m[mouse]\x1b[22m "; @memcpy(mdrbuf[mdr..][0..d.len], d); mdr += d.len; }
@@ -2293,18 +2315,10 @@ fn filterPaste(cl: *Client, alloc: std.mem.Allocator, fd: i32, chunk: []const u8
             else => { out.append(alloc, byte) catch {}; cl.paste_state = 0; },
         }
     }
-    // Flush ambiguous partial start (common case: lone ESC key). Prefer delivering
-    // input over holding it forever; a paste marker split across reads falls back to raw.
-    if (!cl.paste_capturing and cl.paste_state != 0) {
-        const pending: []const u8 = switch (cl.paste_state) {
-            1 => "\x1b",
-            2 => "\x1b[",
-            3 => "\x1b[2",
-            4 => "\x1b[20",
-            5 => "\x1b[200",
-            else => "",
-        };
-        out.appendSlice(alloc, pending) catch {};
+    // Flush only a lone ESC (state 1). States 2-5 may be a split paste marker;
+    // keep them pending so the next read can complete/cancel the sequence.
+    if (!cl.paste_capturing and cl.paste_state == 1) {
+        out.append(alloc, 0x1b) catch {};
         cl.paste_state = 0;
     }
 }
@@ -2823,6 +2837,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                             if (cl.search_query.items.len > 0) {
                                 while (cl.search_query.items.len > 0 and cl.search_query.items[cl.search_query.items.len - 1] == ' ') _ = cl.search_query.pop();
                                 while (cl.search_query.items.len > 0 and cl.search_query.items[cl.search_query.items.len - 1] != ' ') _ = cl.search_query.pop();
+                                if (cl.search_query.items.len > 0) sendSearch(alloc, fd, if (cl.search_reverse) 1 else 0, cl.search_query.items) catch {};
                                 cl.drawAll() catch {};
                             }
                         },
@@ -2836,12 +2851,14 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                         0x7f, 0x08 => {
                             if (cl.search_query.items.len > 0) {
                                 _ = cl.search_query.pop();
+                                if (cl.search_query.items.len > 0) sendSearch(alloc, fd, if (cl.search_reverse) 1 else 0, cl.search_query.items) catch {};
                                 cl.drawAll() catch {};
                             }
                         },
                         else => {
                             if (byte >= 0x20 and byte < 0x7f) {
                                 cl.search_query.append(alloc, byte) catch {};
+                                sendSearch(alloc, fd, if (cl.search_reverse) 1 else 0, cl.search_query.items) catch {};
                                 cl.drawAll() catch {};
                             }
                         },

@@ -74,7 +74,22 @@ const Copy = struct {
     origin_a: Pos = .{ .line = 0, .col = 0 },
     origin_b: Pos = .{ .line = 0, .col = 0 },
     rect: bool = false,
+    drop_seen: u64 = 0, // history drops already applied to absolute line ids
 };
+fn histDrops(g: *vt.Grid) u64 {
+    if (g.history) |h| return h.total - h.len;
+    return 0;
+}
+fn syncCopyHistory(cp: *Copy, g: *vt.Grid) void {
+    const drops = histDrops(g);
+    if (drops <= cp.drop_seen) return;
+    const delta: usize = @intCast(drops - cp.drop_seen);
+    cp.drop_seen = drops;
+    cp.cursor.line -|= delta;
+    if (cp.anchor) |a| cp.anchor = .{ .line = a.line -| delta, .col = a.col };
+    cp.origin_a.line -|= delta;
+    cp.origin_b.line -|= delta;
+}
 const Session = struct {
     name: []u8,
     windows: std.ArrayList(*Window) = .empty,
@@ -527,11 +542,14 @@ pub const Server = struct {
 
     fn newPaneWithCwd(s: *Server, sess: *Session, win: *Window, cols: u16, rows: u16, cwd: ?[]const u8) !*Pane {
         const sp = try pty.spawnPane(s.alloc, s.shell, @max(cols, 1), @max(rows, 1), cwd, s.extra_env);
+        errdefer { pty.closeFd(sp.fd); pty.killPid(sp.pid, 9); }
         const id = s.next_pane;
         s.next_pane += 1;
         const grid = try vt.Grid.init(s.alloc, @max(cols, 1), @max(rows, 1));
+        errdefer grid.deinit();
         try grid.enableHistory(); // scrollback lives only in server-side grids
         const p = try s.alloc.create(Pane);
+        errdefer s.alloc.destroy(p);
         p.* = .{ .id = id, .pid = sp.pid, .fd = sp.fd, .grid = grid, .session = sess, .window = win };
         try s.panes.append(s.alloc, p);
         return p;
@@ -541,6 +559,9 @@ pub const Server = struct {
         const cwd = if (!pane.dead and pane.pid > 0) s.paneCwd(pane) else "";
         if (pane.fd >= 0) pty.closeFd(pane.fd);
         if (pane.pid > 0) pty.killPid(pane.pid, 9);
+        pane.fd = -1;
+        pane.pid = 0;
+        pane.dead = true;
         const sp = try pty.spawnPane(s.alloc, s.shell, @max(pane.rect.w, 1), @max(pane.rect.h, 1), if (cwd.len > 0) cwd else null, s.extra_env);
         pane.pid = sp.pid;
         pane.fd = sp.fd;
@@ -555,6 +576,7 @@ pub const Server = struct {
         pane.grid.deinit();
         pane.grid = try vt.Grid.init(s.alloc, @max(pane.rect.w, 1), @max(pane.rect.h, 1));
         try pane.grid.enableHistory();
+        if (pane.session.copy) |cp| { if (cp.pane == pane.id) pane.session.copy = null; }
     }
 
     fn newWindow(s: *Server, sess: *Session, cols: u16, rows: u16, cwd: ?[]const u8) !*Window {
@@ -606,7 +628,18 @@ pub const Server = struct {
             const pane = s.findPane(pl.id) orelse continue;
             pane.rect = pl.rect;
             if (pl.rect.w == 0 or pl.rect.h == 0) continue;
+            const oldw = pane.grid.cols;
+            const oldh = pane.grid.rows;
             pane.grid.resize(pl.rect.w, pl.rect.h) catch {};
+            if (oldw != pane.grid.cols or oldh != pane.grid.rows) {
+                if (sess.copy) |*cp| {
+                    if (cp.pane == pane.id) {
+                        // Reflow changes line ids/count; reset to safe live cursor (no wrong selection).
+                        const c0 = initialCopyCursor(pane.grid);
+                        cp.* = .{ .pane = pane.id, .offset = 0, .cursor = c0, .want_col = c0.col, .anchor = null, .drop_seen = histDrops(pane.grid) };
+                    }
+                }
+            }
             pane.grid.cx = @min(pane.grid.cx, @as(usize, pl.rect.w) - 1);
             pane.grid.cy = @min(pane.grid.cy, @as(usize, pl.rect.h) - 1);
             pty.setWinsize(pane.fd, pl.rect.w, pl.rect.h);
@@ -859,7 +892,7 @@ pub const Server = struct {
         const hlen: usize = if (g.history) |h| h.len else 0;
         if (sess.copy == null or sess.copy.?.pane != p.id) {
             const c0 = initialCopyCursor(g);
-            sess.copy = .{ .pane = p.id, .offset = 0, .cursor = c0, .want_col = c0.col, .anchor = null };
+            sess.copy = .{ .pane = p.id, .offset = 0, .cursor = c0, .want_col = c0.col, .anchor = null, .drop_seen = histDrops(g) };
         }
         if (sess.copy) |*cp| {
             const start = if (forward) cp.cursor else (cp.anchor orelse cp.cursor);
@@ -989,7 +1022,7 @@ pub const Server = struct {
                 if (s.activePane(sess)) |p| {
                     // cursor starts at the pane grid cursor; line ids are absolute
                     const c0 = initialCopyCursor(p.grid);
-                    sess.copy = .{ .pane = p.id, .offset = 0, .cursor = c0, .want_col = c0.col, .anchor = null };
+                    sess.copy = .{ .pane = p.id, .offset = 0, .cursor = c0, .want_col = c0.col, .anchor = null, .drop_seen = histDrops(p.grid) };
                     s.sendSnapshot(sess) catch {};
                 }
             },
@@ -1545,12 +1578,18 @@ pub const Server = struct {
             if (out.items.len > 0) pty.writeAllRaw(pane.fd, out.items) catch {};
             return;
         }
-        if (copy_on_select and ev.kind == protocol.MouseKind.release) {
+        if (ev.kind == protocol.MouseKind.release) {
             if (sess.copy) |cp| {
                 if (cp.pane == pane.id) {
                     if (cp.anchor) |anch| {
-                        if (!posEq(anch, cp.cursor)) {
+                        if (copy_on_select and !posEq(anch, cp.cursor)) {
                             s.yankCopy(sess);
+                            return;
+                        }
+                        // plain click: don't leave transient copy state behind
+                        if (cp.offset == 0 and posEq(anch, cp.cursor)) {
+                            sess.copy = null;
+                            try s.sendSnapshot(sess);
                             return;
                         }
                     }
@@ -1590,7 +1629,7 @@ pub const Server = struct {
                     }
                 }
                 if (sess.copy == null or sess.copy.?.pane != pane.id) {
-                    sess.copy = .{ .pane = pane.id, .offset = 0, .cursor = pos, .want_col = pos.col, .anchor = pos };
+                    sess.copy = .{ .pane = pane.id, .offset = 0, .cursor = pos, .want_col = pos.col, .anchor = pos, .drop_seen = histDrops(g) };
                 } else if (sess.copy) |*cp| {
                     cp.cursor = pos;
                     cp.anchor = pos;
@@ -1648,7 +1687,7 @@ pub const Server = struct {
                 const up = ev.kind == protocol.MouseKind.wheel_up;
                 if (sess.copy == null or sess.copy.?.pane != pane.id) {
                     const p0 = cellPos(g, 0, vp.row, vp.col);
-                    sess.copy = .{ .pane = pane.id, .offset = 0, .cursor = p0, .want_col = p0.col };
+                    sess.copy = .{ .pane = pane.id, .offset = 0, .cursor = p0, .want_col = p0.col, .drop_seen = histDrops(g) };
                 }
                 if (sess.copy) |*cp| {
                     const hlen: usize = if (g.history) |h| h.len else 0;
@@ -2782,9 +2821,12 @@ pub const Server = struct {
                         // While scrolled back, keep the viewport anchored: new lines
                         // push the offset up with them. At offset 0 live following.
                         if (p.session.copy) |*cp| {
-                            if (cp.pane == p.id and cp.offset > 0) {
-                                if (p.grid.history) |h| {
-                                    cp.offset = @min(cp.offset + @as(usize, @intCast(h.total - total_before)), h.len);
+                            if (cp.pane == p.id) {
+                                syncCopyHistory(cp, p.grid);
+                                if (cp.offset > 0) {
+                                    if (p.grid.history) |h| {
+                                        cp.offset = @min(cp.offset + @as(usize, @intCast(h.total - total_before)), h.len);
+                                    }
                                 }
                             }
                         }
@@ -3931,6 +3973,39 @@ test "integration: copy-mode selection yank sends clipboard and exits" {
     }
     try std.testing.expect(got_snap);
     try std.testing.expect(!got_clip);
+}
+
+test "copy cursor follows history ring drops" {
+    const a = std.testing.allocator;
+    const g = try vt.Grid.init(a, 4, 2);
+    defer g.deinit();
+    try g.enableHistory();
+    const line = [_]vt.Cell{ .{ .cp = 'x' }, .{ .cp = 'x' }, .{ .cp = 'x' }, .{ .cp = 'x' } };
+    if (g.history) |*h| {
+        var i: usize = 0;
+        while (i < vt.history_cap) : (i += 1) h.push(&line);
+    }
+    try std.testing.expectEqual(@as(u64, 0), histDrops(g));
+    var cp = Copy{
+        .pane = 1, .offset = 0,
+        .cursor = .{ .line = 100, .col = 2 },
+        .anchor = .{ .line = 50, .col = 1 },
+        .origin_a = .{ .line = 90, .col = 0 },
+        .origin_b = .{ .line = 110, .col = 0 },
+        .drop_seen = histDrops(g),
+    };
+    if (g.history) |*h| { h.push(&line); h.push(&line); h.push(&line); }
+    syncCopyHistory(&cp, g);
+    try std.testing.expectEqual(@as(usize, 97), cp.cursor.line);
+    try std.testing.expectEqual(@as(usize, 47), cp.anchor.?.line);
+    try std.testing.expectEqual(@as(usize, 87), cp.origin_a.line);
+    try std.testing.expectEqual(@as(usize, 107), cp.origin_b.line);
+    cp.cursor.line = 1;
+    cp.anchor = .{ .line = 0, .col = 0 };
+    if (g.history) |*h| { h.push(&line); h.push(&line); }
+    syncCopyHistory(&cp, g);
+    try std.testing.expectEqual(@as(usize, 0), cp.cursor.line);
+    try std.testing.expectEqual(@as(usize, 0), cp.anchor.?.line);
 }
 
 test "encodeMouse picks SGR, UTF-8 and X10 per tracked mode" {
