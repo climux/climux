@@ -677,14 +677,24 @@ pub const Server = struct {
                         const click_focus = off == 0 and cp.anchor != null and posEq(cp.anchor.?, cp.cursor);
                         if (!click_focus) {
                             const vp = viewportPos(g, cp.cursor, off);
-                            const rect = selectionRect(g, cp.anchor orelse cp.cursor, cp.cursor, off, cp.linewise);
+                            const a = cp.anchor orelse cp.cursor;
+                            const bpos = cp.cursor;
+                            const a_first = (a.line < bpos.line) or (a.line == bpos.line and a.col <= bpos.col);
+                            const s0 = if (a_first) a else bpos;
+                            const s1 = if (a_first) bpos else a;
+                            const linear = !cp.linewise and !cp.rect;
+                            const rect = selectionRect(g, s0, s1, off, cp.linewise);
+                            const top_id: usize = hlen - @min(off, hlen);
+                            const start_col = if (linear) (if (s0.line < top_id) 0 else @min(s0.col, g.cols - 1)) else rect.x0;
+                            const end_col = if (linear) (if (s1.line > top_id + g.rows - 1) (if (g.cols > 0) g.cols - 1 else 0) else @min(s1.col, g.cols - 1)) else rect.x1;
                             copy_view = .{
                                 .cursor_row = @intCast(vp.row),
                                 .cursor_col = @intCast(vp.col),
                                 .sel_row_start = @intCast(rect.y0),
                                 .sel_row_end = @intCast(rect.y1),
-                                .sel_col_start = @intCast(rect.x0),
-                                .sel_col_end = @intCast(rect.x1),
+                                .sel_col_start = @intCast(start_col),
+                                .sel_col_end = @intCast(end_col),
+                                .linear = linear and rect.y0 != rect.y1,
                             };
                         }
                     }

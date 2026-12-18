@@ -282,6 +282,7 @@ pub const CopyView = struct {
     sel_row_end: u16,
     sel_col_start: u16,
     sel_col_end: u16,
+    linear: bool = false, // true: char-wise (start col on first row, end col on last row)
 };
 
 pub const WindowFlags = struct {
@@ -342,6 +343,7 @@ pub fn snapshotPayloadInto(alloc: std.mem.Allocator, b: *std.ArrayList(u8), s: S
             try w16(b, alloc, cv.cursor_row); try w16(b, alloc, cv.cursor_col);
             try w16(b, alloc, cv.sel_row_start); try w16(b, alloc, cv.sel_row_end);
             try w16(b, alloc, cv.sel_col_start); try w16(b, alloc, cv.sel_col_end);
+            try b.append(alloc, @intFromBool(cv.linear));
         }
         try w16(b, alloc, @intCast(p.links.len));
         for (p.links) |lnk| { try w16(b, alloc, @intCast(lnk.len)); try b.appendSlice(alloc, lnk); }
@@ -424,6 +426,7 @@ pub fn parseSnapshot(alloc: std.mem.Allocator, p: []const u8) !Snapshot {
                 .cursor_row = try r.rd16(), .cursor_col = try r.rd16(),
                 .sel_row_start = try r.rd16(), .sel_row_end = try r.rd16(),
                 .sel_col_start = try r.rd16(), .sel_col_end = try r.rd16(),
+                .linear = if (r.i < r.p.len) ((try r.rd8()) != 0) else false,
             };
         }
         if (r.i + 2 <= r.p.len) {

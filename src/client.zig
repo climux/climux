@@ -348,8 +348,18 @@ fn drawPaneRows(out: *std.ArrayList(u8), alloc: std.mem.Allocator, p: PaneState,
         for (0..gw) |dx| {
             var cell = p.grid.cellAt(dx, dy);
             if (p.copy_view) |sv| {
-                if (dy >= sv.sel_row_start and dy <= sv.sel_row_end and dx >= sv.sel_col_start and dx <= sv.sel_col_end) {
-                    cell.attrs |= vt.attr_reverse;
+                if (dy >= sv.sel_row_start and dy <= sv.sel_row_end) {
+                    const in_sel = if (!sv.linear)
+                        (dx >= sv.sel_col_start and dx <= sv.sel_col_end)
+                    else if (sv.sel_row_start == sv.sel_row_end)
+                        (dx >= sv.sel_col_start and dx <= sv.sel_col_end)
+                    else if (dy == sv.sel_row_start)
+                        (dx >= sv.sel_col_start)
+                    else if (dy == sv.sel_row_end)
+                        (dx <= sv.sel_col_end)
+                    else
+                        true;
+                    if (in_sel) cell.attrs |= vt.attr_reverse;
                 }
             }
             if (cell.link != last_link) {
@@ -2264,6 +2274,11 @@ const Client = struct {
         }
         self.search_active = snap.search_active;
         self.search_matches = snap.search_matches;
+        var in_copy = false;
+        for (self.panes.items) |p| {
+            if (p.copy_view != null or p.copy_offset > 0) { in_copy = true; break; }
+        }
+        self.copy_mode = in_copy;
         self.got_snapshot = true;
         try self.drawAll();
     }
