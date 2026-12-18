@@ -1689,6 +1689,7 @@ const Client = struct {
         return (near_x and in_y) or (near_y and in_x);
     }
     fn drawAll(self: *Client) !void {
+        if (self.draw_buf.capacity > 4 * 1024 * 1024) self.draw_buf.shrinkAndFree(self.alloc, 256 * 1024);
         self.draw_buf.clearRetainingCapacity();
         var out = self.draw_buf;
         defer self.draw_buf = out;
@@ -2437,6 +2438,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
         cl.command_query.deinit(alloc);
         cl.last_command.deinit(alloc);
         cl.paste_buf.deinit(alloc);
+        cl.draw_buf.deinit(alloc);
     }
     var inbuf = std.ArrayList(u8).empty;
     defer inbuf.deinit(alloc);

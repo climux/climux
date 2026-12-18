@@ -797,6 +797,9 @@ pub const Server = struct {
         for (s.clients.items) |cl| {
             if (attachedTo(cl, sess)) s.sendFrame(cl.fd, .snapshot, s.snap_scratch.items);
         }
+        if (s.snap_scratch.capacity > 4 * 1024 * 1024) s.snap_scratch.shrinkAndFree(s.alloc, @max(s.snap_scratch.items.len, 256 * 1024));
+        if (s.view_scratch.capacity > 4 * 1024 * 1024) s.view_scratch.shrinkAndFree(s.alloc, @max(s.view_scratch.items.len, 256 * 1024));
+        if (s.resp_scratch.capacity > 1024 * 1024) s.resp_scratch.shrinkAndFree(s.alloc, @max(s.resp_scratch.items.len, 64 * 1024));
     }
 
     /// Destroy a pane (optionally killing child), cascade window/session close.
@@ -1315,6 +1318,7 @@ pub const Server = struct {
             },
             .kill_window => {
                 var ids = std.ArrayList(u32).empty;
+                defer ids.deinit(s.alloc);
                 layout.collectIds(win.tree, &ids, s.alloc) catch {};
                 // detach window first so cascade doesn't relayout a dying session repeatedly
                 for (sess.windows.items, 0..) |w, i| {
@@ -1394,6 +1398,7 @@ pub const Server = struct {
             },
             .respawn_window => {
                 var ids = std.ArrayList(u32).empty;
+                defer ids.deinit(s.alloc);
                 layout.collectIds(win.tree, &ids, s.alloc) catch return;
                 for (ids.items) |id| {
                     if (s.findPane(id)) |p| s.respawnPane(p) catch continue;
@@ -1427,12 +1432,14 @@ pub const Server = struct {
             .break_pane => {
                 const active = s.activePane(sess) orelse return;
                 var ids = std.ArrayList(u32).empty;
+                defer ids.deinit(s.alloc);
                 layout.collectIds(win.tree, &ids, s.alloc) catch return;
                 if (ids.items.len <= 1) return;
                 const replacement = layout.removeLeaf(s.alloc, win.tree, active.id) orelse return;
                 win.tree = replacement;
                 win.zoomed = false;
                 var ids2 = std.ArrayList(u32).empty;
+                defer ids2.deinit(s.alloc);
                 layout.collectIds(win.tree, &ids2, s.alloc) catch {};
                 if (ids2.items.len > 0) win.active_pane = ids2.items[0];
                 const w = s.alloc.create(Window) catch return;
@@ -1446,6 +1453,7 @@ pub const Server = struct {
             },
             .layout_tiled => {
                 var ids = std.ArrayList(u32).empty;
+                defer ids.deinit(s.alloc);
                 layout.collectIds(win.tree, &ids, s.alloc) catch return;
                 if (ids.items.len <= 1) return;
                 win.zoomed = false;
@@ -1455,6 +1463,7 @@ pub const Server = struct {
             },
             .layout_even_h, .layout_even_v, .layout_main_h, .layout_main_v => {
                 var ids = std.ArrayList(u32).empty;
+                defer ids.deinit(s.alloc);
                 layout.collectIds(win.tree, &ids, s.alloc) catch return;
                 if (ids.items.len <= 1) return;
                 const preset: layout.Preset = switch (act) {
@@ -1470,6 +1479,7 @@ pub const Server = struct {
             },
             .layout_next => {
                 var ids = std.ArrayList(u32).empty;
+                defer ids.deinit(s.alloc);
                 layout.collectIds(win.tree, &ids, s.alloc) catch return;
                 if (ids.items.len <= 1) return;
                 win.zoomed = false;
@@ -1481,6 +1491,7 @@ pub const Server = struct {
             },
             .swap_pane_up, .swap_pane_down => {
                 var ids = std.ArrayList(u32).empty;
+                defer ids.deinit(s.alloc);
                 layout.collectIds(win.tree, &ids, s.alloc) catch return;
                 if (ids.items.len <= 1) return;
                 var ai: usize = 0;
@@ -1499,6 +1510,7 @@ pub const Server = struct {
             },
             .rotate_panes => {
                 var ids = std.ArrayList(u32).empty;
+                defer ids.deinit(s.alloc);
                 layout.collectIds(win.tree, &ids, s.alloc) catch return;
                 if (ids.items.len <= 1) return;
                 const first = ids.items[0];
@@ -1940,6 +1952,7 @@ pub const Server = struct {
                         } else {
                             const win = t.win orelse { s.sendText(cl.fd, .err, "no such window"); cl.close_after = true; return; };
                             var ids = std.ArrayList(u32).empty;
+                            defer ids.deinit(s.alloc);
                             layout.collectIds(win.tree, &ids, s.alloc) catch {};
                             for (t.sess.windows.items, 0..) |w, i| { if (w == win) {
                                 const last = t.sess.windows.items.len - 1;
@@ -2206,6 +2219,7 @@ pub const Server = struct {
                             const layout_name = adir[1..];
                             const win2 = activeWindow(t.sess) orelse { s.sendText(cl.fd, .err, "no window"); cl.close_after = true; return; };
                             var ids = std.ArrayList(u32).empty;
+                            defer ids.deinit(s.alloc);
                             layout.collectIds(win2.tree, &ids, s.alloc) catch {};
                             if (ids.items.len > 0) {
                                 if (layout.presetFromName(layout_name)) |preset| {
@@ -2294,12 +2308,14 @@ pub const Server = struct {
                             const dst_win = dst.win orelse activeWindow(dst.sess) orelse { s.sendText(cl.fd, .err, "no target window"); cl.close_after = true; return; };
                             if (src_pane.window == dst_win) { s.sendText(cl.fd, .err, "pane already in window"); cl.close_after = true; return; }
                             var ids = std.ArrayList(u32).empty;
+                            defer ids.deinit(s.alloc);
                             layout.collectIds(src_win.tree, &ids, s.alloc) catch { s.sendText(cl.fd, .err, "join failed"); cl.close_after = true; return; };
                             if (ids.items.len <= 1) { s.sendText(cl.fd, .err, "can't join only pane; use window move"); cl.close_after = true; return; }
                             const replacement = layout.removeLeaf(s.alloc, src_win.tree, src_pane.id) orelse { s.sendText(cl.fd, .err, "join failed"); cl.close_after = true; return; };
                             src_win.tree = replacement;
                             src_win.zoomed = false;
                             var ids2 = std.ArrayList(u32).empty;
+                            defer ids2.deinit(s.alloc);
                             layout.collectIds(src_win.tree, &ids2, s.alloc) catch {};
                             if (ids2.items.len > 0) {
                                 if (src_win.active_pane == src_pane.id) src_win.active_pane = ids2.items[0];
@@ -2308,6 +2324,7 @@ pub const Server = struct {
                             const inserted = layout.splitLeaf(dst_win.tree, dst_active, true, src_pane.id, false, s.alloc) catch false;
                             if (!inserted) {
                                 var dids = std.ArrayList(u32).empty;
+                                defer dids.deinit(s.alloc);
                                 layout.collectIds(dst_win.tree, &dids, s.alloc) catch {};
                                 dids.append(s.alloc, src_pane.id) catch { s.sendText(cl.fd, .err, "join failed"); cl.close_after = true; return; };
                                 dst_win.tree = layout.buildEvenH(s.alloc, dids.items) catch { s.sendText(cl.fd, .err, "join failed"); cl.close_after = true; return; };
@@ -2478,17 +2495,20 @@ pub const Server = struct {
                             const dst_win = dst.win orelse activeWindow(dst.sess) orelse return;
                             if (src_pane.window == dst_win) return;
                             var ids = std.ArrayList(u32).empty;
+                            defer ids.deinit(s.alloc);
                             layout.collectIds(src_win.tree, &ids, s.alloc) catch return;
                             if (ids.items.len <= 1) return;
                             const replacement = layout.removeLeaf(s.alloc, src_win.tree, src_pane.id) orelse return;
                             src_win.tree = replacement;
                             src_win.zoomed = false;
                             var ids2 = std.ArrayList(u32).empty;
+                            defer ids2.deinit(s.alloc);
                             layout.collectIds(src_win.tree, &ids2, s.alloc) catch {};
                             if (ids2.items.len > 0 and src_win.active_pane == src_pane.id) src_win.active_pane = ids2.items[0];
                             const inserted = layout.splitLeaf(dst_win.tree, dst_win.active_pane, true, src_pane.id, false, s.alloc) catch false;
                             if (!inserted) {
                                 var dids = std.ArrayList(u32).empty;
+                                defer dids.deinit(s.alloc);
                                 layout.collectIds(dst_win.tree, &dids, s.alloc) catch return;
                                 dids.append(s.alloc, src_pane.id) catch return;
                                 dst_win.tree = layout.buildEvenH(s.alloc, dids.items) catch return;
@@ -2600,6 +2620,7 @@ pub const Server = struct {
                             const layout_name = payload[1..];
                             const win2 = activeWindow(sess) orelse return;
                             var ids = std.ArrayList(u32).empty;
+                            defer ids.deinit(s.alloc);
                             layout.collectIds(win2.tree, &ids, s.alloc) catch return;
                             if (ids.items.len > 0) {
                                 if (layout.presetFromName(layout_name)) |preset| {
@@ -2691,12 +2712,15 @@ pub const Server = struct {
         }
         s.saveState();
         pty.closeFd(cl.fd);
+        if (cl.session_name) |name| s.alloc.free(name);
+        cl.buf.deinit(s.alloc);
         for (s.clients.items, 0..) |c2, i| {
             if (c2 == cl) {
                 _ = s.clients.swapRemove(i);
                 break;
             }
         }
+        s.alloc.destroy(cl);
     }
 
     fn paneCwd(s: *Server, pane: *Pane) []const u8 {
@@ -2861,6 +2885,7 @@ pub const Server = struct {
                 win.tree = tree;
                 // ensure active pane exists
                 var ids = std.ArrayList(u32).empty;
+                defer ids.deinit(s.alloc);
                 layout.collectIds(win.tree, &ids, s.alloc) catch {};
                 var active_ok = false;
                 for (ids.items) |id| {
@@ -2931,8 +2956,15 @@ pub const Server = struct {
         s.restoreState();
 
         var pollfds = std.ArrayList(std.posix.pollfd).empty;
+        defer pollfds.deinit(s.alloc);
         var kinds = std.ArrayList(u8).empty; // 0 signal pipe,1 listener,2 client,3 pane
+        defer kinds.deinit(s.alloc);
         var refs = std.ArrayList(i32).empty; // fd or pane index encoded as fd
+        defer refs.deinit(s.alloc);
+        var pane_fds = std.ArrayList(i32).empty;
+        defer pane_fds.deinit(s.alloc);
+        var revs = std.ArrayList(i16).empty;
+        defer revs.deinit(s.alloc);
         var readbuf: [65536]u8 = undefined;
 
         while (!s.exit) {
@@ -2948,7 +2980,7 @@ pub const Server = struct {
                 try kinds.append(s.alloc, 2); try refs.append(s.alloc, cl.fd);
             }
             // snapshot pane list (fds) since handlers mutate
-            var pane_fds = std.ArrayList(i32).empty;
+            pane_fds.clearRetainingCapacity();
             for (s.panes.items) |p| if (p.fd >= 0) try pane_fds.append(s.alloc, p.fd);
             for (pane_fds.items) |fd| {
                 try pollfds.append(s.alloc, .{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 });
@@ -2959,14 +2991,14 @@ pub const Server = struct {
             _ = nready;
             // walk a copy of kinds/refs
             const ks = try s.alloc.dupe(u8, kinds.items);
+            defer s.alloc.free(ks);
             const rs = try s.alloc.dupe(i32, refs.items);
-            const revs = try s.alloc.dupe(i16, blk: {
-                var tmp = std.ArrayList(i16).empty;
-                for (pollfds.items) |pf| try tmp.append(s.alloc, pf.revents);
-                break :blk tmp.items;
-            });
+            defer s.alloc.free(rs);
+            revs.clearRetainingCapacity();
+            try revs.ensureTotalCapacity(s.alloc, pollfds.items.len);
+            for (pollfds.items) |pf| revs.appendAssumeCapacity(pf.revents);
             for (ks, 0..) |kind, i| {
-                if (revs[i] == 0) continue;
+                if (revs.items[i] == 0) continue;
                 switch (kind) {
                     0 => {
                         // drain the self-pipe; reap() loops waitpid itself
@@ -2976,17 +3008,17 @@ pub const Server = struct {
                     },
                     1 => {
                         if (pty.acceptUnix(listener)) |fd| {
-                            const cl = s.alloc.create(Client) catch continue;
+                            const cl = s.alloc.create(Client) catch { pty.closeFd(fd); continue; };
                             cl.* = .{ .fd = fd };
-                            s.clients.append(s.alloc, cl) catch {};
+                            s.clients.append(s.alloc, cl) catch { pty.closeFd(fd); s.alloc.destroy(cl); };
                         } else |_| {}
                     },
                     2 => {
                         const fd = rs[i];
                         const cl = s.findClientByFd(fd) orelse continue;
-                        if (revs[i] & std.posix.POLL.ERR != 0 or revs[i] & std.posix.POLL.HUP != 0) {
+                        if (revs.items[i] & std.posix.POLL.ERR != 0 or revs.items[i] & std.posix.POLL.HUP != 0) {
                             // still try a read below if IN set; else drop
-                            if (revs[i] & std.posix.POLL.IN == 0) { s.dropClient(cl); continue; }
+                            if (revs.items[i] & std.posix.POLL.IN == 0) { s.dropClient(cl); continue; }
                         }
                         const nr = pty.readFd(fd, &readbuf) catch { s.dropClient(cl); continue; };
                         if (nr == 0) { s.dropClient(cl); continue; }

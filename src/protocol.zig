@@ -191,6 +191,7 @@ pub fn parseFrame(buf: []const u8) !?Parsed {
 
 pub fn helloPayload(alloc: std.mem.Allocator, h: Hello) ![]u8 {
     var b = std.ArrayList(u8).empty;
+    errdefer b.deinit(alloc);
     try b.append(alloc, version);
     try b.append(alloc, @intFromEnum(h.mode));
     try b.append(alloc, @intFromEnum(h.cmd));

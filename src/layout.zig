@@ -282,11 +282,9 @@ pub fn neighbor(placed: []const Placed, cur_id: u32, dir: u8) ?u32 {
 }
 
 test "2x2 tiling: no overlap, borders accounted" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
+    const a = std.testing.allocator;
     const root = try Node.leaf(a, 1);
-    defer a.destroy(root);
+    defer freeTree(a, root);
     try std.testing.expect(try splitLeaf(root, 1, true, 2, false, a));
     try std.testing.expect(try splitLeaf(root, 2, false, 3, false, a));
     try std.testing.expect(try splitLeaf(root, 3, true, 4, false, a));
@@ -321,11 +319,9 @@ test "2x2 tiling: no overlap, borders accounted" {
 }
 
 test "removeLeaf replaces with sibling; neighbor focus" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
+    const a = std.testing.allocator;
     const root = try Node.leaf(a, 1);
-    defer a.destroy(root);
+    defer freeTree(a, root);
     _ = try splitLeaf(root, 1, true, 2, false, a);
     _ = try splitLeaf(root, 2, false, 3, false, a);
     const r = removeLeaf(a, root, 3);
@@ -347,10 +343,9 @@ test "removeLeaf replaces with sibling; neighbor focus" {
 }
 
 test "compute ratio 500 matches even split" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
+    const a = std.testing.allocator;
     const root = try Node.leaf(a, 1);
+    defer freeTree(a, root);
     _ = try splitLeaf(root, 1, true, 2, false, a);
     var placed = std.ArrayList(Placed).empty;
     defer placed.deinit(a);
@@ -361,10 +356,9 @@ test "compute ratio 500 matches even split" {
 }
 
 test "compute ratio 250/750 on 41-wide vertical split" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
+    const a = std.testing.allocator;
     const root = try Node.leaf(a, 1);
+    defer freeTree(a, root);
     _ = try splitLeaf(root, 1, true, 2, false, a);
     var placed = std.ArrayList(Placed).empty;
     defer placed.deinit(a);
@@ -381,11 +375,10 @@ test "compute ratio 250/750 on 41-wide vertical split" {
 }
 
 test "grow direction table on simple splits" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
+    const a = std.testing.allocator;
     // vertical [1 | 2]: right grows the left pane, left grows the right pane
     const v = try Node.leaf(a, 1);
+    defer freeTree(a, v);
     _ = try splitLeaf(v, 1, true, 2, false, a);
     try std.testing.expect(grow(v, 1, 3, 50));
     try std.testing.expectEqual(@as(u16, 550), v.kind.split.ratio);
@@ -396,6 +389,7 @@ test "grow direction table on simple splits" {
     try std.testing.expect(!grow(v, 1, 1, 50)); // down needs a horizontal split
     // horizontal [3 / 4]: down grows the top pane, up grows the bottom pane
     const h = try Node.leaf(a, 3);
+    defer freeTree(a, h);
     _ = try splitLeaf(h, 3, false, 4, false, a);
     try std.testing.expect(grow(h, 3, 1, 50));
     try std.testing.expectEqual(@as(u16, 550), h.kind.split.ratio);
@@ -406,11 +400,10 @@ test "grow direction table on simple splits" {
 }
 
 test "grow picks deepest matching split in nested tree" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
+    const a = std.testing.allocator;
     // root vertical [A=1 | B horizontal [C=2 / D=3]]
     const root = try Node.leaf(a, 1);
+    defer freeTree(a, root);
     _ = try splitLeaf(root, 1, true, 2, false, a);
     _ = try splitLeaf(root, 2, false, 3, false, a);
     try std.testing.expect(grow(root, 2, 1, 50)); // down -> inner B split
@@ -422,10 +415,9 @@ test "grow picks deepest matching split in nested tree" {
 }
 
 test "grow clamps at 100/900" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
+    const a = std.testing.allocator;
     const root = try Node.leaf(a, 1);
+    defer freeTree(a, root);
     _ = try splitLeaf(root, 1, true, 2, false, a);
     while (grow(root, 1, 3, 50)) {}
     try std.testing.expectEqual(@as(u16, 900), root.kind.split.ratio);
@@ -436,10 +428,9 @@ test "grow clamps at 100/900" {
 }
 
 test "compute ratio 900 on 1000-wide rect does not overflow" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
+    const a = std.testing.allocator;
     const root = try Node.leaf(a, 1);
+    defer freeTree(a, root);
     _ = try splitLeaf(root, 1, true, 2, false, a);
     root.kind.split.ratio = 900;
     var placed = std.ArrayList(Placed).empty;
@@ -669,11 +660,10 @@ pub fn decode(bytes: []const u8, alloc: std.mem.Allocator) !*Node {
 
 
 test "encode/decode round-trips nested split tree with ratio" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
+    const a = std.testing.allocator;
 
     const root = try Node.leaf(a, 1);
+    defer freeTree(a, root);
     try std.testing.expect(try splitLeaf(root, 1, true, 2, false, a)); // vertical, default ratio 500
     try std.testing.expect(try splitLeaf(root, 2, false, 3, false, a));
     // tweak ratios to prove they are preserved

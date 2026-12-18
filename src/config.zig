@@ -429,7 +429,9 @@ pub fn parseOutput(out: []const u8) Config {
         {
             // env lines handled by parseOutputAlloc; others are alloc-free.
             if (!(std.mem.startsWith(u8, line, "set-environment ") or std.mem.startsWith(u8, line, "setenv "))) {
-                applyCommandLine(&cfg, std.heap.page_allocator, line);
+                var buf: [4096]u8 = undefined;
+                var fba = std.heap.FixedBufferAllocator.init(&buf);
+                applyCommandLine(&cfg, fba.allocator(), line);
             }
             continue;
         }
