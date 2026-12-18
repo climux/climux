@@ -1492,7 +1492,8 @@ test "resolveMenuItem maps detach and actions" {
 const Client = struct {
     alloc: std.mem.Allocator,
     panes: std.ArrayList(PaneState) = .empty,
-    name: []u8 = undefined,
+    draw_buf: std.ArrayList(u8) = .empty,
+    name: []u8 = &.{},
     cwd: []u8 = &.{},
     cols: u16 = 0,
     rows: u16 = 0, // effective (excl. status row)
@@ -1688,8 +1689,9 @@ const Client = struct {
         return (near_x and in_y) or (near_y and in_x);
     }
     fn drawAll(self: *Client) !void {
-        var out = std.ArrayList(u8).empty;
-        defer out.deinit(self.alloc);
+        self.draw_buf.clearRetainingCapacity();
+        var out = self.draw_buf;
+        defer self.draw_buf = out;
         const yoff: u16 = if (self.status_top) 1 else 0;
         try out.appendSlice(self.alloc, "\x1b[?25l\x1b[2J\x1b[H\x1b[0m");
         for (self.panes.items) |p| try drawPaneRows(&out, self.alloc, p, yoff);
@@ -2228,10 +2230,24 @@ const Client = struct {
         if (std.fmt.bufPrint(&tbuf, "\x1b]2;{s}:{s} - climux\x07", .{ self.name, wname_t })) |tseq| {
             pty.writeAllRaw(1, tseq) catch {};
         } else |_| {}
-        for (self.panes.items) |p| { if (p.title.len > 0) self.alloc.free(p.title); p.grid.deinit(); }
-        self.panes.clearRetainingCapacity();
+        var old_panes = self.panes;
+        self.panes = .empty;
+        errdefer {
+            for (self.panes.items) |p| { if (p.title.len > 0) self.alloc.free(p.title); p.grid.deinit(); }
+            self.panes.deinit(self.alloc);
+            self.panes = old_panes;
+        }
         for (snap.panes) |sp| {
-            const g = try vt.Grid.init(self.alloc, @max(sp.grid_cols, 1), @max(sp.grid_rows, 1));
+            var reused: ?PaneState = null;
+            for (old_panes.items, 0..) |*op, oi| {
+                if (op.id == sp.id and op.grid.cols == @max(sp.grid_cols, 1) and op.grid.rows == @max(sp.grid_rows, 1)) {
+                    reused = op.*;
+                    _ = old_panes.swapRemove(oi);
+                    break;
+                }
+            }
+            const g = if (reused) |rp| rp.grid else try vt.Grid.init(self.alloc, @max(sp.grid_cols, 1), @max(sp.grid_rows, 1));
+            errdefer if (reused == null) g.deinit();
             if (sp.cells.len == g.cells.len) @memcpy(g.cells, sp.cells);
             g.cx = sp.curx;
             g.cy = sp.cury;
@@ -2247,19 +2263,38 @@ const Client = struct {
             g.alt = sp.alt;
             g.pending_wrap = sp.pending_wrap;
             if (sp.saved_main) |sm| {
-                const copy = try self.alloc.alloc(vt.Cell, sm.len);
-                @memcpy(copy, sm);
-                g.saved_main = copy;
+                if (g.saved_main) |old_sm| {
+                    if (old_sm.len == sm.len) {
+                        @memcpy(old_sm, sm);
+                    } else {
+                        self.alloc.free(old_sm);
+                        const copy = try self.alloc.alloc(vt.Cell, sm.len);
+                        @memcpy(copy, sm);
+                        g.saved_main = copy;
+                    }
+                } else {
+                    const copy = try self.alloc.alloc(vt.Cell, sm.len);
+                    @memcpy(copy, sm);
+                    g.saved_main = copy;
+                }
+            } else if (g.saved_main) |sm| {
+                self.alloc.free(sm);
+                g.saved_main = null;
             }
+            for (g.links.items) |lnk| self.alloc.free(lnk);
+            g.links.clearRetainingCapacity();
             for (sp.links) |lnk| {
                 const dup = try self.alloc.dupe(u8, lnk);
                 errdefer self.alloc.free(dup);
                 try g.links.append(self.alloc, dup);
             }
+            if (reused) |rp| { if (rp.title.len > 0) self.alloc.free(rp.title); }
             const tdup = try self.alloc.dupe(u8, sp.title);
             errdefer self.alloc.free(tdup);
             try self.panes.append(self.alloc, .{ .id = sp.id, .x = sp.x, .y = sp.y, .w = sp.w, .h = sp.h, .active = sp.active, .grid = g, .copy_offset = sp.copy_offset, .copy_view = sp.copy_view, .mouse_mode = sp.mouse_mode, .bracketed_paste = sp.bracketed_paste, .title = tdup, .border_style = sp.border_style, .dead = sp.dead });
         }
+        for (old_panes.items) |p| { if (p.title.len > 0) self.alloc.free(p.title); p.grid.deinit(); }
+        old_panes.deinit(self.alloc);
         // Any-motion reporting on the outer terminal only while some pane app
         // asked for it (1003 floods the socket otherwise).
         var want_motion = false;
