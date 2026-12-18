@@ -69,6 +69,17 @@ pub fn collectIds(node: *Node, out: *std.ArrayList(u32), alloc: std.mem.Allocato
     }
 }
 
+pub fn freeTree(alloc: std.mem.Allocator, node: *Node) void {
+    switch (node.kind) {
+        .leaf => {},
+        .split => |s| {
+            freeTree(alloc, s.left);
+            freeTree(alloc, s.right);
+        },
+    }
+    alloc.destroy(node);
+}
+
 /// Split leaf `target` in place. Returns false if not found.
 pub fn splitLeaf(node: *Node, target: u32, vertical: bool, new_id: u32, before: bool, alloc: std.mem.Allocator) !bool {
     return splitLeafRatio(node, target, vertical, new_id, before, 500, alloc);
@@ -93,8 +104,9 @@ pub fn splitLeafRatio(node: *Node, target: u32, vertical: bool, new_id: u32, bef
 
 /// Remove leaf `target`; returns replacement subtree (sibling) or null if
 /// this node itself was the leaf. Caller replaces child pointer.
-pub fn removeLeaf(node: *Node, target: u32, scratch: *Node) ?*Node {
-    _ = scratch;
+/// Note: removed nodes are not freed here (caller owns lifetime in simple cases).
+pub fn removeLeaf(alloc: std.mem.Allocator, node: *Node, target: u32) ?*Node {
+    _ = alloc;
     return removeInner(node, target);
 }
 fn removeInner(node: *Node, target: u32) ?*Node {
@@ -299,8 +311,7 @@ test "removeLeaf replaces with sibling; neighbor focus" {
     defer a.destroy(root);
     _ = try splitLeaf(root, 1, true, 2, false, a);
     _ = try splitLeaf(root, 2, false, 3, false, a);
-    var scratch: Node = undefined;
-    const r = removeLeaf(root, 3, &scratch);
+    const r = removeLeaf(a, root, 3);
     try std.testing.expect(r != null);
     // root unchanged kind split vert; ids now 1,2
     var ids = std.ArrayList(u32).empty;
@@ -639,16 +650,6 @@ pub fn decode(bytes: []const u8, alloc: std.mem.Allocator) !*Node {
     return n;
 }
 
-pub fn freeTree(alloc: std.mem.Allocator, node: *Node) void {
-    switch (node.kind) {
-        .leaf => alloc.destroy(node),
-        .split => |s| {
-            freeTree(alloc, s.left);
-            freeTree(alloc, s.right);
-            alloc.destroy(node);
-        },
-    }
-}
 
 test "encode/decode round-trips nested split tree with ratio" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);

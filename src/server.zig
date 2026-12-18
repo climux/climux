@@ -801,12 +801,11 @@ pub const Server = struct {
         s.alloc.destroy(pane);
         win.zoomed = false;
         if (win.last_pane == dead_id) win.last_pane = 0;
-        var scratch: layout.Node = undefined;
         if (win.tree.kind == .leaf and win.tree.kind.leaf == dead_id) {
             removeWindowWithPanesGone(s, sess, win);
             return;
         }
-        if (layout.removeLeaf(win.tree, dead_id, &scratch)) |repl| {
+        if (layout.removeLeaf(s.alloc, win.tree, dead_id)) |repl| {
             if (repl != win.tree) win.tree = repl;
         }
         var ids = std.ArrayList(u32).empty;
@@ -839,6 +838,7 @@ pub const Server = struct {
             }
         }
         if (win.name.len > 0) s.alloc.free(win.name);
+        layout.freeTree(s.alloc, win.tree);
         s.alloc.destroy(win);
         if (sess.copy) |cp| {
             if (s.findPane(cp.pane) == null) sess.copy = null;
@@ -861,6 +861,7 @@ pub const Server = struct {
         }
         for (sess.windows.items) |w| {
             if (w.name.len > 0) s.alloc.free(w.name);
+            layout.freeTree(s.alloc, w.tree);
             s.alloc.destroy(w);
         }
         if (sess.paste_buf) |b| s.alloc.free(b);
@@ -896,6 +897,7 @@ pub const Server = struct {
         }
         for (sess.windows.items) |w| {
             if (w.name.len > 0) s.alloc.free(w.name);
+            layout.freeTree(s.alloc, w.tree);
             s.alloc.destroy(w);
         }
         for (s.sessions.items, 0..) |ss, idx| {
@@ -1405,7 +1407,7 @@ pub const Server = struct {
                 var ids = std.ArrayList(u32).empty;
                 layout.collectIds(win.tree, &ids, s.alloc) catch return;
                 if (ids.items.len <= 1) return;
-                const replacement = layout.removeLeaf(win.tree, active.id, win.tree) orelse return;
+                const replacement = layout.removeLeaf(s.alloc, win.tree, active.id) orelse return;
                 win.tree = replacement;
                 win.zoomed = false;
                 var ids2 = std.ArrayList(u32).empty;
@@ -2272,7 +2274,7 @@ pub const Server = struct {
                             var ids = std.ArrayList(u32).empty;
                             layout.collectIds(src_win.tree, &ids, s.alloc) catch { s.sendText(cl.fd, .err, "join failed"); cl.close_after = true; return; };
                             if (ids.items.len <= 1) { s.sendText(cl.fd, .err, "can't join only pane; use window move"); cl.close_after = true; return; }
-                            const replacement = layout.removeLeaf(src_win.tree, src_pane.id, src_win.tree) orelse { s.sendText(cl.fd, .err, "join failed"); cl.close_after = true; return; };
+                            const replacement = layout.removeLeaf(s.alloc, src_win.tree, src_pane.id) orelse { s.sendText(cl.fd, .err, "join failed"); cl.close_after = true; return; };
                             src_win.tree = replacement;
                             src_win.zoomed = false;
                             var ids2 = std.ArrayList(u32).empty;
@@ -2456,7 +2458,7 @@ pub const Server = struct {
                             var ids = std.ArrayList(u32).empty;
                             layout.collectIds(src_win.tree, &ids, s.alloc) catch return;
                             if (ids.items.len <= 1) return;
-                            const replacement = layout.removeLeaf(src_win.tree, src_pane.id, src_win.tree) orelse return;
+                            const replacement = layout.removeLeaf(s.alloc, src_win.tree, src_pane.id) orelse return;
                             src_win.tree = replacement;
                             src_win.zoomed = false;
                             var ids2 = std.ArrayList(u32).empty;
