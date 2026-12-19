@@ -1596,7 +1596,8 @@ pub const Grid = struct {
                         ']' => { g.state = .osc; g.osc_len = 0; },
                         'P', 'X', '^', '_' => { g.state = .dcs; g.dcs_len = 0; },
                         '(', ')' => { g.charset_target = if (b == '(') 0 else 1; g.state = .esc_charset; },
-                        '*', '+', '-', '.', '/', '#' => g.state = .esc_skip,
+                        '*', '+', '-', '.', '/' => g.state = .esc_skip,
+                        '#' => g.state = .hash_skip,
                         'c' => { g.resetAll(); g.state = .ground; },
                         'D' => { g.row_wrap[g.cy] = false; g.linefeed(); g.state = .ground; },
                         'E' => { g.row_wrap[g.cy] = false; g.cx = 0; g.linefeed(); g.state = .ground; },
@@ -1614,7 +1615,15 @@ pub const Grid = struct {
                     g.state = .ground;
                 },
                 .esc_skip => g.state = .ground,
-                .hash_skip => g.state = .ground,
+                .hash_skip => {
+                    if (b == '8') { // DECALN
+                        for (g.cells) |*cell| cell.* = .{ .cp = 'E', .fg = g.cur_fg, .bg = g.cur_bg, .ul = g.cur_ul, .attrs = g.cur_attrs };
+                        @memset(g.row_wrap, false);
+                        g.scroll_top = 0; g.scroll_bottom = g.rows - 1;
+                        g.cx = 0; g.cy = 0; g.pending_wrap = false;
+                    }
+                    g.state = .ground;
+                },
                 .osc => {
                     if (b == 0x07) {
                         g.oscReply(resp, alloc) catch {};
@@ -3150,3 +3159,62 @@ test "alt resize keeps history unchanged" {
     try g.feed("\x1b[?1049l", &resp);
     try std.testing.expectEqual(before, g.history.?.len);
 }
+
+test "DECALN fills screen with E and resets margins" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 4, 2);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("hi", &resp);
+    try g.feed("\x1b[2;2r", &resp);
+    try g.feed("\x1b#8", &resp);
+    var b: [8]u8 = undefined;
+    try std.testing.expectEqualStrings("EEEE", trimmed(g, 0, &b));
+    try std.testing.expectEqualStrings("EEEE", trimmed(g, 1, &b));
+    try std.testing.expectEqual(@as(usize, 0), g.scroll_top);
+    try std.testing.expectEqual(@as(usize, 1), g.scroll_bottom);
+    try std.testing.expectEqual(@as(usize, 0), g.cx);
+    try std.testing.expectEqual(@as(usize, 0), g.cy);
+}
+
+
+test "DECSCUSR set and DECRQSS query" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 4, 2);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("\x1b[2 q", &resp);
+    try std.testing.expectEqual(@as(u8, 2), g.cursor_style);
+    resp.clearRetainingCapacity();
+    try g.feed("\x1bP$q q\x1b\\", &resp);
+    try std.testing.expect(std.mem.indexOf(u8, resp.items, "2 q") != null);
+}
+
+
+test "REP repeats last graphic char" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 6, 1);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("A\x1b[3b", &resp); // A + REP 3 => AAAA
+    var b: [8]u8 = undefined;
+    try std.testing.expectEqualStrings("AAAA", trimmed(g, 0, &b));
+}
+
+
+test "EL uses current SGR bg (BCE)" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 4, 1);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("ABCD", &resp);
+    try g.feed("\x1b[1;3H\x1b[41m\x1b[K", &resp); // erase from col 3 with red bg
+    try std.testing.expectEqual(@as(u21, 'A'), g.cells[0].cp);
+    try std.testing.expectEqual(@as(u32, 1), g.cells[2].bg);
+    try std.testing.expectEqual(@as(u32, 1), g.cells[3].bg);
+}
+
