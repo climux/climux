@@ -105,9 +105,11 @@ pub fn ensureServer(alloc: std.mem.Allocator, path: []const u8) !void {
 }
 
 fn sendFrame(alloc: std.mem.Allocator, fd: i32, tag: protocol.Tag, payload: []const u8) !void {
+    var stack = std.heap.stackFallback(4096, alloc);
+    const a = stack.get();
     var buf = std.ArrayList(u8).empty;
-    defer buf.deinit(alloc);
-    try protocol.appendFrame(alloc, &buf, tag, payload);
+    defer buf.deinit(a);
+    try protocol.appendFrame(a, &buf, tag, payload);
     try pty.writeAll(fd, buf.items);
 }
 
