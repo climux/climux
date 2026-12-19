@@ -376,7 +376,7 @@ pub const Grid = struct {
     cursor_blink: bool = true, // ?12
     osc_buf: [1024]u8 = undefined,
     osc_len: usize = 0,
-    dcs_buf: [16]u8 = undefined,
+    dcs_buf: [128]u8 = undefined,
     dcs_len: usize = 0,
     tab_stops: []bool = &.{},
     row_wrap: []bool = &.{}, // per-row: soft-wrapped into next row
@@ -1321,9 +1321,12 @@ pub const Grid = struct {
                     try resp.appendSlice(alloc, "\x1b\\");
                 }
             },
-            // DA1 only: a reported xterm version (DA2) would enable modifyOtherKeys.
+            // DA1/DA2: answer both so probes don't hang (fish). DA2 reports a
+            // minimal non-xterm identity to avoid steering apps into xterm-only modes.
             'c' => if ((!g.csi_special or g.csi_private) and !g.csi_dollar and (n == 0 or params[0] == 0 or params[0] == 6)) {
                 try resp.appendSlice(alloc, "\x1b[?1;2c");
+            } else if (!g.csi_private and !g.csi_dollar and g.csi_len > 0 and g.csi_buf[0] == '>' and (n == 0 or params[0] == 0)) {
+                try resp.appendSlice(alloc, "\x1b[>0;10;0c");
             },
             // DECRQM: report actual state for modes we track. DECSTR: soft reset.
             'p' => if (g.csi_private and g.csi_dollar) {
@@ -2073,6 +2076,11 @@ test "XTGETTCAP replies for known caps and kitty keyboard state machine" {
     try g.feed("\x1bP+q544e\x1b\\", &resp);
     try std.testing.expect(std.mem.indexOf(u8, resp.items, "\x1bP1+r544e=") != null);
     resp.clearRetainingCapacity();
+    // multi-cap query (>16 bytes total) must not truncate
+    try g.feed("\x1bP+q73657472676266;73657472676262\x1b\\", &resp); // setrgbf;setrgbb
+    try std.testing.expect(std.mem.indexOf(u8, resp.items, "\x1bP1+r73657472676266=") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resp.items, "\x1bP1+r73657472676262=") != null);
+    resp.clearRetainingCapacity();
     // kitty keyboard: set flags=5, query, push 7, pop
     try g.feed("\x1b[=5u", &resp);
     try std.testing.expectEqual(@as(u16, 5), g.kitty_kbd_flags);
@@ -2088,7 +2096,7 @@ test "XTGETTCAP replies for known caps and kitty keyboard state machine" {
     try std.testing.expectEqual(@as(u8, 2), g.modify_other_keys);
 }
 
-test "DA1 and DECRQM reply truthfully, DA2 stays silent" {
+test "DA1/DA2 and DECRQM reply truthfully" {
     const a = std.testing.allocator;
     const g = try Grid.init(a, 10, 5);
     defer g.deinit();
@@ -2119,8 +2127,11 @@ test "DA1 and DECRQM reply truthfully, DA2 stays silent" {
     try g.feed("\x1b[?2031$p", &resp);
     try std.testing.expectEqualStrings("\x1b[?2031;2$y", resp.items);
     resp.clearRetainingCapacity();
-    try g.feed("\x1b[>c", &resp); // DA2: no xterm version, ever
-    try std.testing.expectEqualStrings("", resp.items);
+    try g.feed("\x1b[>c", &resp); // DA2: minimal non-xterm identity (unblocks fish probes)
+    try std.testing.expectEqualStrings("\x1b[>0;10;0c", resp.items);
+    resp.clearRetainingCapacity();
+    try g.feed("\x1b[>0c", &resp);
+    try std.testing.expectEqualStrings("\x1b[>0;10;0c", resp.items);
     resp.clearRetainingCapacity();
     // kitty keyboard query: report flags=0 (unsupported) so query-waiting apps don't block.
     try g.feed("\x1b[?u", &resp);
@@ -2364,6 +2375,76 @@ test "DECOM keeps HPA backtick horizontal-only within scroll region" {
     try g.feed("\x1b[7`", &resp); // HPA (`)
     try std.testing.expectEqual(@as(usize, 2), g.cy);
     try std.testing.expectEqual(@as(usize, 6), g.cx);
+}
+
+test "DECOM keeps ICH/DCH horizontal and in-place" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 10, 6);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("\x1b[2;4r\x1b[?6h", &resp);
+    try g.feed("\x1b[2;1H", &resp); // row 2 of region (abs 2)
+    try g.feed("ABCDE", &resp);
+    try g.feed("\x1b[2;2H", &resp); // col 2
+    try std.testing.expectEqual(@as(usize, 2), g.cy);
+    try std.testing.expectEqual(@as(usize, 1), g.cx);
+    try g.feed("\x1b[2@", &resp); // ICH 2
+    try std.testing.expectEqual(@as(usize, 2), g.cy);
+    try std.testing.expectEqual(@as(usize, 1), g.cx);
+    var buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("A  BCDE", trimmed(g, 2, &buf));
+    try g.feed("\x1b[2P", &resp); // DCH 2
+    try std.testing.expectEqual(@as(usize, 2), g.cy);
+    try std.testing.expectEqual(@as(usize, 1), g.cx);
+    try std.testing.expectEqualStrings("ABCDE", trimmed(g, 2, &buf));
+}
+
+test "DECOM ED/EL use absolute screen coords" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 6, 5);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    var r: usize = 0;
+    while (r < 5) : (r += 1) {
+        var cmd: [16]u8 = undefined;
+        const s = try std.fmt.bufPrint(&cmd, "\x1b[{d};1HROW{d}", .{ r + 1, r + 1 });
+        try g.feed(s, &resp);
+    }
+    try g.feed("\x1b[2;4r\x1b[?6h", &resp); // origin mode, region rows 2-4
+    try g.feed("\x1b[2;3H\x1b[0K", &resp); // abs row 3 (region row 2), erase to EOL
+    var buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("ROW1", trimmed(g, 0, &buf));
+    try std.testing.expectEqualStrings("ROW2", trimmed(g, 1, &buf));
+    try std.testing.expectEqualStrings("RO", trimmed(g, 2, &buf));
+    try std.testing.expectEqualStrings("ROW4", trimmed(g, 3, &buf));
+    try g.feed("\x1b[1;1H\x1b[2J", &resp); // ED 2 clears whole screen (absolute)
+    r = 0;
+    while (r < 5) : (r += 1) try std.testing.expectEqualStrings("", trimmed(g, r, &buf));
+}
+
+test "scroll region without DECOM keeps absolute moves" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 10, 6);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("\x1b[2;4r", &resp); // region set, origin mode OFF
+    try g.feed("\x1b[1;1H", &resp); // CUP absolute
+    try std.testing.expectEqual(@as(usize, 0), g.cy);
+    try g.feed("\x1b[6;1H", &resp);
+    try std.testing.expectEqual(@as(usize, 5), g.cy);
+    try g.feed("\x1b[1;1H\x1b[1A", &resp); // CUU at top clamps to screen top
+    try std.testing.expectEqual(@as(usize, 0), g.cy);
+    try g.feed("\x1b[6;1H\x1b[1B", &resp); // CUD at bottom clamps to screen bottom
+    try std.testing.expectEqual(@as(usize, 5), g.cy);
+    try g.feed("\x1b[3;1H\x1b[99A", &resp); // crosses region upward to screen top
+    try std.testing.expectEqual(@as(usize, 0), g.cy);
+    try g.feed("\x1b[3;1H\x1b[99B", &resp); // crosses region downward to screen bottom
+    try std.testing.expectEqual(@as(usize, 5), g.cy);
+    try g.feed("\x1b[1;1f", &resp); // HVP absolute
+    try std.testing.expectEqual(@as(usize, 0), g.cy);
 }
 
 test "wide char wraps at last column when DECAWM on" {
