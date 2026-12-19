@@ -601,7 +601,7 @@ fn runPanePipe(ctx: *cli.Context) !u8 {
     try buf.appendSlice(a.alloc, path);
     return try client.runAction(a.alloc, a.sock_path, t, buf.items);
 }
-fn runLayout(ctx: *cli.Context) !u8 {
+fn runLayoutSelect(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
     const name = if (ctx.positionals.len > 0) ctx.positionals[0] else "tiled";
     const t = if (ctx.positionals.len > 1) ctx.positionals[1] else "default";
@@ -830,6 +830,60 @@ fn runBufferShow(ctx: *cli.Context) !u8 {
     return try client.runCommand(a.alloc, a.sock_path, .show_buffer, t);
 }
 
+fn runLayoutNew(ctx: *cli.Context) !u8 {
+    const a = getApp(ctx);
+    if (ctx.positionals.len != 2) {
+        std.debug.print("climux: layout new needs NAME SHELL_SCRIPT_PATH\n", .{});
+        return 1;
+    }
+    const name = ctx.positionals[0];
+    const script = ctx.positionals[1];
+    if (!config.validLayoutName(name)) {
+        std.debug.print("climux: layout: invalid name '{s}'\n", .{name});
+        return 1;
+    }
+    std.Io.Dir.cwd().access(a.init.io, script, .{}) catch {
+        std.debug.print("climux: layout: script not found: {s}\n", .{script});
+        return 1;
+    };
+    config.layoutSet(a.alloc, a.init.io, a.init.environ_map, name, script) catch |e| {
+        std.debug.print("climux: layout: {s}\n", .{@errorName(e)});
+        return 1;
+    };
+    return 0;
+}
+
+fn runLayoutUse(ctx: *cli.Context) !u8 {
+    const a = getApp(ctx);
+    if (ctx.positionals.len != 1) {
+        std.debug.print("climux: layout use needs NAME\n", .{});
+        return 1;
+    }
+    const name = ctx.positionals[0];
+    const script = config.layoutGet(a.alloc, a.init.io, a.init.environ_map, name) catch |e| {
+        std.debug.print("climux: layout: {s}\n", .{@errorName(e)});
+        return 1;
+    };
+    if (script == null) {
+        std.debug.print("climux: layout: unknown layout '{s}'\n", .{name});
+        return 1;
+    }
+    defer a.alloc.free(script.?);
+    return try config.runHookPath(a.alloc, a.init.io, a.init.environ_map, script.?);
+}
+
+fn unknownLayout(cmd: *const cli.Command, name: []const u8) anyerror!u8 {
+    std.debug.print("climux: unknown command 'layout {s}'\n", .{name});
+    try cmd.printHelp();
+    return 1;
+}
+fn runLayoutGroup(ctx: *cli.Context) !u8 {
+    _ = ctx;
+    std.debug.print("climux: unknown command 'layout'\n", .{});
+    try layout_cmd.printHelp();
+    return 1;
+}
+
 fn runServer(ctx: *cli.Context) !u8 {
     _ = ctx;
     std.debug.print("climux: unknown command 'server'\n", .{});
@@ -855,6 +909,16 @@ const buffer_show_cmd = cli.Command{ .name = "show", .about = "Show paste buffer
 fn runBuffer(ctx: *cli.Context) !u8 { _ = ctx; std.debug.print("climux: unknown command 'buffer'\n", .{}); try buffer_cmd.printHelp(); return 1; }
 fn unknownBuffer(cmd: *const cli.Command, name: []const u8) anyerror!u8 { std.debug.print("climux: unknown command 'buffer {s}'\n", .{name}); try cmd.printHelp(); return 1; }
 const buffer_cmd = cli.Command{ .name = "buffer", .about = "Manage paste buffers", .run = runBuffer, .on_unknown_command = unknownBuffer, .commands = &.{ &buffer_list_cmd, &buffer_show_cmd } };
+
+const layout_new = cli.Command{ .name = "new", .about = "Register layout: layout new NAME SHELL_SCRIPT_PATH", .run = runLayoutNew };
+const layout_use = cli.Command{ .name = "use", .about = "Apply layout: layout use NAME", .run = runLayoutUse };
+const layout_cmd = cli.Command{
+    .name = "layout",
+    .about = "Manage layouts",
+    .run = runLayoutGroup,
+    .on_unknown_command = unknownLayout,
+    .commands = &.{ &layout_new, &layout_use },
+};
 
 const version_cmd = cli.Command{ .name = "version", .about = "Print version", .run = runVersion };
 
@@ -891,7 +955,7 @@ const window_monitor = cli.Command{ .name = "monitor", .about = "Toggle monitor 
 const window_remain = cli.Command{ .name = "remain", .about = "Cycle remain-on-exit mode (off/on/failed): window remain [TARGET]", .run = runWindowRemain };
 const window_sync = cli.Command{ .name = "sync", .about = "Toggle synchronize-panes: window sync [TARGET]", .run = runWindowSync };
 const window_rotate = cli.Command{ .name = "rotate", .about = "Rotate panes: window rotate [TARGET]", .run = runWindowRotate };
-const window_layout = cli.Command{ .name = "layout", .about = "Select layout: window layout NAME [TARGET] (tiled|even-h|even-v|main-h|main-v|next|<layout-string>)", .run = runLayout };
+const window_layout = cli.Command{ .name = "layout", .about = "Select layout: window layout NAME [TARGET] (tiled|even-h|even-v|main-h|main-v|next|<layout-string>)", .run = runLayoutSelect };
 const window_move = cli.Command{ .name = "move", .about = "Move active window to session: window move DST-SESSION [SRC-TARGET]", .run = runWindowMove };
 const window_swap = cli.Command{ .name = "swap", .about = "Swap windows: window swap INDEX [TARGET] or window swap A B [TARGET]", .run = runWindowSwap };
 
@@ -931,5 +995,5 @@ const root = cli.Command{
     .about = "Terminal multiplexer",
     .run = runDefault,
     .on_unknown_command = unknownRoot,
-    .commands = &.{ &session_cmd, &attach_cmd, &window_cmd, &pane_cmd, &client_cmd, &buffer_cmd, &server_cmd, &version_cmd },
+    .commands = &.{ &session_cmd, &attach_cmd, &window_cmd, &pane_cmd, &client_cmd, &buffer_cmd, &server_cmd, &layout_cmd, &version_cmd },
 };

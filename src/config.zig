@@ -537,6 +537,86 @@ fn mergedContent(alloc: std.mem.Allocator, io: std.Io, content: []const u8, dept
     return out.toOwnedSlice(alloc) catch alloc.dupe(u8, content) catch unreachable;
 }
 
+pub fn layoutsPath(alloc: std.mem.Allocator, env: *const std.process.Environ.Map) !?[]u8 {
+    if (env.get("XDG_CONFIG_HOME")) |d| {
+        if (d.len > 0) return try std.fmt.allocPrint(alloc, "{s}/climux/layouts", .{d});
+    }
+    if (env.get("HOME")) |h| {
+        if (h.len > 0) return try std.fmt.allocPrint(alloc, "{s}/.config/climux/layouts", .{h});
+    }
+    return null;
+}
+
+pub fn validLayoutName(name: []const u8) bool {
+    if (name.len == 0 or name.len > 64) return false;
+    for (name) |c| if (!std.ascii.isAlphanumeric(c) and c != '_' and c != '-' and c != '.') return false;
+    return true;
+}
+
+pub fn layoutGet(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, name: []const u8) !?[]u8 {
+    if (!validLayoutName(name)) return null;
+    const found = try layoutsPath(alloc, env);
+    const path = found orelse return null;
+    defer alloc.free(path);
+    const content = std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(256 * 1024)) catch |e| switch (e) {
+        error.FileNotFound => return null,
+        else => return e,
+    };
+    defer alloc.free(content);
+    var end = content.len;
+    while (end > 0 and content[end - 1] == '\n') end -= 1;
+    var lines = std.mem.splitScalar(u8, content[0..end], '\n');
+    var out: ?[]u8 = null;
+    while (lines.next()) |line| {
+        if (line.len > name.len and std.mem.startsWith(u8, line, name) and line[name.len] == '=') {
+            const v = line[name.len + 1 ..];
+            if (out) |o| alloc.free(o);
+            out = try alloc.dupe(u8, v);
+        }
+    }
+    return out;
+}
+
+pub fn layoutSet(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, name: []const u8, value: []const u8) !void {
+    const found = try layoutsPath(alloc, env);
+    const path = found orelse return error.NoPath;
+    defer alloc.free(path);
+    const content = std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(256 * 1024)) catch |e| switch (e) {
+        error.FileNotFound => try alloc.dupe(u8, ""),
+        else => return e,
+    };
+    defer alloc.free(content);
+    const new_content = try editValue(alloc, content, name, value);
+    defer alloc.free(new_content);
+    try writeFileAtomic(io, path, new_content);
+}
+
+pub fn runHookPath(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, hook_path: []const u8) !u8 {
+    std.Io.Dir.cwd().access(io, hook_path, .{}) catch |e| switch (e) {
+        error.FileNotFound => {
+            std.debug.print("climux: layout: not found: {s}\n", .{hook_path});
+            return 1;
+        },
+        else => return e,
+    };
+    var child_env = env.clone(alloc) catch return 1;
+    defer child_env.deinit();
+    child_env.put("CLIMUX_HOOK", "1") catch return 1;
+    const argv = [_][]const u8{ "/bin/sh", hook_path };
+    const res = try std.process.run(alloc, io, .{
+        .argv = &argv,
+        .environ_map = &child_env,
+        .stdout_limit = .limited(64 * 1024),
+        .stderr_limit = .limited(64 * 1024),
+        .timeout = .{ .duration = .{ .raw = std.Io.Duration.fromSeconds(30), .clock = .awake } },
+    });
+    defer alloc.free(res.stdout);
+    defer alloc.free(res.stderr);
+    if (res.stderr.len > 0) std.debug.print("{s}", .{res.stderr});
+    if (res.stdout.len > 0) std.debug.print("{s}", .{res.stdout});
+    return switch (res.term) { .exited => |c| c, else => 255 };
+}
+
 /// Read known key=value lines from the config file. No hook execution.
 pub fn read(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map) Config {
     const found = configPath(alloc, env) catch return .{};
