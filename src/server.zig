@@ -2758,7 +2758,8 @@ pub const Server = struct {
             return;
         }
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-        defer arena.deinit();
+        var arena_alive = true;
+        defer if (arena_alive) arena.deinit();
         const a = arena.allocator();
         var sess_out = std.ArrayList(state_mod.Session).empty;
         for (s.sessions.items) |sess| {
@@ -2819,10 +2820,13 @@ pub const Server = struct {
             }) catch {};
         }
         if (sess_out.items.len == 0) {
+            arena.deinit(); arena_alive = false;
             state_mod.unlink(s.io, s.state_path);
             return;
         }
-        const bytes = state_mod.encode(a, .{ .sessions = sess_out.items }) catch return;
+        const bytes = state_mod.encode(std.heap.page_allocator, .{ .sessions = sess_out.items }) catch return;
+        defer std.heap.page_allocator.free(bytes);
+        arena.deinit(); arena_alive = false; // drop intermediate copies before save
         state_mod.save(s.io, s.state_path, bytes) catch {};
     }
 

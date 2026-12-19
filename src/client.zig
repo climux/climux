@@ -2442,6 +2442,8 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
     }
     var inbuf = std.ArrayList(u8).empty;
     defer inbuf.deinit(alloc);
+    var resp_buf = std.ArrayList(u8).empty;
+    defer resp_buf.deinit(alloc);
     var readbuf: [65536]u8 = undefined;
     var stdinbuf: [8192]u8 = undefined;
     var exit_msg: ?[]const u8 = null;
@@ -3314,10 +3316,9 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                                     // A copy-mode viewport owns this pane until a live
                                     // snapshot arrives; feeding output would corrupt it.
                                     if (p.copy_offset > 0) break;
-                                    var resp = std.ArrayList(u8).empty;
-                                    defer resp.deinit(alloc);
+                                    resp_buf.clearRetainingCapacity();
                                     // resp (DSR replies) already written to the PTY by the server; ignore here.
-                                    p.grid.feed(payload[4..], &resp) catch {};
+                                    p.grid.feed(payload[4..], &resp_buf) catch {};
                                     if (cl.menu != null) {
                                         cl.drawAll() catch {};
                                     } else {
