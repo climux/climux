@@ -42,9 +42,12 @@ pub fn main(init: std.process.Init) void {
     defer args.deinit(alloc);
     {
         var i: usize = 0;
+        var seen_command = false;
         while (i < raw.items.len) {
             const a = raw.items[i];
-            if (std.mem.eql(u8, a, "-L")) {
+            // Global options only before the command; `pane resize -L` must
+            // keep its own -L flag instead of being eaten as a socket name.
+            if (!seen_command and std.mem.eql(u8, a, "-L")) {
                 if (i + 1 >= raw.items.len) {
                     std.debug.print("climux: -L needs a socket name\n", .{});
                     std.process.exit(1);
@@ -57,7 +60,7 @@ pub fn main(init: std.process.Init) void {
                 i += 2;
                 continue;
             }
-            if (std.mem.eql(u8, a, "-S")) {
+            if (!seen_command and std.mem.eql(u8, a, "-S")) {
                 if (i + 1 >= raw.items.len) {
                     std.debug.print("climux: -S needs a socket path\n", .{});
                     std.process.exit(1);
@@ -67,6 +70,7 @@ pub fn main(init: std.process.Init) void {
                 continue;
             }
             args.append(alloc, a) catch oom();
+            seen_command = true;
             i += 1;
         }
     }

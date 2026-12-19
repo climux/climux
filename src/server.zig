@@ -4872,3 +4872,15 @@ test "viewportPos and initialCopyCursor clamp" {
     try std.testing.expectEqual(@as(usize, 1), cur.line);
     try std.testing.expectEqual(@as(usize, 2), cur.col);
 }
+
+test "countMatches counts across history and grid case-insensitively" {
+    const a = std.testing.allocator;
+    const g = try vt.Grid.init(a, 6, 2);
+    defer g.deinit();
+    try g.enableHistory();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("a\r\nA\r\na", &resp);
+    try std.testing.expectEqual(@as(u16, 3), countMatches(g, "a"));
+    try std.testing.expectEqual(@as(u16, 0), countMatches(g, "zz"));
+}

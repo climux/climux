@@ -912,7 +912,11 @@ pub fn runCommand(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.
     return runCommandTo(alloc, io, env, args, std.Io.File.stdout());
 }
 
-fn sourceFile(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, path: []const u8) !u8 {
+fn sourceFile(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, path: []const u8, depth: u8) !u8 {
+    if (depth >= 16) {
+        warn("source-file recursion too deep at {s}", .{path});
+        return 1;
+    }
     const content = std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(1 << 20)) catch |e| {
         std.debug.print("climux: config: source-file: {s}: {s}\n", .{ path, @errorName(e) });
         return 1;
@@ -923,7 +927,10 @@ fn sourceFile(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Envi
         if (line.len == 0 or line[0] == '#') continue;
         if (std.mem.startsWith(u8, line, "source-file ") or std.mem.startsWith(u8, line, "source ")) {
             const rest = std.mem.trim(u8, line[if (std.mem.startsWith(u8, line, "source-file ")) "source-file ".len else "source ".len ..], " \t");
-            if (rest.len > 0) _ = try sourceFile(alloc, io, env, rest);
+            if (rest.len > 0) {
+                const code = try sourceFile(alloc, io, env, rest, depth + 1);
+                if (code != 0) return code;
+            }
             continue;
         }
         const eq = std.mem.indexOfScalar(u8, line, '=') orelse continue;
@@ -965,7 +972,7 @@ fn runCommandTo(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.En
     }
     if (std.mem.eql(u8, verb, "source") or std.mem.eql(u8, verb, "source-file")) {
         if (args.len != 2) return usageErr("source-file <path>");
-        return sourceFile(alloc, io, env, args[1]);
+        return sourceFile(alloc, io, env, args[1], 0);
     }
     if (std.mem.eql(u8, verb, "path")) {
         if (args.len != 1) return usageErr("path");
@@ -1431,4 +1438,23 @@ test "parse border styles and pane-border-status" {
     try std.testing.expectEqual(@as(?u8, 1), parsePaneBorderStatus("top"));
     try std.testing.expectEqual(@as(?u8, 2), parsePaneBorderStatus("bottom"));
     try std.testing.expect(parsePaneBorderStatus("side") == null);
+}
+
+test "source-file self-reference stops at depth limit" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const plen = try tmp.dir.realPath(io, &pbuf);
+    const path = try std.fmt.allocPrint(a, "{s}/self", .{pbuf[0..plen]});
+    try tmp.dir.writeFile(io, .{ .sub_path = "self", .data = try std.fmt.allocPrint(a, "source-file {s}\n", .{path}) });
+
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    const code = try sourceFile(a, io, &env, path, 0);
+    try std.testing.expectEqual(@as(u8, 1), code);
 }

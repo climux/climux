@@ -3340,3 +3340,84 @@ test "CSI 3J clears history and screen" {
     var b: [8]u8 = undefined;
     try std.testing.expectEqualStrings("", trimmed(g, 0, &b));
 }
+
+test "REP at last column wraps and repeats on next row" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 4, 2);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("ABCD\x1b[2b", &resp);
+    var b: [8]u8 = undefined;
+    try std.testing.expectEqualStrings("ABCD", trimmed(g, 0, &b));
+    try std.testing.expectEqualStrings("DD", trimmed(g, 1, &b));
+}
+
+test "DECSTR clears saved cursor and SGR stack" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 6, 2);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("\x1b[1;31m\x1b[#{\x1b7\x1b[3;4H", &resp);
+    try std.testing.expectEqual(@as(u8, 1), g.sgr_stack_len);
+    try g.feed("\x1b[!p", &resp);
+    try std.testing.expectEqual(@as(u8, 0), g.sgr_stack_len);
+    try std.testing.expectEqual(@as(usize, 0), g.saved_cx);
+    try std.testing.expectEqual(@as(usize, 0), g.saved_cy);
+    try std.testing.expectEqual(@as(u8, 0), g.saved_attrs);
+    try std.testing.expectEqual(default_color, g.saved_fg);
+}
+
+test "DECTCEM toggles cursor visibility and DECRQM reports it" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 4, 2);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("\x1b[?25l", &resp);
+    try std.testing.expect(!g.cursor_visible);
+    resp.clearRetainingCapacity();
+    try g.feed("\x1b[?25$p", &resp);
+    try std.testing.expect(std.mem.indexOf(u8, resp.items, ";2$y") != null);
+    try g.feed("\x1b[?25h", &resp);
+    try std.testing.expect(g.cursor_visible);
+    resp.clearRetainingCapacity();
+    try g.feed("\x1b[?25$p", &resp);
+    try std.testing.expect(std.mem.indexOf(u8, resp.items, ";1$y") != null);
+}
+
+test "erase clears hyperlink id" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 8, 1);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("\x1b]8;;https://x\x07link\x1b[2K", &resp);
+    try std.testing.expectEqual(@as(u16, 0), g.cells[0].link);
+    try std.testing.expectEqual(@as(u21, ' '), g.cells[0].cp);
+}
+
+test "origin-mode CUP VPA and HVP clamp to scroll region" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 6, 5);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("\x1b[2;4r\x1b[?6h", &resp);
+
+    try g.feed("\x1b[7;1H", &resp); // CUP beyond bottom -> clamped to row 3
+    try std.testing.expectEqual(@as(usize, 3), g.cy);
+    try std.testing.expectEqual(@as(usize, 0), g.cx);
+
+    try g.feed("\x1b[1;9H", &resp); // CUP into scroll top, col past edge
+    try std.testing.expectEqual(@as(usize, 1), g.cy);
+    try std.testing.expectEqual(@as(usize, 5), g.cx);
+
+    try g.feed("\x1b[9d", &resp); // VPA beyond bottom
+    try std.testing.expectEqual(@as(usize, 3), g.cy);
+
+    try g.feed("\x1b[9;9f", &resp); // HVP beyond both
+    try std.testing.expectEqual(@as(usize, 3), g.cy);
+    try std.testing.expectEqual(@as(usize, 5), g.cx);
+}

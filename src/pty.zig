@@ -416,3 +416,12 @@ test "validSocketName" {
     try std.testing.expect(!validSocketName("has/slash"));
     try std.testing.expect(!validSocketName("has space"));
 }
+
+test "validSocketName edge cases" {
+    try std.testing.expect(validSocketName(".."));
+    try std.testing.expect(validSocketName("-x"));
+    try std.testing.expect(validSocketName(&([_]u8{'a'} ** 64)));
+    try std.testing.expect(!validSocketName(&([_]u8{'a'} ** 65)));
+    try std.testing.expect(!validSocketName("a\x00b"));
+    try std.testing.expect(!validSocketName("a\x7fb"));
+}
