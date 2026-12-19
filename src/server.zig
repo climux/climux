@@ -427,6 +427,11 @@ pub const Server = struct {
     fn resolveTarget(s: *Server, spec: []const u8) ?Target {
         // minimal target syntax: "session", "session:winIdx", "session:winIdx.paneIdx"
         // (win/pane indices are 0-based; empty session means first session)
+        if (spec.len > 1 and spec[0] == '%') {
+            const pid = std.fmt.parseInt(u32, spec[1..], 10) catch return null;
+            const pane = s.findPane(pid) orelse return null;
+            return .{ .sess = pane.session, .win = pane.window, .pane = pane };
+        }
         var sess_name = spec;
         var win_part: ?[]const u8 = null;
         var pane_part: ?[]const u8 = null;
@@ -534,7 +539,14 @@ pub const Server = struct {
     }
 
     fn newPaneWithCwd(s: *Server, sess: *Session, win: *Window, cols: u16, rows: u16, cwd: ?[]const u8) !*Pane {
-        const sp = try pty.spawnPane(s.alloc, s.shell, @max(cols, 1), @max(rows, 1), cwd, s.extra_env);
+        var env = std.ArrayList(pty.EnvEntry).empty;
+        defer env.deinit(s.alloc);
+        try env.appendSlice(s.alloc, s.extra_env);
+        var idbuf: [16]u8 = undefined;
+        const idstr = std.fmt.bufPrint(&idbuf, "{d}", .{s.next_pane}) catch "0";
+        try env.append(s.alloc, .{ .name = "CLIMUX_PANE", .value = idstr });
+        try env.append(s.alloc, .{ .name = "CLIMUX_SESSION", .value = sess.name });
+        const sp = try pty.spawnPane(s.alloc, s.shell, @max(cols, 1), @max(rows, 1), cwd, env.items);
         errdefer { pty.closeFd(sp.fd); pty.killPid(sp.pid, 9); }
         const id = s.next_pane;
         s.next_pane += 1;
@@ -563,7 +575,14 @@ pub const Server = struct {
 
     fn respawnPane(s: *Server, pane: *Pane) !void {
         const cwd = if (!pane.dead and pane.pid > 0) s.paneCwd(pane) else "";
-        const sp = try pty.spawnPane(s.alloc, s.shell, @max(pane.rect.w, 1), @max(pane.rect.h, 1), if (cwd.len > 0) cwd else null, s.extra_env);
+        var env = std.ArrayList(pty.EnvEntry).empty;
+        defer env.deinit(s.alloc);
+        try env.appendSlice(s.alloc, s.extra_env);
+        var idbuf: [16]u8 = undefined;
+        const idstr = std.fmt.bufPrint(&idbuf, "{d}", .{pane.id}) catch "0";
+        try env.append(s.alloc, .{ .name = "CLIMUX_PANE", .value = idstr });
+        try env.append(s.alloc, .{ .name = "CLIMUX_SESSION", .value = pane.session.name });
+        const sp = try pty.spawnPane(s.alloc, s.shell, @max(pane.rect.w, 1), @max(pane.rect.h, 1), if (cwd.len > 0) cwd else null, env.items);
         errdefer { pty.closeFd(sp.fd); pty.killPid(sp.pid, 9); }
         const new_grid = try vt.Grid.init(s.alloc, @max(pane.rect.w, 1), @max(pane.rect.h, 1));
         errdefer new_grid.deinit();

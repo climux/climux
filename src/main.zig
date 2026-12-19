@@ -16,6 +16,7 @@ const App = struct {
     alloc: std.mem.Allocator,
     sock_path: []const u8 = "",
     cfg: config.Config = .{},
+    default_target: []const u8 = "default",
 };
 
 fn getApp(ctx: *cli.Context) *App {
@@ -128,7 +129,12 @@ pub fn main(init: std.process.Init) void {
             cfg = config.load(init.arena.allocator(), init.io, init.environ_map); // hook: server is up
         }
     }
-    var app: App = .{ .init = init, .alloc = alloc, .sock_path = if (wants_help) &.{} else sock_path, .cfg = cfg };
+    var target_buf: [24]u8 = undefined;
+    const default_target = if (init.environ_map.get("CLIMUX_PANE")) |p|
+        (std.fmt.bufPrint(&target_buf, "%{s}", .{p}) catch "default")
+    else
+        "default";
+    var app: App = .{ .init = init, .alloc = alloc, .sock_path = if (wants_help) &.{} else sock_path, .cfg = cfg, .default_target = default_target };
     var diag: cli.Diag = .{};
 
     const code = root.executeOpts(alloc, items, .{ .userdata = @ptrCast(&app), .diag = &diag }) catch |e| {
@@ -312,22 +318,22 @@ fn runSessionRename(ctx: *cli.Context) !u8 {
 
 fn runSessionName(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
-    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else "default";
+    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else a.default_target;
     return try client.runCommandWithDir(a.alloc, a.sock_path, .display_message, t, "#{session_name}");
 }
 fn runSessionDetach(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
-    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else "default";
+    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else a.default_target;
     return try client.runCommand(a.alloc, a.sock_path, .detach_session, t);
 }
 fn runWindowList(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
-    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else "default";
+    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else a.default_target;
     return try client.runCommand(a.alloc, a.sock_path, .list_windows, t);
 }
 fn runWindowNew(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
-    var t: []const u8 = "default";
+    var t: []const u8 = a.default_target;
     var cwd: []const u8 = "";
     var wname: []const u8 = "";
     var i: usize = 0;
@@ -357,12 +363,12 @@ fn runWindowKill(ctx: *cli.Context) !u8 {
 }
 fn runWindowId(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
-    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else "default";
+    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else a.default_target;
     return try client.runCommandWithDir(a.alloc, a.sock_path, .display_message, t, "#{window_index}");
 }
 fn runWindowName(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
-    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else "default";
+    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else a.default_target;
     return try client.runCommandWithDir(a.alloc, a.sock_path, .display_message, t, "#{window_name}");
 }
 fn runWindowSelect(ctx: *cli.Context) !u8 {
@@ -378,17 +384,17 @@ fn runWindowRename(ctx: *cli.Context) !u8 {
 }
 fn runWindowNext(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
-    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else "default";
+    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else a.default_target;
     return try client.runCommand(a.alloc, a.sock_path, .next_window, t);
 }
 fn runWindowPrev(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
-    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else "default";
+    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else a.default_target;
     return try client.runCommand(a.alloc, a.sock_path, .prev_window, t);
 }
 fn runPaneList(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
-    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else "default";
+    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else a.default_target;
     return try client.runCommand(a.alloc, a.sock_path, .list_panes, t);
 }
 fn runPaneKill(ctx: *cli.Context) !u8 {
@@ -403,7 +409,7 @@ fn runPaneSelect(ctx: *cli.Context) !u8 {
 }
 fn runPaneSend(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
-    var t: []const u8 = "default";
+    var t: []const u8 = a.default_target;
     var text = std.ArrayList(u8).empty;
     defer text.deinit(a.alloc);
     var got_target = false;
@@ -422,7 +428,7 @@ fn runPaneSend(ctx: *cli.Context) !u8 {
 }
 fn runPaneCapture(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
-    var t: []const u8 = "default";
+    var t: []const u8 = a.default_target;
     var s_start: i32 = 0;
     var s_end: i32 = 2147483647;
     var have_range = false;
@@ -448,12 +454,12 @@ fn runPaneCapture(ctx: *cli.Context) !u8 {
 }
 fn runPaneId(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
-    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else "default";
+    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else a.default_target;
     return try client.runCommandWithDir(a.alloc, a.sock_path, .display_message, t, "#{pane_id}");
 }
 fn runPaneTitle(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
-    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else "default";
+    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else a.default_target;
     return try client.runCommandWithDir(a.alloc, a.sock_path, .display_message, t, "#{pane_title}");
 }
 fn runPaneRename(ctx: *cli.Context) !u8 {
@@ -464,17 +470,17 @@ fn runPaneRename(ctx: *cli.Context) !u8 {
 }
 fn runPanePath(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
-    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else "default";
+    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else a.default_target;
     return try client.runCommandWithDir(a.alloc, a.sock_path, .display_message, t, "#{pane_current_path}");
 }
 fn runPanePid(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
-    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else "default";
+    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else a.default_target;
     return try client.runCommandWithDir(a.alloc, a.sock_path, .display_message, t, "#{pane_pid}");
 }
 fn runPaneSwap(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
-    var t: []const u8 = "default";
+    var t: []const u8 = a.default_target;
     var up = false;
     for (ctx.positionals) |p| {
         if (std.mem.eql(u8, p, "-U") or std.mem.eql(u8, p, "up")) up = true
@@ -487,7 +493,7 @@ fn runPaneSwap(ctx: *cli.Context) !u8 {
 }
 fn runPaneResize(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
-    var t: []const u8 = "default";
+    var t: []const u8 = a.default_target;
     var dir: u8 = 3;
     var pct: u8 = 5;
     var zoom = false;
@@ -515,7 +521,7 @@ fn runPaneResize(ctx: *cli.Context) !u8 {
 }
 fn runPaneSplit(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
-    var t: []const u8 = "default";
+    var t: []const u8 = a.default_target;
     var vertical = true;
     var before = false;
     var full = false;
@@ -548,13 +554,13 @@ fn runPaneSplit(ctx: *cli.Context) !u8 {
 }
 fn runPaneBreak(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
-    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else "default";
+    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else a.default_target;
     const payload = [_]u8{@intFromEnum(protocol.Action.break_pane)};
     return try client.runAction(a.alloc, a.sock_path, t, &payload);
 }
 fn runPaneJoin(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
-    var src: []const u8 = "default";
+    var src: []const u8 = a.default_target;
     var dst: ?[]const u8 = null;
     var i: usize = 0;
     const pos = ctx.positionals;
@@ -577,13 +583,13 @@ fn runPaneJoin(ctx: *cli.Context) !u8 {
 }
 fn runPaneRespawn(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
-    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else "default";
+    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else a.default_target;
     const payload = [_]u8{@intFromEnum(protocol.Action.respawn_pane)};
     return try client.runAction(a.alloc, a.sock_path, t, &payload);
 }
 fn runPanePipe(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
-    var t: []const u8 = "default";
+    var t: []const u8 = a.default_target;
     var path: []const u8 = "";
     var i: usize = 0;
     const pos = ctx.positionals;
@@ -604,7 +610,7 @@ fn runPanePipe(ctx: *cli.Context) !u8 {
 fn runLayoutSelect(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
     const name = if (ctx.positionals.len > 0) ctx.positionals[0] else "tiled";
-    const t = if (ctx.positionals.len > 1) ctx.positionals[1] else "default";
+    const t = if (ctx.positionals.len > 1) ctx.positionals[1] else a.default_target;
     if (std.mem.eql(u8, name, "next")) {
         const payload = [_]u8{@intFromEnum(protocol.Action.layout_next)};
         return try client.runAction(a.alloc, a.sock_path, t, &payload);
@@ -617,7 +623,7 @@ fn runLayoutSelect(ctx: *cli.Context) !u8 {
 }
 fn runWindowLast(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
-    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else "default";
+    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else a.default_target;
     const payload = [_]u8{@intFromEnum(protocol.Action.last_window)};
     return try client.runAction(a.alloc, a.sock_path, t, &payload);
 }
@@ -625,7 +631,7 @@ fn runWindowMove(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
     if (ctx.positionals.len < 1) { std.debug.print("climux: window move needs DST-SESSION [SRC-TARGET]\n", .{}); return 1; }
     const dst = ctx.positionals[0];
-    const src = if (ctx.positionals.len > 1) ctx.positionals[1] else "default";
+    const src = if (ctx.positionals.len > 1) ctx.positionals[1] else a.default_target;
     var buf = std.ArrayList(u8).empty;
     defer buf.deinit(a.alloc);
     try buf.append(a.alloc, @intFromEnum(protocol.Action.move_window));
@@ -651,55 +657,55 @@ fn runWindowSwap(ctx: *cli.Context) !u8 {
             return try client.runAction(a.alloc, a.sock_path, t, buf.items);
         } else |_| {}
     }
-    const t = if (ctx.positionals.len > 1) ctx.positionals[1] else "default";
+    const t = if (ctx.positionals.len > 1) ctx.positionals[1] else a.default_target;
     return try client.runAction(a.alloc, a.sock_path, t, buf.items);
 }
 fn runPaneLast(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
-    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else "default";
+    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else a.default_target;
     const payload = [_]u8{@intFromEnum(protocol.Action.last_pane)};
     return try client.runAction(a.alloc, a.sock_path, t, &payload);
 }
 fn runPaneCopyMode(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
-    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else "default";
+    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else a.default_target;
     const payload = [_]u8{@intFromEnum(protocol.Action.copy_mode)};
     return try client.runAction(a.alloc, a.sock_path, t, &payload);
 }
 fn runPanePaste(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
-    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else "default";
+    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else a.default_target;
     const payload = [_]u8{@intFromEnum(protocol.Action.paste_buffer)};
     return try client.runAction(a.alloc, a.sock_path, t, &payload);
 }
 fn runPaneCopyExit(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
-    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else "default";
+    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else a.default_target;
     const payload = [_]u8{@intFromEnum(protocol.Action.copy_exit)};
     return try client.runAction(a.alloc, a.sock_path, t, &payload);
 }
 fn runPaneSearchNext(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
-    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else "default";
+    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else a.default_target;
     const payload = [_]u8{@intFromEnum(protocol.Action.copy_search_next)};
     return try client.runAction(a.alloc, a.sock_path, t, &payload);
 }
 fn runPaneSearchPrev(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
-    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else "default";
+    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else a.default_target;
     const payload = [_]u8{@intFromEnum(protocol.Action.copy_search_prev)};
     return try client.runAction(a.alloc, a.sock_path, t, &payload);
 }
 fn runWindowRespawn(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
-    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else "default";
+    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else a.default_target;
     const payload = [_]u8{@intFromEnum(protocol.Action.respawn_window)};
     return try client.runAction(a.alloc, a.sock_path, t, &payload);
 }
 fn runWindowMonitor(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
     const kind = if (ctx.positionals.len > 0) ctx.positionals[0] else "activity";
-    const t = if (ctx.positionals.len > 1) ctx.positionals[1] else "default";
+    const t = if (ctx.positionals.len > 1) ctx.positionals[1] else a.default_target;
     const act: protocol.Action = if (std.mem.eql(u8, kind, "bell")) .toggle_monitor_bell
         else .toggle_monitor_activity;
     const payload = [_]u8{@intFromEnum(act)};
@@ -707,31 +713,31 @@ fn runWindowMonitor(ctx: *cli.Context) !u8 {
 }
 fn runWindowRemain(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
-    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else "default";
+    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else a.default_target;
     const payload = [_]u8{@intFromEnum(protocol.Action.toggle_remain_on_exit)};
     return try client.runAction(a.alloc, a.sock_path, t, &payload);
 }
 fn runWindowSync(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
-    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else "default";
+    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else a.default_target;
     const payload = [_]u8{@intFromEnum(protocol.Action.toggle_sync)};
     return try client.runAction(a.alloc, a.sock_path, t, &payload);
 }
 fn runWindowRotate(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
-    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else "default";
+    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else a.default_target;
     const payload = [_]u8{@intFromEnum(protocol.Action.rotate_panes)};
     return try client.runAction(a.alloc, a.sock_path, t, &payload);
 }
 fn runPaneZoom(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
-    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else "default";
+    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else a.default_target;
     const payload = [_]u8{@intFromEnum(protocol.Action.zoom_toggle)};
     return try client.runAction(a.alloc, a.sock_path, t, &payload);
 }
 fn runPaneClear(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
-    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else "default";
+    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else a.default_target;
     const payload = [_]u8{@intFromEnum(protocol.Action.clear_history)};
     return try client.runAction(a.alloc, a.sock_path, t, &payload);
 }
@@ -821,12 +827,12 @@ fn runClientList(ctx: *cli.Context) !u8 {
 }
 fn runBufferList(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
-    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else "default";
+    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else a.default_target;
     return try client.runCommand(a.alloc, a.sock_path, .list_buffers, t);
 }
 fn runBufferShow(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
-    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else "default";
+    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else a.default_target;
     return try client.runCommand(a.alloc, a.sock_path, .show_buffer, t);
 }
 
