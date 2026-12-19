@@ -278,6 +278,27 @@ fn runServerKill(ctx: *cli.Context) !u8 {
     return try client.runCommand(a.alloc, a.sock_path, .kill_server, "");
 }
 
+fn runServerRestart(ctx: *cli.Context) !u8 {
+    const a = getApp(ctx);
+    if (ctx.positionals.len > 0) {
+        std.debug.print("climux: unknown argument '{s}'\n", .{ctx.positionals[0]});
+        return 1;
+    }
+    if (client.serverRunning(a.sock_path)) {
+        _ = client.runCommand(a.alloc, a.sock_path, .kill_server, "") catch {};
+        var i: usize = 0;
+        while (i < 80) : (i += 1) {
+            pty.sleepMs(50);
+            if (!client.serverRunning(a.sock_path)) break;
+        }
+    }
+    client.ensureServer(a.alloc, a.sock_path) catch |e| {
+        std.debug.print("climux: restart failed: {s}\n", .{@errorName(e)});
+        return 1;
+    };
+    return 0;
+}
+
 fn runSessionHas(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
     if (ctx.positionals.len != 1) { std.debug.print("climux: session has needs NAME\n", .{}); return 1; }
@@ -775,6 +796,7 @@ const attach_cmd = cli.Command{
 };
 
 const server_kill = cli.Command{ .name = "kill", .about = "Stop server", .run = runServerKill };
+const server_restart = cli.Command{ .name = "restart", .about = "Restart server", .run = runServerRestart };
 const server_path = cli.Command{ .name = "path", .about = "Print socket path", .run = runServerPath };
 const server_status = cli.Command{ .name = "status", .about = "Check if server is running", .run = runServerStatus };
 
@@ -820,7 +842,7 @@ const server_cmd = cli.Command{
     .about = "Manage server",
     .run = runServer,
     .on_unknown_command = unknownServer,
-    .commands = &.{ &server_kill, &server_path, &server_status },
+    .commands = &.{ &server_kill, &server_restart, &server_path, &server_status },
 };
 
 const client_list_cmd = cli.Command{ .name = "list", .about = "List attached clients", .run = runClientList };

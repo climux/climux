@@ -84,6 +84,15 @@ pub fn spawnDetachedServer() void {
     c._exit(127);
 }
 
+pub fn serverRunning(path: []const u8) bool {
+    if (pty.connectUnix(path)) |fd| {
+        pty.closeFd(fd);
+        return true;
+    } else |_| {
+        return false;
+    }
+}
+
 /// Connect, spawning the daemon if needed (stale socket: unlink + respawn once).
 pub fn ensureServer(alloc: std.mem.Allocator, path: []const u8) !void {
     _ = alloc;
