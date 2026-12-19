@@ -281,7 +281,7 @@ fn hostName(buf: []u8) []const u8 {
 fn shortenHome(alloc: std.mem.Allocator, path: []const u8) ![]u8 {
     const home_c = getenv("HOME") orelse return try alloc.dupe(u8, path);
     const home = std.mem.span(home_c);
-    if (home.len > 0 and std.mem.startsWith(u8, path, home) and (path.len == home.len or path[home.len] == '/')) {
+    if (home.len > 1 and std.mem.startsWith(u8, path, home) and (path.len == home.len or path[home.len] == '/')) {
         return std.fmt.allocPrint(alloc, "~{s}", .{path[home.len..]});
     }
     return try alloc.dupe(u8, path);

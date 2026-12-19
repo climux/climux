@@ -4542,6 +4542,77 @@ test "integration: mouse wheel scrolls, drag selects and yanks" {
     freeSnapshot(alloc, snap);
 }
 
+test "integration: clear_history resets copy mode" {
+    const alloc = std.testing.allocator;
+    var path_buf: [128]u8 = undefined;
+    const path = std.fmt.bufPrint(&path_buf, "/tmp/climux-it-clrhist-{d}.sock", .{pty.myPid()}) catch unreachable;
+    const pid = try spawnTestServer(path);
+    defer killServerChild(pid);
+    const fd = try connectRetry(path);
+    defer pty.closeFd(fd);
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(alloc);
+    try sendHello(alloc, fd, "ch", 80, 24);
+    var snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    freeSnapshot(alloc, snap);
+    try sendTag(alloc, fd, .input, "seq 1 50\n");
+    try expectPaneOutput(alloc, fd, &buf, "50");
+    drainFrames(alloc, fd, &buf);
+    try sendAction(alloc, fd, .copy_mode);
+    snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    freeSnapshot(alloc, snap);
+    try sendAction(alloc, fd, .copy_page_up);
+    snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    freeSnapshot(alloc, snap);
+    try sendAction(alloc, fd, .clear_history);
+    snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    try std.testing.expectEqual(@as(u16, 0), snap.panes[0].copy_offset);
+    try std.testing.expect(snap.panes[0].copy_view == null);
+    freeSnapshot(alloc, snap);
+}
+
+test "integration: paste_buffer no-op without buffer" {
+    const alloc = std.testing.allocator;
+    var path_buf: [128]u8 = undefined;
+    const path = std.fmt.bufPrint(&path_buf, "/tmp/climux-it-paste-noop-{d}.sock", .{pty.myPid()}) catch unreachable;
+    const pid = try spawnTestServer(path);
+    defer killServerChild(pid);
+    const fd = try connectRetry(path);
+    defer pty.closeFd(fd);
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(alloc);
+    try sendHello(alloc, fd, "pno", 80, 24);
+    var snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    freeSnapshot(alloc, snap);
+    try sendAction(alloc, fd, .paste_buffer);
+    try sendAction(alloc, fd, .copy_mode);
+    snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    freeSnapshot(alloc, snap);
+}
+
+test "integration: wheel does not enter copy mode on alt screen" {
+    const alloc = std.testing.allocator;
+    var path_buf: [128]u8 = undefined;
+    const path = std.fmt.bufPrint(&path_buf, "/tmp/climux-it-wheel-alt-{d}.sock", .{pty.myPid()}) catch unreachable;
+    const pid = try spawnTestServer(path);
+    defer killServerChild(pid);
+    const fd = try connectRetry(path);
+    defer pty.closeFd(fd);
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(alloc);
+    try sendHello(alloc, fd, "walt", 80, 24);
+    var snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    freeSnapshot(alloc, snap);
+    try sendTag(alloc, fd, .input, "printf '\\033[?1049h\\033[2J'\n");
+    drainFrames(alloc, fd, &buf);
+    try sendMouse(alloc, fd, .{ .kind = protocol.MouseKind.wheel_up, .button = 3, .mods = 0, .x = 1, .y = 1 });
+    // alt screen has no history: wheel should no-op. Server should still answer next action.
+    try sendAction(alloc, fd, .copy_exit);
+    snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    try std.testing.expectEqual(@as(u16, 0), snap.panes[0].copy_offset);
+    freeSnapshot(alloc, snap);
+}
+
 test "integration: mouse press clears stale rect selection mode" {
     const alloc = std.testing.allocator;
     var path_buf: [128]u8 = undefined;

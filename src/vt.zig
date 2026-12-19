@@ -1666,6 +1666,7 @@ pub const Grid = struct {
 /// cp==0 cells are skipped; rows are joined with `\n`.
 pub fn selectionText(g: *Grid, x0: usize, x1: usize, y0: usize, y1: usize, offset: usize, linear: bool) ![]u8 {
     var list = std.ArrayList(u8).empty;
+    if (y1 < y0) return list.toOwnedSlice(g.alloc);
     for (y0..y1 + 1) |y| {
         if (y > y0) try list.append(g.alloc, '\n');
         const sx: usize = if (linear and y == y0) x0 else if (linear) 0 else x0;
@@ -2149,6 +2150,61 @@ test "DSR CPR reports current cursor after moves" {
     defer resp.deinit(a);
     try g.feed("\x1b[2;3H\x1b[6n", &resp);
     try std.testing.expectEqualStrings("\x1b[2;3R", resp.items);
+}
+
+test "DSR DECXCPR ?6n reports cursor position" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 10, 5);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("\x1b[2;4H\x1b[?6n", &resp);
+    try std.testing.expectEqualStrings("\x1b[?2;4R", resp.items);
+}
+
+test "DSR 5n and ?5n report device ok" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 10, 5);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("\x1b[5n\x1b[?5n", &resp);
+    try std.testing.expectEqualStrings("\x1b[0n\x1b[?0n", resp.items);
+}
+
+test "selectionText returns empty for invalid range" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 4, 2);
+    defer g.deinit();
+    const t = try selectionText(g, 0, 1, 2, 1, 0, false);
+    defer a.free(t);
+    try std.testing.expectEqualStrings("", t);
+}
+
+test "DECSTR resets mouse/focus/paste flags" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 10, 3);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("\x1b[?1000h\x1b[?1006h\x1b[?1004h\x1b[?2004h", &resp);
+    try g.feed("\x1b[!p", &resp);
+    resp.clearRetainingCapacity();
+    try g.feed("\x1b[?1000$p\x1b[?1006$p\x1b[?1004$p\x1b[?2004$p", &resp);
+    try std.testing.expectEqualStrings("\x1b[?1000;2$y\x1b[?1006;2$y\x1b[?1004;2$y\x1b[?2004;2$y", resp.items);
+}
+
+test "DECRQM reports bracketed paste toggle" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 10, 3);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("\x1b[?2004h\x1b[?2004$p", &resp);
+    try std.testing.expectEqualStrings("\x1b[?2004;1$y", resp.items);
+    resp.clearRetainingCapacity();
+    try g.feed("\x1b[?2004l\x1b[?2004$p", &resp);
+    try std.testing.expectEqualStrings("\x1b[?2004;2$y", resp.items);
 }
 
 test "DECRQM reports focus/paste/mouse modes" {
