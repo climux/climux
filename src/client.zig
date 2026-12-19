@@ -3306,6 +3306,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                 const tag = f.tag;
                 const consumed = f.consumed;
                 try inbuf.replaceRange(alloc, 0, consumed, &.{});
+                if (inbuf.items.len == 0 and inbuf.capacity > 64 * 1024) inbuf.shrinkAndFree(alloc, 8192);
                 switch (tag) {
                     .snapshot => cl.applySnapshot(payload) catch {},
                     .pane_output => {

@@ -3038,6 +3038,7 @@ pub const Server = struct {
                             const consumed = f.consumed;
                             const tag = f.tag;
                             cl.buf.replaceRange(s.alloc, 0, consumed, &.{}) catch break;
+                            if (cl.buf.items.len == 0 and cl.buf.capacity > 64 * 1024) cl.buf.shrinkAndFree(s.alloc, 8192);
                             s.handleFrame(cl, tag, payload) catch {};
                             if (cl.close_after) break;
                             if (s.exit) break;
