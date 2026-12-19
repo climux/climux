@@ -957,6 +957,9 @@ pub const Server = struct {
                 cp.anchor = found;
                 cp.cursor = .{ .line = found.line, .col = @min(found.col + qlen -| 1, if (g.cols > 0) g.cols - 1 else 0) };
                 cp.want_col = cp.cursor.col;
+                cp.linewise = false;
+                cp.rect = false;
+                cp.wordwise = false;
                 if (found.line < hlen) {
                     const top = hlen - @min(cp.offset, hlen);
                     const bot = top + g.rows;
