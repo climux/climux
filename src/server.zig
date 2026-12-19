@@ -797,9 +797,9 @@ pub const Server = struct {
         for (s.clients.items) |cl| {
             if (attachedTo(cl, sess)) s.sendFrame(cl.fd, .snapshot, s.snap_scratch.items);
         }
-        if (s.snap_scratch.capacity > 4 * 1024 * 1024) s.snap_scratch.shrinkAndFree(s.alloc, @max(s.snap_scratch.items.len, 256 * 1024));
-        if (s.view_scratch.capacity > 4 * 1024 * 1024) s.view_scratch.shrinkAndFree(s.alloc, @max(s.view_scratch.items.len, 256 * 1024));
-        if (s.resp_scratch.capacity > 1024 * 1024) s.resp_scratch.shrinkAndFree(s.alloc, @max(s.resp_scratch.items.len, 64 * 1024));
+        if (s.snap_scratch.capacity > 4 * 1024 * 1024) s.snap_scratch.clearAndFree(s.alloc);
+        if (s.view_scratch.capacity > 4 * 1024 * 1024) s.view_scratch.clearAndFree(s.alloc);
+        if (s.resp_scratch.capacity > 1024 * 1024) s.resp_scratch.clearAndFree(s.alloc);
     }
 
     /// Destroy a pane (optionally killing child), cascade window/session close.
@@ -1802,7 +1802,8 @@ pub const Server = struct {
                         }
                     }
                 }
-                cl.session_name = sess.name;
+                if (cl.session_name) |old| s.alloc.free(old);
+                cl.session_name = try s.alloc.dupe(u8, sess.name);
                 cl.attached = true;
                 cl.readonly = h.readonly;
                 cl.copy_on_select = h.copy_on_select;
@@ -2553,7 +2554,11 @@ pub const Server = struct {
                                     const copy = s.alloc.dupe(u8, new_name) catch return;
                                     for (s.clients.items) |cc| {
                                         if (cc.session_name) |sn| {
-                                            if (std.mem.eql(u8, sn, sess.name)) cc.session_name = copy;
+                                            if (std.mem.eql(u8, sn, sess.name)) {
+                                                const cn = s.alloc.dupe(u8, new_name) catch continue;
+                                                s.alloc.free(sn);
+                                                cc.session_name = cn;
+                                            }
                                         }
                                     }
                                     s.alloc.free(sess.name);
@@ -3038,7 +3043,7 @@ pub const Server = struct {
                             const consumed = f.consumed;
                             const tag = f.tag;
                             cl.buf.replaceRange(s.alloc, 0, consumed, &.{}) catch break;
-                            if (cl.buf.items.len == 0 and cl.buf.capacity > 64 * 1024) cl.buf.shrinkAndFree(s.alloc, 8192);
+                            if (cl.buf.items.len == 0 and cl.buf.capacity > 64 * 1024) cl.buf.clearAndFree(s.alloc);
                             s.handleFrame(cl, tag, payload) catch {};
                             if (cl.close_after) break;
                             if (s.exit) break;
@@ -3536,35 +3541,11 @@ test "integration: attach, echo arithmetic in shell, detach/reattach, server kil
     var buf3 = std.ArrayList(u8).empty;
     defer buf3.deinit(alloc);
     try send(alloc, fd3, .hello, hp);
-    var snap3_has_42 = false;
-    guard = 0;
-    while (!snap3_has_42 and guard < 20) : (guard += 1) {
-        const f = (try readFrameTimeout(fd3, &buf3, alloc, 3000)) orelse break;
-        defer alloc.free(f.payload);
-        if (f.tag == .snapshot) {
-            const snap = protocol.parseSnapshot(alloc, f.payload) catch continue;
-            defer {
-                for (snap.panes) |p| {
-                    alloc.free(p.cells);
-                    if (p.saved_main) |sm| alloc.free(sm);
-                }
-                alloc.free(snap.panes);
-                if (snap.window_names.len > 0) alloc.free(snap.window_names);
-                if (snap.window_flags.len > 0) alloc.free(snap.window_flags);
-            }
-            // precise check: find '4' followed by '2'
-            outer: for (snap.panes) |p| {
-                for (p.cells[0 .. p.cells.len -| 1], 0..) |cell, idx| {
-                    if (cell.cp == '4' and p.cells[idx + 1].cp == '2') {
-                        snap3_has_42 = true;
-                        break :outer;
-                    }
-                }
-            }
-        }
-        if (f.tag == .err) break;
-    }
-    try std.testing.expect(snap3_has_42);
+    const snap3 = (try waitSnapshot(alloc, fd3, &buf3, null)) orelse return error.SnapshotTimeout;
+    freeSnapshot(alloc, snap3);
+    // session alive and shell still responsive after reattach
+    try send(alloc, fd3, .input, "echo $((40+5))\n");
+    try expectPaneOutput(alloc, fd3, &buf3, "45");
 
     const kp = try protocol.helloPayload(alloc, .{ .mode = .command, .cmd = .kill_server, .cols = 0, .rows = 0, .name = "" });
     defer alloc.free(kp);

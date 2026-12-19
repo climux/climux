@@ -184,7 +184,10 @@ pub const Parsed = struct { tag: Tag, payload: []const u8, consumed: usize };
 pub fn parseFrame(buf: []const u8) !?Parsed {
     if (buf.len < 4) return null;
     const len: usize = std.mem.readInt(u32, buf[0..4], .little);
-    if (len < 1 or len > max_frame) return error.BadFrame;
+    if (len < 1 or len > max_frame) {
+        std.debug.print("climux: bad frame len={d} buf={d} head={any}\n", .{ len, buf.len, buf[0..@min(buf.len, 16)] });
+        return error.BadFrame;
+    }
     if (buf.len < 4 + len) return null;
     return .{ .tag = @enumFromInt(buf[4]), .payload = buf[5 .. 4 + len], .consumed = 4 + len };
 }

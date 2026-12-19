@@ -1691,7 +1691,7 @@ const Client = struct {
         return (near_x and in_y) or (near_y and in_x);
     }
     fn drawAll(self: *Client) !void {
-        if (self.draw_buf.capacity > 4 * 1024 * 1024) self.draw_buf.shrinkAndFree(self.alloc, 256 * 1024);
+        if (self.draw_buf.capacity > 4 * 1024 * 1024) self.draw_buf.clearAndFree(self.alloc);
         self.draw_buf.clearRetainingCapacity();
         var out = self.draw_buf;
         defer self.draw_buf = out;
@@ -3310,7 +3310,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                 const tag = f.tag;
                 const consumed = f.consumed;
                 try inbuf.replaceRange(alloc, 0, consumed, &.{});
-                if (inbuf.items.len == 0 and inbuf.capacity > 64 * 1024) inbuf.shrinkAndFree(alloc, 8192);
+                if (inbuf.items.len == 0 and inbuf.capacity > 64 * 1024) inbuf.clearAndFree(alloc);
                 switch (tag) {
                     .snapshot => cl.applySnapshot(payload) catch {},
                     .pane_output => {
