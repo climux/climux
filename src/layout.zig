@@ -427,6 +427,44 @@ test "grow clamps at 100/900" {
     try std.testing.expect(!grow(root, 2, 0, 50));
 }
 
+test "compute respects origin offset" {
+    const a = std.testing.allocator;
+    const root = try Node.leaf(a, 1);
+    defer freeTree(a, root);
+    _ = try splitLeaf(root, 1, true, 2, false, a);
+    var placed = std.ArrayList(Placed).empty;
+    defer placed.deinit(a);
+    try compute(root, .{ .x = 5, .y = 3, .w = 20, .h = 7 }, &placed, a);
+    try std.testing.expectEqual(@as(u16, 5), placed.items[0].rect.x);
+    try std.testing.expectEqual(@as(u16, 3), placed.items[0].rect.y);
+}
+
+test "compute tiny rect keeps panes present" {
+    const a = std.testing.allocator;
+    const root = try Node.leaf(a, 1);
+    defer freeTree(a, root);
+    _ = try splitLeaf(root, 1, true, 2, false, a);
+    var placed = std.ArrayList(Placed).empty;
+    defer placed.deinit(a);
+    try compute(root, .{ .x = 0, .y = 0, .w = 2, .h = 1 }, &placed, a);
+    try std.testing.expectEqual(@as(usize, 2), placed.items.len);
+}
+
+test "resizeAtLoose clamps to min pane size" {
+    const a = std.testing.allocator;
+    const root = try Node.leaf(a, 1);
+    defer freeTree(a, root);
+    _ = try splitLeaf(root, 1, true, 2, false, a);
+    _ = resizeAtLoose(root, .{ .x = 0, .y = 0, .w = 20, .h = 5 }, 0, 2);
+    var placed = std.ArrayList(Placed).empty;
+    defer placed.deinit(a);
+    try compute(root, .{ .x = 0, .y = 0, .w = 20, .h = 5 }, &placed, a);
+    for (placed.items) |p| {
+        try std.testing.expect(p.rect.w >= 1);
+        try std.testing.expect(p.rect.h >= 1);
+    }
+}
+
 test "compute ratio 900 on 1000-wide rect does not overflow" {
     const a = std.testing.allocator;
     const root = try Node.leaf(a, 1);
