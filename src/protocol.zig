@@ -3,7 +3,7 @@ const std = @import("std");
 pub const vt = @import("vt.zig");
 
 pub const max_frame = 1 << 20;
-pub const version: u8 = 2;
+pub const version: u8 = 3;
 
 pub const Tag = enum(u8) {
     hello = 1, // client->server: ver, mode, cmd, cols u16, rows u16, name
@@ -427,7 +427,7 @@ pub fn parseSnapshot(alloc: std.mem.Allocator, p: []const u8) !Snapshot {
                 .cursor_row = try r.rd16(), .cursor_col = try r.rd16(),
                 .sel_row_start = try r.rd16(), .sel_row_end = try r.rd16(),
                 .sel_col_start = try r.rd16(), .sel_col_end = try r.rd16(),
-                .linear = if (r.i < r.p.len) ((try r.rd8()) != 0) else false,
+                .linear = (try r.rd8()) != 0,
             };
         }
         if (r.i + 2 <= r.p.len) {
