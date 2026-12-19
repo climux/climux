@@ -2860,6 +2860,12 @@ pub const Server = struct {
                         std.debug.print("climux: restore: could not respawn pane {d}\n", .{sp.id});
                         continue;
                     };
+                    if (s.findPane(sp.id)) |existing| {
+                        if (existing != pane) {
+                            s.discardPane(pane); // corrupt state: duplicate pane id
+                            continue;
+                        }
+                    }
                     pane.id = sp.id;
                     pane.window = win;
                     if (sp.id > max_id) max_id = sp.id;
@@ -2877,7 +2883,8 @@ pub const Server = struct {
                                 for (line, 0..) |cell, ci| {
                                     tmp[ci] = .{ .cp = @intCast(cell.cp), .fg = @intCast(cell.fg), .bg = @intCast(cell.bg), .ul = @intCast(cell.ul), .attrs = cell.attrs };
                                 }
-                                hh.push(tmp);
+                                hh.push(tmp); // History.push copies the line
+                                s.alloc.free(tmp);
                             }
                         }
                     }
@@ -4883,4 +4890,75 @@ test "countMatches counts across history and grid case-insensitively" {
     try g.feed("a\r\nA\r\na", &resp);
     try std.testing.expectEqual(@as(u16, 3), countMatches(g, "a"));
     try std.testing.expectEqual(@as(u16, 0), countMatches(g, "zz"));
+}
+
+test "restore skips duplicate pane ids from corrupt state" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const plen = try tmp.dir.realPath(std.testing.io, &pbuf);
+    const state_path = try std.fmt.allocPrint(aa, "{s}/state.bin", .{pbuf[0..plen]});
+
+    var tree_buf = std.ArrayList(u8).empty;
+    defer tree_buf.deinit(aa);
+    const tree = try layout.Node.leaf(aa, 1);
+    try layout.encode(tree, &tree_buf, aa);
+
+    var panes = [_]state_mod.Pane{
+        .{ .id = 1, .grid_cols = 20, .grid_rows = 5, .cwd = "", .hist_cols = 0, .hist_cells = &.{} },
+        .{ .id = 1, .grid_cols = 20, .grid_rows = 5, .cwd = "", .hist_cols = 0, .hist_cells = &.{} },
+    };
+    const win = state_mod.Window{ .zoomed = false, .active_pane = 1, .tree = tree_buf.items, .panes = &panes, .name = "" };
+    const wins = [_]state_mod.Window{win};
+    const sess = state_mod.Session{ .name = "dup", .cols = 20, .rows = 5, .active_win = 0, .windows = &wins };
+    const sessions = [_]state_mod.Session{sess};
+    const bytes = try state_mod.encode(aa, .{ .sessions = &sessions });
+    try state_mod.save(std.testing.io, state_path, bytes);
+
+    var s = Server{ .alloc = aa, .shell = "/bin/sh", .state_path = state_path, .io = std.testing.io };
+    s.restoreState();
+    defer while (s.panes.items.len > 0) s.discardPane(s.panes.items[0]);
+    try std.testing.expectEqual(@as(usize, 1), s.panes.items.len);
+    try std.testing.expectEqual(@as(usize, 1), s.sessions.items.len);
+}
+
+test "restore clamps out-of-range active window and pane" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const plen = try tmp.dir.realPath(std.testing.io, &pbuf);
+    const state_path = try std.fmt.allocPrint(aa, "{s}/state.bin", .{pbuf[0..plen]});
+
+    var tree_buf = std.ArrayList(u8).empty;
+    defer tree_buf.deinit(aa);
+    const tree = try layout.Node.leaf(aa, 5);
+    try layout.encode(tree, &tree_buf, aa);
+
+    var panes = [_]state_mod.Pane{
+        .{ .id = 5, .grid_cols = 20, .grid_rows = 5, .cwd = "", .hist_cols = 0, .hist_cells = &.{} },
+    };
+    const win = state_mod.Window{ .zoomed = false, .active_pane = 999, .tree = tree_buf.items, .panes = &panes, .name = "" };
+    const wins = [_]state_mod.Window{win};
+    const sess = state_mod.Session{ .name = "clamp", .cols = 20, .rows = 5, .active_win = 9, .windows = &wins };
+    const sessions = [_]state_mod.Session{sess};
+    const bytes = try state_mod.encode(aa, .{ .sessions = &sessions });
+    try state_mod.save(std.testing.io, state_path, bytes);
+
+    var s = Server{ .alloc = aa, .shell = "/bin/sh", .state_path = state_path, .io = std.testing.io };
+    s.restoreState();
+    defer while (s.panes.items.len > 0) s.discardPane(s.panes.items[0]);
+    try std.testing.expectEqual(@as(usize, 1), s.sessions.items.len);
+    const restored = s.sessions.items[0];
+    try std.testing.expectEqual(@as(usize, 0), restored.active_win);
+    try std.testing.expectEqual(@as(u32, 5), restored.windows.items[0].active_pane);
 }

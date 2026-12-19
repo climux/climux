@@ -351,7 +351,7 @@ test "state path precedence: CLIMUX_STATE > XDG_STATE_HOME > HOME" {
 test "state round-trip preserves sessions/windows/panes/history" {
     const a = std.testing.allocator;
     const cells = [_]Cell{
-        .{ .cp = 'A', .fg = 1, .bg = 2, .attrs = 3 },
+        .{ .cp = 'A', .fg = 1, .bg = 2, .ul = 9, .attrs = 3 },
         .{ .cp = 0x1F600, .fg = vt.default_color, .bg = 0, .attrs = 0 },
     };
     const panes = [_]Pane{.{
@@ -405,6 +405,7 @@ test "state round-trip preserves sessions/windows/panes/history" {
     try std.testing.expectEqual(@as(u32, 'A'), p.hist_cells[0].cp);
     try std.testing.expectEqual(@as(u16, 1), p.hist_cells[0].fg);
     try std.testing.expectEqual(@as(u16, 2), p.hist_cells[0].bg);
+    try std.testing.expectEqual(@as(u32, 9), p.hist_cells[0].ul);
     try std.testing.expectEqual(@as(u8, 3), p.hist_cells[0].attrs);
     try std.testing.expectEqual(@as(u32, 0x1F600), p.hist_cells[1].cp);
 }

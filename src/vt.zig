@@ -3488,3 +3488,15 @@ test "OSC 0/2 title query replies with current title" {
     try g.feed("\x1b]2;?\x1b\\", &resp);
     try std.testing.expectEqualStrings("\x1b]2;my title\x07", resp.items);
 }
+
+test "History total grows monotonically while len is capped" {
+    const a = std.testing.allocator;
+    var h = try History.init(a, 2, 4);
+    defer h.deinit();
+    const line = [_]Cell{ .{ .cp = 'x' }, .{}, .{}, .{} };
+    h.push(&line);
+    h.push(&line);
+    h.push(&line);
+    try std.testing.expectEqual(@as(usize, 2), h.len);
+    try std.testing.expectEqual(@as(u64, 3), h.total);
+}
