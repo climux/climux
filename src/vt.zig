@@ -1177,7 +1177,13 @@ pub const Grid = struct {
                 while (i < cnt) : (i += 1) g.putCp(g.last_cp);
             },
             'm' => {
-                if (!g.csi_special) {
+                if (g.csi_private and !g.csi_dollar and n == 1 and params[0] == 4) {
+                    // XTQMODKEYS: CSI ?4m asks for modifyOtherKeys; answer with
+                    // the level we actually track so probing apps don't hang.
+                    var tmp: [32]u8 = undefined;
+                    const s = std.fmt.bufPrint(&tmp, "\x1b[>4;{d}m", .{g.modify_other_keys}) catch "";
+                    try resp.appendSlice(alloc, s);
+                } else if (!g.csi_special) {
                     g.sgr(params);
                 } else if (g.csi_len > 0 and g.csi_buf[0] == '>' and paramOr(params, 0, 0) == 4) {
                     // modifyOtherKeys: CSI > 4 ; level m
@@ -1332,6 +1338,9 @@ pub const Grid = struct {
                 try resp.appendSlice(alloc, "\x1b[?1;2c");
             } else if (!g.csi_private and !g.csi_dollar and g.csi_len > 0 and g.csi_buf[0] == '>' and (n == 0 or params[0] == 0)) {
                 try resp.appendSlice(alloc, "\x1b[>0;10;0c");
+            } else if (!g.csi_private and !g.csi_dollar and g.csi_len > 0 and g.csi_buf[0] == '=' and (n == 0 or params[0] == 0)) {
+                // DA3: report a zero unit id (DECRPTUI).
+                try resp.appendSlice(alloc, "\x1bP!|00000000\x1b\\");
             },
             // DECRQM: report actual state for modes we track. DECSTR: soft reset.
             'p' => if (g.csi_private and g.csi_dollar) {
@@ -1430,9 +1439,19 @@ pub const Grid = struct {
             const s = std.fmt.bufPrint(&tmp, "\x1b]4;{d};rgb:8080/8080/8080\x07", .{idx}) catch return;
             try resp.appendSlice(alloc, s);
         }
-        // OSC 0/2: set window/pane title
+        // OSC 0/2: query or set window/pane title
         if (p.len > 2 and (std.mem.startsWith(u8, p, "0;") or std.mem.startsWith(u8, p, "2;"))) {
             const t = p[2..];
+            if (std.mem.eql(u8, t, "?")) {
+                const qcode: u8 = if (std.mem.startsWith(u8, p, "2;")) '2' else '0';
+                try resp.append(alloc, 0x1b);
+                try resp.append(alloc, ']');
+                try resp.append(alloc, qcode);
+                try resp.append(alloc, ';');
+                try resp.appendSlice(alloc, g.title);
+                try resp.append(alloc, 0x07);
+                return;
+            }
             if (g.title.len > 0) g.alloc.free(g.title);
             g.title = g.alloc.dupe(u8, t) catch &.{};
             return;
@@ -3420,4 +3439,52 @@ test "origin-mode CUP VPA and HVP clamp to scroll region" {
     try g.feed("\x1b[9;9f", &resp); // HVP beyond both
     try std.testing.expectEqual(@as(usize, 3), g.cy);
     try std.testing.expectEqual(@as(usize, 5), g.cx);
+}
+
+test "XTQMODKEYS query reports current modifyOtherKeys level" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 4, 1);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+
+    try g.feed("\x1b[?4m", &resp);
+    try std.testing.expectEqualStrings("\x1b[>4;0m", resp.items);
+    resp.clearRetainingCapacity();
+
+    try g.feed("\x1b[>4;2m", &resp);
+    try std.testing.expectEqual(@as(u8, 2), g.modify_other_keys);
+    resp.clearRetainingCapacity();
+    try g.feed("\x1b[?4m", &resp);
+    try std.testing.expectEqualStrings("\x1b[>4;2m", resp.items);
+}
+
+test "DA3 tertiary device attributes reply" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 4, 1);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+
+    try g.feed("\x1b[=c", &resp);
+    try std.testing.expectEqualStrings("\x1bP!|00000000\x1b\\", resp.items);
+    resp.clearRetainingCapacity();
+    try g.feed("\x1b[=0c", &resp);
+    try std.testing.expectEqualStrings("\x1bP!|00000000\x1b\\", resp.items);
+}
+
+test "OSC 0/2 title query replies with current title" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 4, 1);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+
+    try g.feed("\x1b]0;my title\x07", &resp);
+    resp.clearRetainingCapacity();
+    try g.feed("\x1b]0;?\x07", &resp);
+    try std.testing.expectEqualStrings("\x1b]0;my title\x07", resp.items);
+    resp.clearRetainingCapacity();
+    try g.feed("\x1b]2;?\x1b\\", &resp);
+    try std.testing.expectEqualStrings("\x1b]2;my title\x07", resp.items);
 }
