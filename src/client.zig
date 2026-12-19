@@ -2347,11 +2347,13 @@ fn flushPaste(cl: *Client, alloc: std.mem.Allocator, fd: i32) void {
         } else {
             const want_bracket = if (cl.activePane()) |ap| ap.bracketed_paste else false;
             if (want_bracket) {
+                var stack = std.heap.stackFallback(4096, alloc);
+                const a = stack.get();
                 var buf = std.ArrayList(u8).empty;
-                defer buf.deinit(alloc);
-                buf.appendSlice(alloc, "\x1b[200~") catch return;
-                buf.appendSlice(alloc, payload) catch return;
-                buf.appendSlice(alloc, "\x1b[201~") catch return;
+                defer buf.deinit(a);
+                buf.appendSlice(a, "\x1b[200~") catch return;
+                buf.appendSlice(a, payload) catch return;
+                buf.appendSlice(a, "\x1b[201~") catch return;
                 sendFrame(alloc, fd, .input, buf.items) catch {};
             } else {
                 sendFrame(alloc, fd, .input, payload) catch {};
