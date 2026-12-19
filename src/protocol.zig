@@ -459,6 +459,7 @@ pub fn parseSnapshot(alloc: std.mem.Allocator, p: []const u8) !Snapshot {
         cwd = try r.take(clen);
     }
     var window_names: []const []const u8 = &.{};
+    errdefer if (window_names.len > 0) alloc.free(window_names);
     if (r.i < r.p.len and wc > 0) {
         const names = try alloc.alloc([]const u8, wc);
         var ok: usize = 0;
@@ -474,10 +475,15 @@ pub fn parseSnapshot(alloc: std.mem.Allocator, p: []const u8) !Snapshot {
         window_names = names;
     }
     var window_flags: []const u8 = &.{};
+    errdefer if (window_flags.len > 0) alloc.free(window_flags);
     if (wc > 0 and r.i + wc <= r.p.len) {
         window_flags = try alloc.dupe(u8, try r.take(wc));
     }
     var links: []const []u8 = &.{};
+    errdefer {
+        for (links) |s| alloc.free(s);
+        if (links.len > 0) alloc.free(links);
+    }
     if (r.i + 2 <= r.p.len) {
         const lc = try r.rd16();
         const arr = try alloc.alloc([]u8, lc);

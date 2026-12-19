@@ -1172,7 +1172,7 @@ pub const Grid = struct {
                 g.pending_wrap = false;
             },
             'b' => if (!g.csi_special) {
-                const cnt: usize = @intCast(@max(0, p0));
+                const cnt: usize = @min(@as(usize, @intCast(@max(0, p0))), @as(usize, g.rows) * g.cols);
                 var i: usize = 0;
                 while (i < cnt) : (i += 1) g.putCp(g.last_cp);
             },

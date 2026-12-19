@@ -227,7 +227,7 @@ fn parseKeyToken(tok: []const u8) ?u8 {
     if (tok.len == 1) return tok[0];
     if (parsePrefix(tok)) |b| return b;
     if (std.ascii.eqlIgnoreCase(tok, "Space")) return ' ';
-    if (std.ascii.eqlIgnoreCase(tok, "BSpace") or std.ascii.eqlIgnoreCase(tok, "BSpace")) return 0x7f;
+    if (std.ascii.eqlIgnoreCase(tok, "BSpace") or std.ascii.eqlIgnoreCase(tok, "Backspace") or std.ascii.eqlIgnoreCase(tok, "BS")) return 0x7f;
     return null;
 }
 
@@ -1457,4 +1457,13 @@ test "source-file self-reference stops at depth limit" {
     defer env.deinit();
     const code = try sourceFile(a, io, &env, path, 0);
     try std.testing.expectEqual(@as(u8, 1), code);
+}
+
+test "config: bind Backspace/BSpace map to DEL" {
+    const a = parseOutput("bind-key -T copy-mode Backspace copy_exit\n");
+    try std.testing.expectEqual(protocol.Action.copy_exit, a.copy_binds[0x7f].?.action);
+    const b = parseOutput("bind-key -T copy-mode BSpace copy_left\n");
+    try std.testing.expectEqual(protocol.Action.copy_left, b.copy_binds[0x7f].?.action);
+    const c = parseOutput("bind-key -T copy-mode BS copy_up\n");
+    try std.testing.expectEqual(protocol.Action.copy_up, c.copy_binds[0x7f].?.action);
 }

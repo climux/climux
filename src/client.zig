@@ -475,7 +475,7 @@ const CopyInput = struct {
                 switch (b) {
                     '[' => self.state = .csi,
                     'O' => self.state = .ss3,
-                    else => return .copy_exit,
+                    else => return .copy_cancel,
                 }
                 return null;
             },
@@ -592,6 +592,10 @@ test "CopyInput maps copy-mode keys and escape forms" {
     var ci = CopyInput{};
     try std.testing.expect(ci.feed(0x1b) == null);
     try std.testing.expectEqual(protocol.Action.copy_cancel, ci.flush().?);
+    // ESC followed by unknown key cancels (does not exit copy mode).
+    var ci2 = CopyInput{};
+    try std.testing.expect(ci2.feed(0x1b) == null);
+    try std.testing.expectEqual(protocol.Action.copy_cancel, ci2.feed('x').?);
 }
 
 test "clipboardSeq encodes OSC 52 with base64" {
