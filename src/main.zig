@@ -136,21 +136,25 @@ pub fn main(init: std.process.Init) void {
     }
 
     const wants_help = items.len > 0 and (std.mem.eql(u8, items[0], "help") or std.mem.eql(u8, items[0], "--help") or std.mem.eql(u8, items[0], "-h"));
+    const skip_server = !wants_help and items.len > 0 and (
+        (std.mem.eql(u8, items[0], "server") and items.len >= 2 and (std.mem.eql(u8, items[1], "status") or std.mem.eql(u8, items[1], "path") or std.mem.eql(u8, items[1], "restart"))) or
+        (std.mem.eql(u8, items[0], "layout") and items.len >= 2 and std.mem.eql(u8, items[1], "new"))
+    );
 
     const sock_path = if (wants_help) "" else pty.socketPathNamed(alloc, socket_name, socket_path_opt) catch |e| die(e);
     defer if (!wants_help) alloc.free(sock_path);
     var cfg: config.Config = .{};
-    if (!wants_help) {
+    if (!wants_help and !skip_server) {
         client.ensureServer(alloc, sock_path) catch |e| die(e);
         if (init.environ_map.get("CLIMUX_HOOK") == null) {
             cfg = config.load(init.arena.allocator(), init.io, init.environ_map); // hook: server is up
         }
     }
     var target_buf: [24]u8 = undefined;
-    const default_target = if (init.environ_map.get("CLIMUX_PANE")) |p|
-        (std.fmt.bufPrint(&target_buf, "%{s}", .{p}) catch "default")
-    else
-        "default";
+    const default_target = if (init.environ_map.get("CLIMUX_PANE")) |p| blk: {
+        if (p.len == 0) break :blk "default";
+        break :blk std.fmt.bufPrint(&target_buf, "%{s}", .{p}) catch "default";
+    } else "default";
     var app: App = .{ .init = init, .alloc = alloc, .sock_path = if (wants_help) &.{} else sock_path, .cfg = cfg, .default_target = default_target };
     var diag: cli.Diag = .{};
 
@@ -308,7 +312,7 @@ fn runServerRestart(ctx: *cli.Context) !u8 {
         return 1;
     }
     if (client.serverRunning(a.sock_path)) {
-        _ = client.runCommand(a.alloc, a.sock_path, .kill_server, "") catch {};
+        client.stopServer(a.alloc, a.sock_path);
         var i: usize = 0;
         while (i < 80) : (i += 1) {
             pty.sleepMs(50);
@@ -436,11 +440,11 @@ fn runPaneSend(ctx: *cli.Context) !u8 {
         const p = pos[i];
         if (std.mem.eql(u8, p, "-t") and i + 1 < pos.len) { i += 1; t = pos[i]; got_target = true; continue; }
         if (std.mem.eql(u8, p, "-l")) continue; // literal (default)
-        if (!got_target) { t = p; got_target = true; continue; }
+        if (!got_target and (pos.len - i > 1 or std.mem.eql(u8, a.default_target, "default"))) { t = p; got_target = true; continue; }
         if (text.items.len > 0) try text.append(a.alloc, ' ');
         try text.appendSlice(a.alloc, p);
     }
-    if (!got_target or text.items.len == 0) { std.debug.print("climux: pane send needs TARGET TEXT...\n", .{}); return 1; }
+    if (text.items.len == 0) { std.debug.print("climux: pane send needs TEXT (or -t TARGET TEXT)\n", .{}); return 1; }
     return try client.runCommandWithDir(a.alloc, a.sock_path, .send_keys, t, text.items);
 }
 fn runPaneCapture(ctx: *cli.Context) !u8 {
@@ -865,6 +869,10 @@ fn runLayoutNew(ctx: *cli.Context) !u8 {
         std.debug.print("climux: layout: invalid name '{s}'\n", .{name});
         return 1;
     }
+    if (!config.validLayoutPath(script)) {
+        std.debug.print("climux: layout: bad script path\n", .{});
+        return 1;
+    }
     std.Io.Dir.cwd().access(a.init.io, script, .{}) catch {
         std.debug.print("climux: layout: script not found: {s}\n", .{script});
         return 1;
@@ -1002,7 +1010,7 @@ const pane_respawn = cli.Command{ .name = "respawn", .about = "Respawn pane: pan
 const pane_list = cli.Command{ .name = "list", .about = "List panes: pane list [TARGET]", .run = runPaneList };
 const pane_kill = cli.Command{ .name = "kill", .about = "Kill pane: pane kill TARGET", .run = runPaneKill };
 const pane_select = cli.Command{ .name = "select", .about = "Select pane: pane select TARGET", .run = runPaneSelect };
-const pane_send = cli.Command{ .name = "send", .about = "Send text: pane send TARGET TEXT...", .run = runPaneSend };
+const pane_send = cli.Command{ .name = "send", .about = "Send text: pane send [-t TARGET] TEXT...", .run = runPaneSend };
 const pane_capture = cli.Command{ .name = "capture", .about = "Capture pane text: pane capture [TARGET]", .run = runPaneCapture };
 const pane_id = cli.Command{ .name = "id", .about = "Print active pane id: pane id [TARGET]", .run = runPaneId };
 const pane_title = cli.Command{ .name = "title", .about = "Print active pane title: pane title [TARGET]", .run = runPaneTitle };

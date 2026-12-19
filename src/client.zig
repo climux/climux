@@ -93,6 +93,25 @@ pub fn serverRunning(path: []const u8) bool {
     }
 }
 
+pub fn stopServer(alloc: std.mem.Allocator, sock_path: []const u8) void {
+    const fd = pty.connectUnix(sock_path) catch return;
+    defer pty.closeFd(fd);
+    sendHello(alloc, fd, .{ .mode = .command, .cmd = .kill_server, .cols = 0, .rows = 0, .name = "", .dir = "" }) catch return;
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(alloc);
+    var tmp: [256]u8 = undefined;
+    while (true) {
+        if (protocol.parseFrame(buf.items) catch null) |f| {
+            if (f.tag == .result or f.tag == .err) return;
+            buf.replaceRange(alloc, 0, f.consumed, &.{}) catch return;
+            continue;
+        }
+        const n = pty.readFd(fd, &tmp) catch return;
+        if (n == 0) return;
+        buf.appendSlice(alloc, tmp[0..n]) catch return;
+    }
+}
+
 /// Connect, spawning the daemon if needed (stale socket: unlink + respawn once).
 pub fn ensureServer(alloc: std.mem.Allocator, path: []const u8) !void {
     _ = alloc;

@@ -553,6 +553,12 @@ pub fn validLayoutName(name: []const u8) bool {
     return true;
 }
 
+pub fn validLayoutPath(value: []const u8) bool {
+    if (value.len == 0) return false;
+    for (value) |c| if (c < 0x20 or c == 0x7f) return false;
+    return true;
+}
+
 pub fn layoutGet(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, name: []const u8) !?[]u8 {
     if (!validLayoutName(name)) return null;
     const found = try layoutsPath(alloc, env);
@@ -564,12 +570,14 @@ pub fn layoutGet(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.E
     };
     defer alloc.free(content);
     var end = content.len;
-    while (end > 0 and content[end - 1] == '\n') end -= 1;
+    while (end > 0 and (content[end - 1] == '\n' or content[end - 1] == '\r')) end -= 1;
     var lines = std.mem.splitScalar(u8, content[0..end], '\n');
     var out: ?[]u8 = null;
-    while (lines.next()) |line| {
+    while (lines.next()) |raw| {
+        const line = std.mem.trimEnd(u8, raw, "\r");
         if (line.len > name.len and std.mem.startsWith(u8, line, name) and line[name.len] == '=') {
             const v = line[name.len + 1 ..];
+            if (!validLayoutPath(v)) continue;
             if (out) |o| alloc.free(o);
             out = try alloc.dupe(u8, v);
         }
@@ -578,6 +586,7 @@ pub fn layoutGet(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.E
 }
 
 pub fn layoutSet(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, name: []const u8, value: []const u8) !void {
+    if (!validLayoutName(name) or !validLayoutPath(value)) return error.InvalidLayout;
     const found = try layoutsPath(alloc, env);
     const path = found orelse return error.NoPath;
     defer alloc.free(path);
@@ -592,6 +601,10 @@ pub fn layoutSet(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.E
 }
 
 pub fn runHookPath(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, hook_path: []const u8) !u8 {
+    if (!validLayoutPath(hook_path)) {
+        std.debug.print("climux: layout: bad path\n", .{});
+        return 1;
+    }
     std.Io.Dir.cwd().access(io, hook_path, .{}) catch |e| switch (e) {
         error.FileNotFound => {
             std.debug.print("climux: layout: not found: {s}\n", .{hook_path});

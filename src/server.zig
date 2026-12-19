@@ -1885,8 +1885,8 @@ pub const Server = struct {
                         cl.close_after = true;
                     },
                     .list_buffers => {
-                        const name = if (h.name.len > 0) h.name else "default";
-                        const sess = s.findSession(name) orelse { s.sendText(cl.fd, .err, "no such session"); cl.close_after = true; return; };
+                        const t = s.resolveTarget(if (h.name.len > 0) h.name else "default") orelse { s.sendText(cl.fd, .err, "no such session"); cl.close_after = true; return; };
+                        const sess = t.sess;
                         var out = std.ArrayList(u8).empty;
                         defer out.deinit(s.alloc);
                         if (sess.paste_buf) |b| {
@@ -1898,14 +1898,14 @@ pub const Server = struct {
                         cl.close_after = true;
                     },
                     .show_buffer => {
-                        const name = if (h.name.len > 0) h.name else "default";
-                        const sess = s.findSession(name) orelse { s.sendText(cl.fd, .err, "no such session"); cl.close_after = true; return; };
+                        const t = s.resolveTarget(if (h.name.len > 0) h.name else "default") orelse { s.sendText(cl.fd, .err, "no such session"); cl.close_after = true; return; };
+                        const sess = t.sess;
                         if (sess.paste_buf) |b| s.sendText(cl.fd, .result, b) else s.sendText(cl.fd, .err, "no buffer");
                         cl.close_after = true;
                     },
                     .detach_session => {
-                        const name = if (h.name.len > 0) h.name else "default";
-                        const sess = s.findSession(name) orelse { s.sendText(cl.fd, .err, "no such session"); cl.close_after = true; return; };
+                        const t = s.resolveTarget(if (h.name.len > 0) h.name else "default") orelse { s.sendText(cl.fd, .err, "no such session"); cl.close_after = true; return; };
+                        const sess = t.sess;
                         for (s.clients.items) |ccl| {
                             if (!attachedTo(ccl, sess)) continue;
                             s.sendText(ccl.fd, .exit, "detached");
