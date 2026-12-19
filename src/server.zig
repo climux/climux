@@ -952,10 +952,11 @@ pub const Server = struct {
             const start = if (forward) cp.cursor else (cp.anchor orelse cp.cursor);
             if (searchPane(g, query, start, forward)) |found| {
                 var qlen: usize = 0;
+                var qwidth: usize = 0;
                 var it2: std.unicode.Utf8Iterator = .{ .bytes = query, .i = 0 };
-                while (it2.nextCodepoint()) |_| qlen += 1;
+                while (it2.nextCodepoint()) |ucp| { qlen += 1; qwidth += @as(usize, g.charWidth(ucp)); }
                 cp.anchor = found;
-                cp.cursor = .{ .line = found.line, .col = @min(found.col + qlen -| 1, if (g.cols > 0) g.cols - 1 else 0) };
+                cp.cursor = .{ .line = found.line, .col = @min(found.col + qwidth -| 1, if (g.cols > 0) g.cols - 1 else 0) };
                 cp.want_col = cp.cursor.col;
                 cp.linewise = false;
                 cp.rect = false;
@@ -4221,6 +4222,213 @@ test "integration: copy-mode selection yank sends clipboard and exits" {
     try std.testing.expect(!got_clip);
 }
 
+test "integration: copy_search_next repeats last search" {
+    const alloc = std.testing.allocator;
+    var path_buf: [128]u8 = undefined;
+    const path = std.fmt.bufPrint(&path_buf, "/tmp/climux-it-snext-{d}.sock", .{pty.myPid()}) catch unreachable;
+    const pid = try spawnTestServer(path);
+    defer killServerChild(pid);
+    const fd = try connectRetry(path);
+    defer pty.closeFd(fd);
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(alloc);
+    try sendHello(alloc, fd, "snext", 80, 24);
+    var snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    freeSnapshot(alloc, snap);
+    try sendTag(alloc, fd, .input, "printf 'one two one\\n'\n");
+    try expectPaneOutput(alloc, fd, &buf, "one two one");
+    drainFrames(alloc, fd, &buf);
+    try sendAction(alloc, fd, .copy_mode);
+    snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    freeSnapshot(alloc, snap);
+    try sendAction(alloc, fd, .copy_up);
+    snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    freeSnapshot(alloc, snap);
+    try sendAction(alloc, fd, .copy_line_start);
+    snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    freeSnapshot(alloc, snap);
+    try sendTag(alloc, fd, .search, "\x00one");
+    drainFrames(alloc, fd, &buf);
+    try sendAction(alloc, fd, .copy_search_next);
+    drainFrames(alloc, fd, &buf);
+    try sendAction(alloc, fd, .copy_yank);
+    const clip = (try waitFrameTag(alloc, fd, &buf, .clipboard, 40)) orelse return error.ClipboardTimeout;
+    defer alloc.free(clip.payload);
+    try std.testing.expectEqualStrings("one", clip.payload);
+}
+
+test "integration: copy_search_next no-ops without prior search" {
+    const alloc = std.testing.allocator;
+    var path_buf: [128]u8 = undefined;
+    const path = std.fmt.bufPrint(&path_buf, "/tmp/climux-it-snone-{d}.sock", .{pty.myPid()}) catch unreachable;
+    const pid = try spawnTestServer(path);
+    defer killServerChild(pid);
+    const fd = try connectRetry(path);
+    defer pty.closeFd(fd);
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(alloc);
+    try sendHello(alloc, fd, "snone", 80, 24);
+    var snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    freeSnapshot(alloc, snap);
+    try sendAction(alloc, fd, .copy_mode);
+    snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    freeSnapshot(alloc, snap);
+    try sendAction(alloc, fd, .copy_search_next);
+    try sendAction(alloc, fd, .copy_search_prev);
+    try sendAction(alloc, fd, .copy_exit);
+    snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    try std.testing.expectEqual(@as(u16, 0), snap.panes[0].copy_offset);
+    freeSnapshot(alloc, snap);
+}
+
+test "integration: search match yank preserves wide char" {
+    const alloc = std.testing.allocator;
+    var path_buf: [128]u8 = undefined;
+    const path = std.fmt.bufPrint(&path_buf, "/tmp/climux-it-swide-{d}.sock", .{pty.myPid()}) catch unreachable;
+    const pid = try spawnTestServer(path);
+    defer killServerChild(pid);
+    const fd = try connectRetry(path);
+    defer pty.closeFd(fd);
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(alloc);
+    try sendHello(alloc, fd, "swide", 80, 24);
+    var snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    freeSnapshot(alloc, snap);
+    try sendTag(alloc, fd, .input, "printf 'A\\xe7\\x95\\x8cB\\n'\n");
+    try expectPaneOutput(alloc, fd, &buf, "A");
+    drainFrames(alloc, fd, &buf);
+    try sendAction(alloc, fd, .copy_mode);
+    snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    freeSnapshot(alloc, snap);
+    try sendAction(alloc, fd, .copy_up);
+    snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    freeSnapshot(alloc, snap);
+    try sendAction(alloc, fd, .copy_line_start);
+    snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    freeSnapshot(alloc, snap);
+    try sendTag(alloc, fd, .search, "\x00\xE7\x95\x8C");
+    drainFrames(alloc, fd, &buf);
+    try sendAction(alloc, fd, .copy_yank);
+    const clip = (try waitFrameTag(alloc, fd, &buf, .clipboard, 40)) orelse return error.ClipboardTimeout;
+    defer alloc.free(clip.payload);
+    try std.testing.expectEqualStrings("界", clip.payload);
+}
+
+test "integration: linewise yank copies full row content" {
+    const alloc = std.testing.allocator;
+    var path_buf: [128]u8 = undefined;
+    const path = std.fmt.bufPrint(&path_buf, "/tmp/climux-it-liney-{d}.sock", .{pty.myPid()}) catch unreachable;
+    const pid = try spawnTestServer(path);
+    defer killServerChild(pid);
+    const fd = try connectRetry(path);
+    defer pty.closeFd(fd);
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(alloc);
+    try sendHello(alloc, fd, "ly", 20, 6);
+    var snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    freeSnapshot(alloc, snap);
+    try sendTag(alloc, fd, .input, "printf 'HELLO\\n'\n");
+    try expectPaneOutput(alloc, fd, &buf, "HELLO");
+    drainFrames(alloc, fd, &buf);
+    try sendAction(alloc, fd, .copy_mode);
+    snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    freeSnapshot(alloc, snap);
+    try sendAction(alloc, fd, .copy_up);
+    snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    freeSnapshot(alloc, snap);
+    try sendAction(alloc, fd, .copy_yank_line);
+    const clip = (try waitFrameTag(alloc, fd, &buf, .clipboard, 40)) orelse return error.ClipboardTimeout;
+    defer alloc.free(clip.payload);
+    try std.testing.expect(std.mem.indexOf(u8, clip.payload, "HELLO") != null);
+}
+
+test "integration: rectangular selection yank copies block" {
+    const alloc = std.testing.allocator;
+    var path_buf: [128]u8 = undefined;
+    const path = std.fmt.bufPrint(&path_buf, "/tmp/climux-it-rect-{d}.sock", .{pty.myPid()}) catch unreachable;
+    const pid = try spawnTestServer(path);
+    defer killServerChild(pid);
+    const fd = try connectRetry(path);
+    defer pty.closeFd(fd);
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(alloc);
+    try sendHello(alloc, fd, "rect", 80, 24);
+    var snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    freeSnapshot(alloc, snap);
+    try sendTag(alloc, fd, .input, "printf 'ABCD\\nEFGH\\n'\n");
+    try expectPaneOutput(alloc, fd, &buf, "EFGH");
+    drainFrames(alloc, fd, &buf);
+    try sendAction(alloc, fd, .copy_mode);
+    snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    freeSnapshot(alloc, snap);
+    try sendAction(alloc, fd, .copy_up);
+    snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    freeSnapshot(alloc, snap);
+    try sendAction(alloc, fd, .copy_up);
+    snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    freeSnapshot(alloc, snap);
+    try sendAction(alloc, fd, .copy_line_start);
+    snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    freeSnapshot(alloc, snap);
+    try sendAction(alloc, fd, .copy_right);
+    snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    freeSnapshot(alloc, snap);
+    try sendAction(alloc, fd, .copy_toggle_rect);
+    snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    freeSnapshot(alloc, snap);
+    try sendAction(alloc, fd, .copy_down);
+    snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    freeSnapshot(alloc, snap);
+    try sendAction(alloc, fd, .copy_right);
+    snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    freeSnapshot(alloc, snap);
+    try sendAction(alloc, fd, .copy_yank);
+    const clip = (try waitFrameTag(alloc, fd, &buf, .clipboard, 40)) orelse return error.ClipboardTimeout;
+    defer alloc.free(clip.payload);
+    try std.testing.expectEqualStrings("BC\nFG", clip.payload);
+}
+
+test "integration: search match yank is charwise after linewise toggle" {
+    const alloc = std.testing.allocator;
+    var path_buf: [128]u8 = undefined;
+    const path = std.fmt.bufPrint(&path_buf, "/tmp/climux-it-search-lw-{d}.sock", .{pty.myPid()}) catch unreachable;
+    const pid = try spawnTestServer(path);
+    defer killServerChild(pid);
+
+    const fd = try connectRetry(path);
+    defer pty.closeFd(fd);
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(alloc);
+
+    try sendHello(alloc, fd, "srch", 80, 24);
+    var snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    freeSnapshot(alloc, snap);
+
+    try sendTag(alloc, fd, .input, "printf 'hello world\\n'\n");
+    try expectPaneOutput(alloc, fd, &buf, "hello world");
+    drainFrames(alloc, fd, &buf);
+
+    try sendAction(alloc, fd, .copy_mode);
+    snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    freeSnapshot(alloc, snap);
+    try sendAction(alloc, fd, .copy_up);
+    snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    freeSnapshot(alloc, snap);
+    try sendAction(alloc, fd, .copy_line_start);
+    snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    freeSnapshot(alloc, snap);
+    try sendAction(alloc, fd, .copy_toggle_line); // stale linewise mode
+    snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    freeSnapshot(alloc, snap);
+
+    try sendTag(alloc, fd, .search, "\x00world"); // forward search
+    drainFrames(alloc, fd, &buf);
+    try sendAction(alloc, fd, .copy_yank);
+    const clip = (try waitFrameTag(alloc, fd, &buf, .clipboard, 40)) orelse return error.ClipboardTimeout;
+    defer alloc.free(clip.payload);
+    try std.testing.expectEqualStrings("world", clip.payload);
+}
+
 test "copy cursor follows history ring drops" {
     const a = std.testing.allocator;
     const g = try vt.Grid.init(a, 4, 2);
@@ -4332,6 +4540,40 @@ test "integration: mouse wheel scrolls, drag selects and yanks" {
     try std.testing.expectEqual(@as(u16, 0), snap.panes[0].copy_offset);
     try std.testing.expect(snap.panes[0].copy_view == null);
     freeSnapshot(alloc, snap);
+}
+
+test "integration: mouse press clears stale rect selection mode" {
+    const alloc = std.testing.allocator;
+    var path_buf: [128]u8 = undefined;
+    const path = std.fmt.bufPrint(&path_buf, "/tmp/climux-it-mrect-{d}.sock", .{pty.myPid()}) catch unreachable;
+    const pid = try spawnTestServer(path);
+    defer killServerChild(pid);
+    const fd = try connectRetry(path);
+    defer pty.closeFd(fd);
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(alloc);
+    try sendHello(alloc, fd, "mr", 80, 24);
+    var snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    freeSnapshot(alloc, snap);
+    try sendTag(alloc, fd, .input, "printf 'ABCDE\\nFGHIJ\\n'\n");
+    try expectPaneOutput(alloc, fd, &buf, "FGHIJ");
+    drainFrames(alloc, fd, &buf);
+    try sendAction(alloc, fd, .copy_mode);
+    snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    freeSnapshot(alloc, snap);
+    try sendAction(alloc, fd, .copy_toggle_rect); // stale rect mode
+    snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    freeSnapshot(alloc, snap);
+    try sendMouse(alloc, fd, .{ .kind = protocol.MouseKind.press, .button = 0, .mods = 0, .x = 0, .y = 0 });
+    snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    freeSnapshot(alloc, snap);
+    try sendMouse(alloc, fd, .{ .kind = protocol.MouseKind.drag, .button = 0, .mods = 0, .x = 2, .y = 0 });
+    snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    freeSnapshot(alloc, snap);
+    try sendAction(alloc, fd, .copy_yank);
+    const clip = (try waitFrameTag(alloc, fd, &buf, .clipboard, 40)) orelse return error.ClipboardTimeout;
+    defer alloc.free(clip.payload);
+    try std.testing.expect(clip.payload.len > 0);
 }
 
 fn snapContains(snap: protocol.Snapshot, needle: []const u8) bool {    if (needle.len == 0) return true;

@@ -759,7 +759,7 @@ pub const Grid = struct {
         if (g.cy == g.scroll_top) g.scrollDown(g.scroll_top, g.scroll_bottom, 1)
         else if (g.cy > 0) g.cy -= 1;
     }
-    fn charWidth(_: *Grid, cp: u21) u2 {
+    pub fn charWidth(_: *Grid, cp: u21) u2 {
         if (cp < 0x20 or (cp >= 0x7f and cp < 0xa0)) return 0;
         if (cp < 0x300) return 1; // fast path ASCII/Latin/common
         // Combining marks (rough, small): zero width
@@ -905,6 +905,9 @@ pub const Grid = struct {
         g.cur_link = 0;
         g.modify_other_keys = 0;
         g.kitty_kbd_flags = 0; g.kitty_kbd_stack_len = 0;
+        g.osc_len = 0; g.dcs_len = 0; g.csi_len = 0;
+        g.utf8_len = 0; g.utf8_need = 0;
+        g.last_cp = ' ';
     }
 
     fn resetAll(g: *Grid) void {
@@ -2136,6 +2139,31 @@ test "DA1/DA2 and DECRQM reply truthfully" {
     // kitty keyboard query: report flags=0 (unsupported) so query-waiting apps don't block.
     try g.feed("\x1b[?u", &resp);
     try std.testing.expectEqualStrings("\x1b[?0u", resp.items);
+}
+
+test "DSR CPR reports current cursor after moves" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 10, 5);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("\x1b[2;3H\x1b[6n", &resp);
+    try std.testing.expectEqualStrings("\x1b[2;3R", resp.items);
+}
+
+test "DECRQM reports focus/paste/mouse modes" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 10, 3);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("\x1b[?1004$p\x1b[?2004$p\x1b[?1000$p\x1b[?1006$p", &resp);
+    try std.testing.expectEqualStrings("\x1b[?1004;2$y\x1b[?2004;2$y\x1b[?1000;2$y\x1b[?1006;2$y", resp.items);
+    resp.clearRetainingCapacity();
+    try g.feed("\x1b[?1004h\x1b[?2004h\x1b[?1000h\x1b[?1006h", &resp);
+    resp.clearRetainingCapacity();
+    try g.feed("\x1b[?1004$p\x1b[?2004$p\x1b[?1000$p\x1b[?1006$p", &resp);
+    try std.testing.expectEqualStrings("\x1b[?1004;1$y\x1b[?2004;1$y\x1b[?1000;1$y\x1b[?1006;1$y", resp.items);
 }
 
 test "truecolor SGR and extra attrs" {
