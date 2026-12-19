@@ -179,8 +179,8 @@ fn parseStatusPosition(v: []const u8) ?u8 {
 }
 
 fn parseBool(v: []const u8) ?bool {
-    if (std.mem.eql(u8, v, "on")) return true;
-    if (std.mem.eql(u8, v, "off")) return false;
+    if (std.mem.eql(u8, v, "on") or std.mem.eql(u8, v, "true") or std.mem.eql(u8, v, "1") or std.mem.eql(u8, v, "yes")) return true;
+    if (std.mem.eql(u8, v, "off") or std.mem.eql(u8, v, "false") or std.mem.eql(u8, v, "0") or std.mem.eql(u8, v, "no")) return false;
     return null;
 }
 
@@ -1049,7 +1049,7 @@ test "parseOutput: known keys, last wins, unknown ignored, defaults" {
 test "mouse config: parse and validate" {
     try std.testing.expectEqual(@as(?bool, true), parseBool("on"));
     try std.testing.expectEqual(@as(?bool, false), parseBool("off"));
-    try std.testing.expectEqual(@as(?bool, null), parseBool("yes"));
+    try std.testing.expectEqual(@as(?bool, true), parseBool("yes"));
 
     const off = parseOutput("mouse=off\n");
     try std.testing.expect(!off.mouse);
@@ -1059,7 +1059,7 @@ test "mouse config: parse and validate" {
     try std.testing.expect(knownKey("mouse"));
     try std.testing.expect(validValue("mouse", "on"));
     try std.testing.expect(validValue("mouse", "off"));
-    try std.testing.expect(!validValue("mouse", "1"));
+    try std.testing.expect(validValue("mouse", "1"));
 }
 
 test "bind: parsed from file" {
@@ -1405,4 +1405,16 @@ test "set-environment parseOutputAlloc" {
     try std.testing.expectEqual(@as(usize, 2), cfg.env.len);
     try std.testing.expectEqualStrings("FOO", cfg.env[0].name);
     try std.testing.expectEqualStrings("bar", cfg.env[0].value);
+}
+
+test "parseBool synonyms" {
+    try std.testing.expectEqual(true, parseBool("on").?);
+    try std.testing.expectEqual(true, parseBool("true").?);
+    try std.testing.expectEqual(true, parseBool("1").?);
+    try std.testing.expectEqual(true, parseBool("yes").?);
+    try std.testing.expectEqual(false, parseBool("off").?);
+    try std.testing.expectEqual(false, parseBool("false").?);
+    try std.testing.expectEqual(false, parseBool("0").?);
+    try std.testing.expectEqual(false, parseBool("no").?);
+    try std.testing.expect(parseBool("maybe") == null);
 }

@@ -1388,14 +1388,9 @@ pub const Grid = struct {
                 };
                 const s = std.fmt.bufPrint(&tmp, "\x1b[{d};{d}$y", .{ mode, @as(u8, if (set) 1 else 2) }) catch "";
                 try resp.appendSlice(alloc, s);
-            } else if (!g.csi_private and !g.csi_dollar and g.csi_len > 0 and g.csi_buf[0] == '!') {
+            } else if (!g.csi_private and !g.csi_dollar and g.csi_special) {
+                // DECSTR (CSI ! p)
                 g.softReset();
-            },
-            'q' => if (!g.csi_private and g.csi_space and !g.csi_dollar) {
-                g.cursor_style = @intCast(@max(0, @min(6, paramOr(params, 0, 0))));
-            } else if (!g.csi_private and !g.csi_dollar and g.csi_len > 0 and g.csi_buf[0] == '>') {
-                // XTVERSION
-                try resp.appendSlice(alloc, "\x1bP>|climux\x1b\\");
             },
             '{' => if (!g.csi_private and !g.csi_dollar and g.csi_len > 0 and g.csi_buf[0] == '#') {
                 if (g.sgr_stack_len < g.sgr_stack.len) {
@@ -1409,6 +1404,12 @@ pub const Grid = struct {
                     const s = g.sgr_stack[g.sgr_stack_len];
                     g.cur_fg = s.fg; g.cur_bg = s.bg; g.cur_ul = s.ul; g.cur_attrs = s.attrs;
                 }
+            },
+            'q' => if (!g.csi_private and g.csi_space and !g.csi_dollar) {
+                g.cursor_style = @intCast(@max(0, @min(6, paramOr(params, 0, 0))));
+            } else if (!g.csi_private and !g.csi_dollar and g.csi_len > 0 and g.csi_buf[0] == '>') {
+                // XTVERSION: CSI > Ps q
+                try resp.appendSlice(alloc, "\x1bP>|climux\x1b\\");
             },
             else => {},
         }
@@ -3033,4 +3034,119 @@ test "ICH/DCH/ECH clear wide-char orphans" {
     try g.feed("\x1b[1;2H\x1b[1X", &resp); // ECH at wide lead
     try std.testing.expect(g.cells[1].cp == ' ');
     try std.testing.expect(g.cells[2].cp == ' ');
+}
+
+test "DECSTR soft reset keeps screen and resets modes" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 6, 3);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("hello\r\nworld", &resp);
+    try g.feed("\x1b[4h\x1b[?6h\x1b[2;3r\x1b[1;31m", &resp); // IRM, origin, scroll, SGR
+    try g.feed("\x1b[!p", &resp); // DECSTR
+    var b: [8]u8 = undefined;
+    try std.testing.expectEqualStrings("hello", trimmed(g, 0, &b));
+    try std.testing.expectEqualStrings("world", trimmed(g, 1, &b));
+    try std.testing.expect(!g.irm);
+    try std.testing.expect(!g.origin_mode);
+    try std.testing.expectEqual(@as(usize, 0), g.scroll_top);
+    try std.testing.expectEqual(@as(usize, 2), g.scroll_bottom);
+    try std.testing.expectEqual(default_color, g.cur_fg);
+    try std.testing.expectEqual(@as(u8, 0), g.cur_attrs);
+    try std.testing.expect(g.autowrap);
+    try std.testing.expect(g.cursor_visible);
+}
+
+test "RIS ESC c clears screen history and modes" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 5, 2);
+    defer g.deinit();
+    try g.enableHistory();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("a\r\nb\r\nc", &resp); // push history
+    try g.feed("\x1b[4h\x1b[?6h", &resp);
+    try std.testing.expect(g.history.?.len > 0);
+    try g.feed("\x1bc", &resp);
+    var b: [8]u8 = undefined;
+    try std.testing.expectEqualStrings("", trimmed(g, 0, &b));
+    try std.testing.expectEqual(@as(usize, 0), g.history.?.len);
+    try std.testing.expect(!g.irm);
+    try std.testing.expect(!g.origin_mode);
+    try std.testing.expectEqual(@as(usize, 0), g.cx);
+    try std.testing.expectEqual(@as(usize, 0), g.cy);
+}
+
+test "SU/SD scroll region edges and keep cursor" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 4, 5);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("1\r\n2\r\n3\r\n4\r\n5", &resp);
+    try g.feed("\x1b[2;4r\x1b[1;1H", &resp); // region 2-4, cursor outside
+    try g.feed("\x1b[1S", &resp); // SU
+    var b: [8]u8 = undefined;
+    try std.testing.expectEqualStrings("1", trimmed(g, 0, &b));
+    try std.testing.expectEqualStrings("3", trimmed(g, 1, &b));
+    try std.testing.expectEqualStrings("4", trimmed(g, 2, &b));
+    try std.testing.expectEqualStrings("", trimmed(g, 3, &b));
+    try std.testing.expectEqualStrings("5", trimmed(g, 4, &b));
+    try std.testing.expectEqual(@as(usize, 0), g.cx);
+    try std.testing.expectEqual(@as(usize, 0), g.cy); // cursor untouched
+    try g.feed("\x1b[1T", &resp); // SD
+    try std.testing.expectEqualStrings("1", trimmed(g, 0, &b));
+    try std.testing.expectEqualStrings("", trimmed(g, 1, &b));
+    try std.testing.expectEqualStrings("3", trimmed(g, 2, &b));
+    try std.testing.expectEqualStrings("4", trimmed(g, 3, &b));
+}
+
+test "IL/DL no-op outside scroll region" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 4, 5);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("1\r\n2\r\n3\r\n4\r\n5", &resp);
+    try g.feed("\x1b[2;4r\x1b[1;1H\x1b[1L", &resp); // cursor outside region
+    var b: [8]u8 = undefined;
+    try std.testing.expectEqualStrings("1", trimmed(g, 0, &b));
+    try std.testing.expectEqualStrings("2", trimmed(g, 1, &b));
+    try std.testing.expectEqualStrings("3", trimmed(g, 2, &b));
+    try std.testing.expectEqualStrings("4", trimmed(g, 3, &b));
+    try std.testing.expectEqualStrings("5", trimmed(g, 4, &b));
+    try g.feed("\x1b[5;1H\x1b[1M", &resp); // outside below
+    try std.testing.expectEqualStrings("5", trimmed(g, 4, &b));
+}
+
+test "normal width reflow widen then narrow preserves text" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 5, 2);
+    defer g.deinit();
+    try g.enableHistory();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("ABCDE", &resp); // wraps at 5
+    try g.resize(10, 2);
+    var b: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("ABCDE", trimmed(g, 0, &b));
+    try g.resize(3, 2);
+    try std.testing.expectEqualStrings("ABC", trimmed(g, 0, &b));
+    try std.testing.expectEqualStrings("DE", trimmed(g, 1, &b));
+}
+
+test "alt resize keeps history unchanged" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 5, 2);
+    defer g.deinit();
+    try g.enableHistory();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("1\r\n2\r\n3", &resp); // push history
+    const before = g.history.?.len;
+    try g.feed("\x1b[?1049h", &resp);
+    try g.resize(3, 1);
+    try g.feed("\x1b[?1049l", &resp);
+    try std.testing.expectEqual(before, g.history.?.len);
 }

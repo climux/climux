@@ -2938,6 +2938,7 @@ pub const Server = struct {
                     p.dead = true;
                     setDeadTitle(s.alloc, p.grid, status);
                     p.pid = -1;
+                    if (p.session.copy) |cp| { if (cp.pane == p.id) p.session.copy = null; }
                     s.sendSnapshot(p.session) catch {};
                 } else {
                     s.destroyPane(p, false);
