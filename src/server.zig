@@ -185,26 +185,16 @@ fn searchPane(g: *vt.Grid, query: []const u8, start: Pos, forward: bool) ?Pos {
     const total = totalLines(g);
     if (total == 0 or g.cols < qlen) return null;
 
-    var pos = start;
-    var steps: usize = 0;
-    const max_steps = total * (g.cols - qlen + 1);
-    while (steps < max_steps) : (steps += 1) {
-        if (forward) {
-            pos.col += 1;
-            if (pos.col + qlen > g.cols) {
-                pos.col = 0;
-                if (pos.line + 1 >= total) return null;
-                pos.line += 1;
-            }
-        } else {
-            if (pos.col == 0) {
-                if (pos.line == 0) return null;
-                pos.col = g.cols - qlen;
-                pos.line -= 1;
-            } else {
-                pos.col -= 1;
-            }
-        }
+    // Scan a full cycle of match positions from just after `start`, wrapping
+    // at both ends so n/N keep finding matches in a ring.
+    const width = g.cols - qlen + 1;
+    const cells = total * width;
+    const start_col = @min(start.col, width - 1);
+    const start_idx = @min(start.line, total - 1) * width + start_col;
+    var i: usize = 0;
+    while (i < cells) : (i += 1) {
+        const idx = if (forward) (start_idx + 1 + i) % cells else (start_idx + cells - 1 - i) % cells;
+        const pos = Pos{ .line = idx / width, .col = idx % width };
         if (matchAt(g, pos.line, pos.col, q)) return pos;
     }
     return null;
@@ -4791,4 +4781,94 @@ test "encodeMouse preserves modifiers on X10/UTF8 release" {
     g.mouse_mode = vt.mouse_button | vt.mouse_urxvt;
     try encodeMouse(&out, a, g, .{ .kind = protocol.MouseKind.press, .button = 0, .x = 9, .y = 4, .mods = 0 });
     try std.testing.expectEqualStrings("\x1b[32;10;5M", out.items);
+}
+
+test "searchPane wraps forward and backward" {
+    const a = std.testing.allocator;
+    const g = try vt.Grid.init(a, 10, 3);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("first\r\nneedle\r\nlast", &resp);
+
+    const fwd = searchPane(g, "needle", .{ .line = 2, .col = 0 }, true).?;
+    try std.testing.expectEqual(@as(usize, 1), fwd.line);
+    try std.testing.expectEqual(@as(usize, 0), fwd.col);
+
+    const rev = searchPane(g, "needle", .{ .line = 0, .col = 0 }, false).?;
+    try std.testing.expectEqual(@as(usize, 1), rev.line);
+    try std.testing.expectEqual(@as(usize, 0), rev.col);
+}
+
+test "searchPane single match wraps to itself" {
+    const a = std.testing.allocator;
+    const g = try vt.Grid.init(a, 10, 2);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("abc\r\nzzz", &resp);
+
+    const hit = searchPane(g, "abc", .{ .line = 0, .col = 0 }, true).?;
+    try std.testing.expectEqual(@as(usize, 0), hit.line);
+    try std.testing.expectEqual(@as(usize, 0), hit.col);
+}
+
+test "decodeQuery lowercases UTF-8 query" {
+    var buf: [256]u21 = undefined;
+    const n = decodeQuery("AbC", &buf);
+    try std.testing.expectEqual(@as(usize, 3), n);
+    try std.testing.expectEqual(@as(u21, 'a'), buf[0]);
+    try std.testing.expectEqual(@as(u21, 'b'), buf[1]);
+    try std.testing.expectEqual(@as(u21, 'c'), buf[2]);
+}
+
+test "matchAt aligns wide-char lead only" {
+    const a = std.testing.allocator;
+    const g = try vt.Grid.init(a, 6, 1);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("A\u{4E00}B", &resp);
+
+    const q = [_]u21{0x4E00};
+    try std.testing.expect(matchAt(g, 0, 1, &q));
+    try std.testing.expect(!matchAt(g, 0, 2, &q)); // continuation half
+    try std.testing.expect(!matchAt(g, 0, 0, &q));
+}
+
+test "selectionRect clamps and honors linewise" {
+    const a = std.testing.allocator;
+    const g = try vt.Grid.init(a, 4, 3);
+    defer g.deinit();
+
+    const r = selectionRect(g, .{ .line = 1, .col = 2 }, .{ .line = 0, .col = 1 }, 0, false);
+    try std.testing.expectEqual(@as(usize, 1), r.x0);
+    try std.testing.expectEqual(@as(usize, 2), r.x1);
+    try std.testing.expectEqual(@as(usize, 0), r.y0);
+    try std.testing.expectEqual(@as(usize, 1), r.y1);
+
+    const l = selectionRect(g, .{ .line = 1, .col = 2 }, .{ .line = 0, .col = 1 }, 0, true);
+    try std.testing.expectEqual(@as(usize, 0), l.x0);
+    try std.testing.expectEqual(@as(usize, 3), l.x1);
+
+    const clamped = selectionRect(g, .{ .line = 0, .col = 9 }, .{ .line = 9, .col = 9 }, 0, false);
+    try std.testing.expectEqual(@as(usize, 3), clamped.x1);
+    try std.testing.expectEqual(@as(usize, 2), clamped.y1);
+}
+
+test "viewportPos and initialCopyCursor clamp" {
+    const a = std.testing.allocator;
+    const g = try vt.Grid.init(a, 4, 3);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+
+    const vp = viewportPos(g, .{ .line = 9, .col = 9 }, 0);
+    try std.testing.expectEqual(@as(usize, 2), vp.row);
+    try std.testing.expectEqual(@as(usize, 3), vp.col);
+
+    try g.feed("\x1b[2;3H", &resp);
+    const cur = initialCopyCursor(g);
+    try std.testing.expectEqual(@as(usize, 1), cur.line);
+    try std.testing.expectEqual(@as(usize, 2), cur.col);
 }

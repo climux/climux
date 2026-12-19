@@ -1190,7 +1190,9 @@ pub const Grid = struct {
                     var bot: usize = g.rows - 1;
                     if (n > 0 and params[0] > 0) top = @min(g.rows - 1, @as(usize, @intCast(params[0])) - 1);
                     if (n > 1 and params[1] > 0) bot = @min(g.rows - 1, @as(usize, @intCast(params[1])) - 1);
+                    // Invalid region (top >= bottom) resets to full screen (xterm).
                     if (top < bot) { g.scroll_top = top; g.scroll_bottom = bot; }
+                    else { g.scroll_top = 0; g.scroll_bottom = g.rows - 1; }
                     g.cx = 0; g.cy = if (g.origin_mode) g.scroll_top else 0; g.pending_wrap = false;
                 }
             },
@@ -3275,3 +3277,66 @@ test "1049 restore after DECSTBM and alt resize" {
     try std.testing.expectEqual(@as(usize, 2), g.scroll_bottom);
 }
 
+
+test "OSC 8 hyperlink set and end" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 10, 1);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("\x1b]8;;https://x\x07link\x1b]8;;\x07", &resp);
+    try std.testing.expectEqual(@as(usize, 1), g.links.items.len);
+    try std.testing.expectEqual(@as(u16, 1), g.cells[0].link);
+    try std.testing.expectEqual(@as(u16, 0), g.cur_link);
+}
+
+test "OSC 52 clipboard query returns stored base64" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 4, 1);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("\x1b]52;c;aGk=\x07", &resp);
+    resp.clearRetainingCapacity();
+    try g.feed("\x1b]52;c;?\x07", &resp);
+    try std.testing.expect(std.mem.indexOf(u8, resp.items, "\x1b]52;c;aGk=\x07") != null);
+}
+
+test "tab stops survive grow and drop on shrink" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 10, 2);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("\x1b[1;4H\x1bH", &resp); // tab stop at col 3
+    try g.resize(6, 2);
+    try std.testing.expect(g.tab_stops[3]);
+    try g.resize(2, 2);
+    try std.testing.expect(g.tab_stops[0]);
+}
+
+test "DECSTBM invalid region resets to full screen" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 10, 5);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("\x1b[2;4r\x1b[4;2r", &resp);
+    try std.testing.expectEqual(@as(usize, 0), g.scroll_top);
+    try std.testing.expectEqual(@as(usize, 4), g.scroll_bottom);
+}
+
+test "CSI 3J clears history and screen" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 5, 2);
+    defer g.deinit();
+    try g.enableHistory();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("a\r\nb\r\nc", &resp);
+    try std.testing.expect(g.history.?.len > 0);
+    try g.feed("\x1b[3J", &resp);
+    try std.testing.expectEqual(@as(usize, 0), g.history.?.len);
+    var b: [8]u8 = undefined;
+    try std.testing.expectEqualStrings("", trimmed(g, 0, &b));
+}

@@ -1418,3 +1418,17 @@ test "parseBool synonyms" {
     try std.testing.expectEqual(false, parseBool("no").?);
     try std.testing.expect(parseBool("maybe") == null);
 }
+
+test "parse border styles and pane-border-status" {
+    try std.testing.expectEqual(@as(?u8, 0), parseBorderStyle("none"));
+    try std.testing.expectEqual(@as(?u8, 1), parseBorderStyle("single"));
+    try std.testing.expectEqual(@as(?u8, 2), parseBorderStyle("double"));
+    try std.testing.expectEqual(@as(?u8, 3), parseBorderStyle("heavy"));
+    try std.testing.expectEqual(@as(?u8, 4), parseBorderStyle("active-only"));
+    try std.testing.expect(parseBorderStyle("bogus") == null);
+
+    try std.testing.expectEqual(@as(?u8, 0), parsePaneBorderStatus("off"));
+    try std.testing.expectEqual(@as(?u8, 1), parsePaneBorderStatus("top"));
+    try std.testing.expectEqual(@as(?u8, 2), parsePaneBorderStatus("bottom"));
+    try std.testing.expect(parsePaneBorderStatus("side") == null);
+}
