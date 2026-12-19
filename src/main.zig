@@ -379,8 +379,8 @@ fn runWindowNew(ctx: *cli.Context) !u8 {
 }
 fn runWindowKill(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
-    if (ctx.positionals.len != 1) { std.debug.print("climux: window kill needs TARGET\n", .{}); return 1; }
-    return try client.runCommand(a.alloc, a.sock_path, .kill_window, ctx.positionals[0]);
+    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else a.default_target;
+    return try client.runCommand(a.alloc, a.sock_path, .kill_window, t);
 }
 fn runWindowId(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
@@ -394,8 +394,8 @@ fn runWindowName(ctx: *cli.Context) !u8 {
 }
 fn runWindowSelect(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
-    if (ctx.positionals.len != 1) { std.debug.print("climux: window select needs TARGET\n", .{}); return 1; }
-    return try client.runCommand(a.alloc, a.sock_path, .select_window, ctx.positionals[0]);
+    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else a.default_target;
+    return try client.runCommand(a.alloc, a.sock_path, .select_window, t);
 }
 fn runWindowRename(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
@@ -420,13 +420,13 @@ fn runPaneList(ctx: *cli.Context) !u8 {
 }
 fn runPaneKill(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
-    if (ctx.positionals.len != 1) { std.debug.print("climux: pane kill needs TARGET\n", .{}); return 1; }
-    return try client.runCommand(a.alloc, a.sock_path, .kill_pane, ctx.positionals[0]);
+    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else a.default_target;
+    return try client.runCommand(a.alloc, a.sock_path, .kill_pane, t);
 }
 fn runPaneSelect(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
-    if (ctx.positionals.len != 1) { std.debug.print("climux: pane select needs TARGET\n", .{}); return 1; }
-    return try client.runCommand(a.alloc, a.sock_path, .select_pane, ctx.positionals[0]);
+    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else a.default_target;
+    return try client.runCommand(a.alloc, a.sock_path, .select_pane, t);
 }
 fn runPaneSend(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
@@ -935,8 +935,8 @@ fn runClient(ctx: *cli.Context) !u8 { _ = ctx; std.debug.print("climux: unknown 
 fn unknownClient(cmd: *const cli.Command, name: []const u8) anyerror!u8 { std.debug.print("climux: unknown command 'client {s}'\n", .{name}); try cmd.printHelp(); return 1; }
 const client_cmd = cli.Command{ .name = "client", .about = "Manage clients", .run = runClient, .on_unknown_command = unknownClient, .commands = &.{ &client_list_cmd } };
 
-const buffer_list_cmd = cli.Command{ .name = "list", .about = "List paste buffers: buffer list [SESSION]", .run = runBufferList };
-const buffer_show_cmd = cli.Command{ .name = "show", .about = "Show paste buffer: buffer show [SESSION]", .run = runBufferShow };
+const buffer_list_cmd = cli.Command{ .name = "list", .about = "List paste buffers: buffer list [TARGET]", .run = runBufferList };
+const buffer_show_cmd = cli.Command{ .name = "show", .about = "Show paste buffer: buffer show [TARGET]", .run = runBufferShow };
 fn runBuffer(ctx: *cli.Context) !u8 { _ = ctx; std.debug.print("climux: unknown command 'buffer'\n", .{}); try buffer_cmd.printHelp(); return 1; }
 fn unknownBuffer(cmd: *const cli.Command, name: []const u8) anyerror!u8 { std.debug.print("climux: unknown command 'buffer {s}'\n", .{name}); try cmd.printHelp(); return 1; }
 const buffer_cmd = cli.Command{ .name = "buffer", .about = "Manage paste buffers", .run = runBuffer, .on_unknown_command = unknownBuffer, .commands = &.{ &buffer_list_cmd, &buffer_show_cmd } };
@@ -973,8 +973,8 @@ fn runPane(ctx: *cli.Context) !u8 { _ = ctx; std.debug.print("climux: unknown co
 
 const window_new = cli.Command{ .name = "new", .about = "Create window: window new [-n NAME] [-c DIR] [-t TARGET] [SESSION]", .run = runWindowNew };
 const window_list = cli.Command{ .name = "list", .about = "List windows: window list [SESSION]", .run = runWindowList };
-const window_kill = cli.Command{ .name = "kill", .about = "Kill window: window kill TARGET", .run = runWindowKill };
-const window_select = cli.Command{ .name = "select", .about = "Select window: window select TARGET", .run = runWindowSelect };
+const window_kill = cli.Command{ .name = "kill", .about = "Kill window: window kill [TARGET]", .run = runWindowKill };
+const window_select = cli.Command{ .name = "select", .about = "Select window: window select [TARGET]", .run = runWindowSelect };
 const window_id = cli.Command{ .name = "id", .about = "Print active window index: window id [TARGET]", .run = runWindowId };
 const window_name_cmd = cli.Command{ .name = "name", .about = "Print active window name: window name [TARGET]", .run = runWindowName };
 const window_rename = cli.Command{ .name = "rename", .about = "Rename window: window rename TARGET [NEW-NAME]", .run = runWindowRename };
@@ -1008,8 +1008,8 @@ const pane_pipe = cli.Command{ .name = "pipe", .about = "Pipe pane output to fil
 const pane_respawn = cli.Command{ .name = "respawn", .about = "Respawn pane: pane respawn [TARGET]", .run = runPaneRespawn };
 
 const pane_list = cli.Command{ .name = "list", .about = "List panes: pane list [TARGET]", .run = runPaneList };
-const pane_kill = cli.Command{ .name = "kill", .about = "Kill pane: pane kill TARGET", .run = runPaneKill };
-const pane_select = cli.Command{ .name = "select", .about = "Select pane: pane select TARGET", .run = runPaneSelect };
+const pane_kill = cli.Command{ .name = "kill", .about = "Kill pane: pane kill [TARGET]", .run = runPaneKill };
+const pane_select = cli.Command{ .name = "select", .about = "Select pane: pane select [TARGET]", .run = runPaneSelect };
 const pane_send = cli.Command{ .name = "send", .about = "Send text: pane send [-t TARGET] TEXT...", .run = runPaneSend };
 const pane_capture = cli.Command{ .name = "capture", .about = "Capture pane text: pane capture [TARGET]", .run = runPaneCapture };
 const pane_id = cli.Command{ .name = "id", .about = "Print active pane id: pane id [TARGET]", .run = runPaneId };
