@@ -81,6 +81,23 @@ pub fn main(init: std.process.Init) void {
     if (args.items.len > 0 and (std.mem.eql(u8, args.items[0], "-h") or std.mem.eql(u8, args.items[0], "--help"))) {
         args.items[0] = "help";
     }
+    // args rejects undeclared single-dash flags, but the pane/window/session
+    // handlers parse their own (-t, -v, -b, -p, -c, -L, ...). Push a "--" so
+    // those flags arrive as positionals. Commands with declared flags skip this.
+    {
+        var has_dd = false;
+        for (args.items) |a| if (std.mem.eql(u8, a, "--")) { has_dd = true; break; };
+        const declared: bool = args.items.len > 0 and (std.mem.eql(u8, args.items[0], "attach") or
+            (args.items.len > 1 and std.mem.eql(u8, args.items[0], "session") and std.mem.eql(u8, args.items[1], "new")));
+        if (!has_dd and !declared) {
+            for (args.items, 0..) |a, i| {
+                if (i > 0 and a.len > 1 and a[0] == '-' and a[1] != '-') {
+                    args.insert(alloc, i, "--") catch oom();
+                    break;
+                }
+            }
+        }
+    }
     const items = args.items;
 
     // config-like commands: edit/show config file. Never touch socket/server.
