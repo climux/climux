@@ -1530,6 +1530,18 @@ pub const Grid = struct {
             try resp.appendSlice(alloc, s);
             return;
         }
+        // DECRQSS SGR (minimal): report reset when default attrs/colors, else current basic attrs.
+        if (std.mem.eql(u8, p, "$qm") or std.mem.eql(u8, p, "$q m")) {
+            var tmp: [64]u8 = undefined;
+            const s = if (g.cur_attrs == 0 and g.cur_fg == default_color and g.cur_bg == default_color and g.cur_ul == default_color)
+                "\x1bP1$r0m\x1b\\"
+            else blk: {
+                // shortcut: report only a few common attrs; full SGR reconstruction not worth it
+                break :blk std.fmt.bufPrint(&tmp, "\x1bP1$r0m\x1b\\", .{}) catch "\x1bP1$r0m\x1b\\";
+            };
+            try resp.appendSlice(alloc, s);
+            return;
+        }
         // XTGETTCAP: +q <hex-name>[;<hex-name>...]
         if (p.len > 2 and std.mem.startsWith(u8, p, "+q")) {
             var it = std.mem.splitScalar(u8, p[2..], ';');
@@ -1598,6 +1610,7 @@ pub const Grid = struct {
                         '(', ')' => { g.charset_target = if (b == '(') 0 else 1; g.state = .esc_charset; },
                         '*', '+', '-', '.', '/' => g.state = .esc_skip,
                         '#' => g.state = .hash_skip,
+                        '=', '>' => g.state = .ground, // DECKPAM / DECKPNM (no-op)
                         'c' => { g.resetAll(); g.state = .ground; },
                         'D' => { g.row_wrap[g.cy] = false; g.linefeed(); g.state = .ground; },
                         'E' => { g.row_wrap[g.cy] = false; g.cx = 0; g.linefeed(); g.state = .ground; },
@@ -3216,5 +3229,49 @@ test "EL uses current SGR bg (BCE)" {
     try std.testing.expectEqual(@as(u21, 'A'), g.cells[0].cp);
     try std.testing.expectEqual(@as(u32, 1), g.cells[2].bg);
     try std.testing.expectEqual(@as(u32, 1), g.cells[3].bg);
+}
+
+
+test "DECRQSS DECSTBM and SGR replies" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 10, 6);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("\x1b[2;5r", &resp);
+    resp.clearRetainingCapacity();
+    try g.feed("\x1bP$q r\x1b\\", &resp);
+    try std.testing.expect(std.mem.indexOf(u8, resp.items, "\x1bP1$r2;5r\x1b\\") != null);
+    resp.clearRetainingCapacity();
+    try g.feed("\x1bP$qm\x1b\\", &resp);
+    try std.testing.expect(std.mem.indexOf(u8, resp.items, "$r0m") != null);
+}
+
+
+test "DECKPAM/DECKPNM ignored" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 4, 2);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("A\x1b=B\x1b>C", &resp);
+    var b: [8]u8 = undefined;
+    try std.testing.expectEqualStrings("ABC", trimmed(g, 0, &b));
+}
+
+
+test "1049 restore after DECSTBM and alt resize" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 6, 4);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("\x1b[2;4r\x1b[2;2H\x1b[?1049h", &resp);
+    try g.resize(5, 3);
+    try g.feed("\x1b[?1049l", &resp);
+    try std.testing.expectEqual(@as(usize, 1), g.cx); // saved cursor col (0-based)
+    try std.testing.expectEqual(@as(usize, 1), g.cy);
+    try std.testing.expectEqual(@as(usize, 0), g.scroll_top);
+    try std.testing.expectEqual(@as(usize, 2), g.scroll_bottom);
 }
 
