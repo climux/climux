@@ -31,7 +31,7 @@ pub fn main(init: std.process.Init) void {
     defer raw.deinit(alloc);
     while (it.next()) |a| raw.append(alloc, a) catch oom();
     if (raw.items.len == 1 and (std.mem.eql(u8, raw.items[0], "--version") or std.mem.eql(u8, raw.items[0], "-V") or std.mem.eql(u8, raw.items[0], "-v"))) {
-        std.debug.print("{s}\n", .{version});
+        std.Io.File.stdout().writeStreamingAll(init.io, version ++ "\n") catch |e| die(e);
         std.process.exit(0);
     }
 
@@ -74,9 +74,11 @@ pub fn main(init: std.process.Init) void {
             i += 1;
         }
     }
-    // workaround: climux/args recognizes "help" positional but not -h/--help as help-request.
-    for (args.items) |*a| {
-        if (std.mem.eql(u8, a.*, "-h") or std.mem.eql(u8, a.*, "--help")) a.* = "help";
+    // workaround: climux/args recognizes "help" positional but not -h/--help
+    // as a help-request. Only rewrite the leading token: subcommand flags like
+    // `pane split -h` must keep their own meaning.
+    if (args.items.len > 0 and (std.mem.eql(u8, args.items[0], "-h") or std.mem.eql(u8, args.items[0], "--help"))) {
+        args.items[0] = "help";
     }
     const items = args.items;
 
@@ -110,15 +112,12 @@ pub fn main(init: std.process.Init) void {
         const state_path = (state_mod.path(arena_alloc, init.environ_map) catch |e| die(e)) orelse "";
         var extra_env = std.ArrayList(pty.EnvEntry).empty;
         for (file_cfg.env) |e| extra_env.append(arena_alloc, .{ .name = e.name, .value = e.value }) catch oom();
-        var srv = server_mod.Server{ .alloc = aa, .shell = shell, .extra_env = extra_env.items, .state_path = state_path, .io = init.io };
+        var srv = server_mod.Server{ .alloc = aa, .shell = shell, .base_index = file_cfg.base_index, .extra_env = extra_env.items, .state_path = state_path, .io = init.io };
         srv.runSocket(sock) catch |e| die(e);
         return;
     }
 
-    const wants_help = blk: {
-        for (items) |a| if (std.mem.eql(u8, a, "help") or std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) break :blk true;
-        break :blk false;
-    };
+    const wants_help = items.len > 0 and (std.mem.eql(u8, items[0], "help") or std.mem.eql(u8, items[0], "--help") or std.mem.eql(u8, items[0], "-h"));
 
     const sock_path = if (wants_help) "" else pty.socketPathNamed(alloc, socket_name, socket_path_opt) catch |e| die(e);
     defer if (!wants_help) alloc.free(sock_path);

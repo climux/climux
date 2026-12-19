@@ -384,6 +384,7 @@ pub const Server = struct {
     next_pane: u32 = 1,
     served: bool = false,
     shell: []const u8,
+    base_index: u16 = 1,
     extra_env: []const pty.EnvEntry = &.{},
     exit: bool = false,
     view_scratch: std.ArrayList(vt.Cell) = .empty, // reuse per snapshot viewport
@@ -988,7 +989,8 @@ pub const Server = struct {
         } else if (std.mem.eql(u8, key, "session_name") or std.mem.eql(u8, key, "client_session")) {
             try out.appendSlice(s.alloc, sess.name);
         } else if (std.mem.eql(u8, key, "window_index") or std.mem.eql(u8, key, "window_id")) {
-            try out.appendSlice(s.alloc, std.fmt.bufPrint(&b, "{d}", .{sess.active_win}) catch "0");
+            const idx: u64 = @as(u64, sess.active_win) + @as(u64, s.base_index);
+            try out.appendSlice(s.alloc, std.fmt.bufPrint(&b, "{d}", .{idx}) catch "0");
         } else if (std.mem.eql(u8, key, "window_name")) {
             try out.appendSlice(s.alloc, if (win) |w| w.name else "");
         } else {
@@ -1581,6 +1583,12 @@ pub const Server = struct {
         const s1 = if (a_first) b else a;
         const hlen: usize = if (g.history) |h| h.len else 0;
         const top_id: usize = hlen - @min(off, hlen);
+        if (s1.line < top_id) { // selection entirely scrolled off the top
+            cp.anchor = null;
+            sess.copy = null;
+            s.sendSnapshot(sess) catch {};
+            return;
+        }
         const y0 = s0.line -| top_id;
         var y1 = s1.line -| top_id;
         if (y1 >= g.rows) y1 = g.rows - 1;
@@ -4961,4 +4969,29 @@ test "restore clamps out-of-range active window and pane" {
     const restored = s.sessions.items[0];
     try std.testing.expectEqual(@as(usize, 0), restored.active_win);
     try std.testing.expectEqual(@as(u32, 5), restored.windows.items[0].active_pane);
+}
+
+test "expandDisplay honors base_index for window_index" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    const tree = try layout.Node.leaf(aa, 1);
+    const win = try aa.create(Window);
+    win.* = .{ .tree = tree, .active_pane = 1 };
+    const sess = try aa.create(Session);
+    sess.* = .{ .name = try aa.dupe(u8, "x") };
+    try sess.windows.append(aa, win);
+
+    var s = Server{ .alloc = aa, .shell = "/bin/sh", .base_index = 1 };
+    var out = std.ArrayList(u8).empty;
+    defer out.deinit(aa);
+    try s.expandDisplay(sess, "#{window_index}", &out);
+    try std.testing.expectEqualStrings("1", out.items);
+
+    out.clearRetainingCapacity();
+    s.base_index = 0;
+    try s.expandDisplay(sess, "#{window_index}", &out);
+    try std.testing.expectEqualStrings("0", out.items);
 }

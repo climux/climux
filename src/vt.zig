@@ -1467,6 +1467,7 @@ pub const Grid = struct {
             for (g.links.items, 0..) |s, i| {
                 if (std.mem.eql(u8, s, uri)) { g.cur_link = @intCast(i + 1); return; }
             }
+            if (g.links.items.len >= 65535) return; // link ids are u16 (0 = none)
             const copy = g.alloc.dupe(u8, uri) catch return;
             g.links.append(g.alloc, copy) catch { g.alloc.free(copy); return; };
             g.cur_link = @intCast(g.links.items.len);
