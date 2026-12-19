@@ -1710,6 +1710,7 @@ pub const Server = struct {
                     cp.cursor = pos;
                     cp.anchor = pos;
                     cp.linewise = false;
+                    cp.rect = false;
                     cp.wordwise = false;
                     cp.want_col = pos.col;
                 }
@@ -1719,6 +1720,8 @@ pub const Server = struct {
                         cp.anchor = wb.start;
                         cp.cursor = wb.end;
                         cp.want_col = wb.end.col;
+                        cp.linewise = false;
+                        cp.rect = false;
                         cp.wordwise = true;
                         cp.origin_a = wb.start;
                         cp.origin_b = wb.end;
@@ -1729,6 +1732,7 @@ pub const Server = struct {
                         cp.cursor = .{ .line = pos.line, .col = g.cols - 1 };
                         cp.want_col = cp.cursor.col;
                         cp.linewise = true;
+                        cp.rect = false;
                         cp.wordwise = false;
                     }
                 }
