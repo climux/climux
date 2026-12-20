@@ -145,6 +145,7 @@ pub const CmdKind = enum(u8) {
     server_info = 29, // reply: version, pid, session/window/pane counts
     save_buffer = 30, // dir = path: write the paste buffer to a file
     load_buffer = 31, // dir = path: read a file into the paste buffer
+    clear_buffer = 32, // drop the paste buffer
 };
 
 /// Semantic mouse event carried by Tag.mouse:

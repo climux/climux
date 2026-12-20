@@ -107,6 +107,7 @@ const Session = struct {
     last_search: ?[]u8 = null,
     last_search_dir: u8 = 0,
     last_search_case: bool = false,
+    last_snap_hash: u64 = 0, // skip sending an identical snapshot
 };
 const Client = struct {
     fd: i32,
@@ -187,13 +188,16 @@ fn searchPane(g: *vt.Grid, query: []const u8, start: Pos, forward: bool, case_se
     var qbuf: [256]u21 = undefined;
     const qlen = decodeQuery(query, &qbuf, case_sensitive);
     if (qlen == 0) return null;
-    const q = qbuf[0..qlen];
+    return searchPaneQ(g, qbuf[0..qlen], start, forward, case_sensitive);
+}
+/// Same as searchPane, with the query already decoded (one decode per scan).
+fn searchPaneQ(g: *vt.Grid, q: []const u21, start: Pos, forward: bool, case_sensitive: bool) ?Pos {
     const total = totalLines(g);
-    if (total == 0 or g.cols < qlen) return null;
+    if (total == 0 or g.cols < q.len) return null;
 
     // Scan a full cycle of match positions from just after `start`, wrapping
     // at both ends so n/N keep finding matches in a ring.
-    const width = g.cols - qlen + 1;
+    const width = g.cols - q.len + 1;
     const cells = total * width;
     const start_col = @min(start.col, width - 1);
     const start_idx = @min(start.line, total - 1) * width + start_col;
@@ -912,8 +916,12 @@ pub const Server = struct {
             .search_matches = search_matches,
             .clients = nclients,
         });
-        for (s.clients.items) |cl| {
-            if (attachedTo(cl, sess)) s.sendFrame(cl.fd, .snapshot, s.snap_scratch.items);
+        const h = std.hash.Wyhash.hash(0, s.snap_scratch.items);
+        if (h != sess.last_snap_hash) { // identical snapshot: nothing to send
+            sess.last_snap_hash = h;
+            for (s.clients.items) |cl| {
+                if (attachedTo(cl, sess)) s.sendFrame(cl.fd, .snapshot, s.snap_scratch.items);
+            }
         }
         if (s.snap_scratch.capacity > 4 * 1024 * 1024) s.snap_scratch.clearAndFree(s.alloc);
         if (s.view_scratch.capacity > 4 * 1024 * 1024) s.view_scratch.clearAndFree(s.alloc);
@@ -1061,6 +1069,10 @@ pub const Server = struct {
         const pane = if (sess.copy) |cp| s.findPane(cp.pane) else s.activePane(sess);
         const p = pane orelse return false;
         const g = p.grid;
+        var qbuf: [256]u21 = undefined;
+        const qlen = decodeQuery(query, &qbuf, case_sensitive);
+        if (qlen == 0) return false;
+        const q = qbuf[0..qlen];
         const hlen: usize = if (g.history) |h| h.len else 0;
         if (sess.copy == null or sess.copy.?.pane != p.id) {
             const c0 = initialCopyCursor(g);
@@ -1068,11 +1080,9 @@ pub const Server = struct {
         }
         if (sess.copy) |*cp| {
             const start = if (forward) cp.cursor else (cp.anchor orelse cp.cursor);
-            if (searchPane(g, query, start, forward, case_sensitive)) |found| {
-                var qlen: usize = 0;
+            if (searchPaneQ(g, q, start, forward, case_sensitive)) |found| {
                 var qwidth: usize = 0;
-                var it2: std.unicode.Utf8Iterator = .{ .bytes = query, .i = 0 };
-                while (it2.nextCodepoint()) |ucp| { qlen += 1; qwidth += @as(usize, g.charWidth(ucp)); }
+                for (q) |ucp| qwidth += @as(usize, g.charWidth(ucp));
                 cp.anchor = found;
                 cp.cursor = .{ .line = found.line, .col = @min(found.col + qwidth -| 1, if (g.cols > 0) g.cols - 1 else 0) };
                 cp.want_col = cp.cursor.col;
@@ -2009,6 +2019,7 @@ pub const Server = struct {
                 cl.rows = rows;
                 if (h.border_style <= 4) sess.border_style = h.border_style; // same range as set_border_style
                 sess.copy = null; // a new attachment always starts live
+                sess.last_snap_hash = 0; // a new client needs the snapshot even if unchanged
                 s.recomputeSize(sess);
                 try s.relayout(sess);
                 if (s.activePane(sess)) |p| s.sendFocus(p, true);
@@ -2624,6 +2635,15 @@ pub const Server = struct {
                             }
                             if (sess.paste_buf) |old| s.alloc.free(old);
                             sess.paste_buf = list.toOwnedSlice(s.alloc) catch null;
+                        }
+                        s.sendText(cl.fd, .result, "ok");
+                        cl.close_after = true;
+                    },
+                    .clear_buffer => {
+                        const t = s.resolveTarget(if (h.name.len > 0) h.name else "default") orelse { s.sendText(cl.fd, .err, "no such session"); cl.close_after = true; return; };
+                        if (t.sess.paste_buf) |old| {
+                            s.alloc.free(old);
+                            t.sess.paste_buf = null;
                         }
                         s.sendText(cl.fd, .result, "ok");
                         cl.close_after = true;
@@ -5053,6 +5073,20 @@ test "integration: buffer load and save round-trip a file" {
     const back = try tmp.dir.readFileAlloc(io, "dst.txt", alloc, .limited(1 << 20));
     defer alloc.free(back);
     try std.testing.expectEqualStrings("hello buffer\n", back);
+
+    // clear, then the buffer list is empty
+    for ([_]protocol.CmdKind{ .clear_buffer, .list_buffers }) |cmd| {
+        const cfd = try connectRetry(path);
+        defer pty.closeFd(cfd);
+        var cbuf = std.ArrayList(u8).empty;
+        defer cbuf.deinit(alloc);
+        const payload = try protocol.helloPayload(alloc, .{ .mode = .command, .cmd = cmd, .cols = 80, .rows = 24, .name = "bufio" });
+        defer alloc.free(payload);
+        try sendTag(alloc, cfd, .hello, payload);
+        const res = (try waitFrameTag(alloc, cfd, &cbuf, .result, 40)) orelse return error.ResultTimeout;
+        defer alloc.free(res.payload);
+        if (cmd == .list_buffers) try std.testing.expectEqualStrings("no buffers\n", res.payload);
+    }
 }
 
 test "integration: server info reports version and counts" {
@@ -5124,8 +5158,7 @@ test "integration: mouse press clears stale rect selection mode" {
     snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
     freeSnapshot(alloc, snap);
     try sendMouse(alloc, fd, .{ .kind = protocol.MouseKind.press, .button = 0, .mods = 0, .x = 0, .y = 0 });
-    snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
-    freeSnapshot(alloc, snap);
+    drainFrames(alloc, fd, &buf); // a press that changes nothing may not produce a snapshot
     try sendMouse(alloc, fd, .{ .kind = protocol.MouseKind.drag, .button = 0, .mods = 0, .x = 2, .y = 0 });
     snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
     freeSnapshot(alloc, snap);

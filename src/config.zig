@@ -613,6 +613,17 @@ pub fn layoutGet(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.E
     return out;
 }
 
+pub fn layoutListContent(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map) !?[]u8 {
+    const found = try layoutsPath(alloc, env);
+    const path = found orelse return null;
+    defer alloc.free(path);
+    const content = std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(256 * 1024)) catch |e| switch (e) {
+        error.FileNotFound => return null,
+        else => return e,
+    };
+    return content; // name=path lines, caller owns
+}
+
 pub fn layoutSet(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, name: []const u8, value: []const u8) !void {
     if (!validLayoutName(name) or !validLayoutPath(value)) return error.InvalidLayout;
     const found = try layoutsPath(alloc, env);
@@ -1170,6 +1181,10 @@ fn runCommandTo(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.En
         if (rest.len != 1) return usageErr("unset [-g|-w] <key>");
         return editKey(alloc, io, env, rest[0], null);
     }
+    if (std.mem.eql(u8, verb, "reset")) { // drop the key so the built-in default applies
+        if (args.len != 2) return usageErr("reset <key>");
+        return editKey(alloc, io, env, args[1], null);
+    }
     if (std.mem.eql(u8, verb, "get")) {
         if (args.len != 2) return usageErr("get <key>");
         return show(alloc, io, env, out, args[1]);
@@ -1206,6 +1221,24 @@ fn runCommandTo(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.En
         out.writeStreamingAll(io, path) catch return 1;
         out.writeStreamingAll(io, "\n") catch return 1;
         return 0;
+    }
+    if (std.mem.eql(u8, verb, "edit")) {
+        if (args.len != 1) return usageErr("edit");
+        const path = try configPath(alloc, env) orelse {
+            std.debug.print("climux: config: cannot determine config path (set HOME/XDG_CONFIG_HOME)\n", .{});
+            return 1;
+        };
+        defer alloc.free(path);
+        const editor = env.get("EDITOR") orelse env.get("VISUAL") orelse "vi";
+        var child = std.process.spawn(io, .{ .argv = &.{ editor, path } }) catch {
+            std.debug.print("climux: config: cannot run editor '{s}'\n", .{editor});
+            return 1;
+        };
+        const term = child.wait(io) catch return 1;
+        return switch (term) {
+            .exited => |code| @intCast(@min(code, 255)),
+            else => 1,
+        };
     }
     if (std.mem.eql(u8, verb, "bind")) {
         const ba = parseBindArgs(args[1..]);
@@ -1536,6 +1569,11 @@ test "runCommand: set/unset edit settings; get/list reflect values" {
     try std.testing.expectEqualStrings("C-c\n", got);
     const listed = try captureRun(a, io, &env, &tmp, &.{ "list" });
     try std.testing.expect(std.mem.startsWith(u8, listed, "prefix=C-c\nshell=/bin/bash\n"));
+
+    // reset drops the key: the evaluated value goes back to the default.
+    try std.testing.expectEqual(@as(u8, 0), try runCommand(a, io, &env, &.{ "reset", "prefix" }));
+    const got_default = try captureRun(a, io, &env, &tmp, &.{ "get", "prefix" });
+    try std.testing.expectEqualStrings("C-a\n", got_default);
 
     // Unset removes the line; unset on a missing file is a no-op success.
     try std.testing.expectEqual(@as(u8, 0), try runCommand(a, io, &env, &.{ "unset", "prefix" }));

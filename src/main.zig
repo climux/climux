@@ -106,6 +106,11 @@ pub fn main(init: std.process.Init) void {
         if (code != 0) std.process.exit(code);
         return;
     }
+    if (items.len > 0 and std.mem.eql(u8, items[0], "env")) {
+        const code = runEnv(init.arena.allocator(), init.io, init.environ_map, items[1..]) catch |e| die(e);
+        if (code != 0) std.process.exit(code);
+        return;
+    }
 
     if (items.len > 0 and (std.mem.eql(u8, items[0], "version"))) {
         if (items.len > 1) {
@@ -256,6 +261,41 @@ fn printCommandTree(io: std.Io, cmd: *const cli.Command, depth: usize) !void {
     const s = std.fmt.bufPrint(&line, "{s}{s}  {s}\n", .{ indent, cmd.name, cmd.about }) catch return;
     try std.Io.File.stdout().writeStreamingAll(io, s);
     for (cmd.commands) |sub| try printCommandTree(io, sub, depth + 1);
+}
+
+// env: thin wrapper over env_<NAME> config keys.
+fn runEnv(alloc: std.mem.Allocator, io: std.Io, env_map: *const std.process.Environ.Map, args: []const []const u8) !u8 {
+    if (args.len == 0) {
+        std.debug.print("usage: climux env list|set NAME VALUE|unset NAME\n", .{});
+        return 1;
+    }
+    if (std.mem.eql(u8, args[0], "list")) {
+        const cfg = config.read(alloc, io, env_map);
+        var line: [640]u8 = undefined;
+        for (cfg.env) |e| {
+            const s = std.fmt.bufPrint(&line, "{s}={s}\n", .{ e.name, e.value }) catch continue;
+            try std.Io.File.stdout().writeStreamingAll(io, s);
+        }
+        return 0;
+    }
+    if (args.len < 2) {
+        std.debug.print("usage: climux env list|set NAME VALUE|unset NAME\n", .{});
+        return 1;
+    }
+    const key = try std.fmt.allocPrint(alloc, "env_{s}", .{args[1]});
+    defer alloc.free(key);
+    if (std.mem.eql(u8, args[0], "set")) {
+        if (args.len != 3) {
+            std.debug.print("usage: climux env set NAME VALUE\n", .{});
+            return 1;
+        }
+        return try config.runCommand(alloc, io, env_map, &.{ "set", key, args[2] });
+    }
+    if (std.mem.eql(u8, args[0], "unset")) {
+        return try config.runCommand(alloc, io, env_map, &.{ "unset", key });
+    }
+    std.debug.print("usage: climux env list|set NAME VALUE|unset NAME\n", .{});
+    return 1;
 }
 
 fn runCompletion(ctx: *cli.Context) !u8 {
@@ -959,6 +999,11 @@ fn runBufferLoad(ctx: *cli.Context) !u8 {
     const t = if (ctx.positionals.len > 1) ctx.positionals[1] else a.default_target;
     return try client.runCommandWithDir(a.alloc, a.sock_path, .load_buffer, t, ctx.positionals[0]);
 }
+fn runBufferClear(ctx: *cli.Context) !u8 {
+    const a = getApp(ctx);
+    const t = if (ctx.positionals.len > 0) ctx.positionals[0] else a.default_target;
+    return try client.runCommand(a.alloc, a.sock_path, .clear_buffer, t);
+}
 fn runBufferShow(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
     const t = if (ctx.positionals.len > 0) ctx.positionals[0] else a.default_target;
@@ -992,6 +1037,13 @@ fn runLayoutNew(ctx: *cli.Context) !u8 {
     return 0;
 }
 
+fn runLayoutList(ctx: *cli.Context) !u8 {
+    const a = getApp(ctx);
+    const content = try config.layoutListContent(a.alloc, a.init.io, a.init.environ_map) orelse return 0;
+    defer a.alloc.free(content);
+    try std.Io.File.stdout().writeStreamingAll(a.init.io, content);
+    return 0;
+}
 fn runLayoutUse(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
     if (ctx.positionals.len != 1) {
@@ -1047,18 +1099,20 @@ const buffer_list_cmd = cli.Command{ .name = "list", .about = "List paste buffer
 const buffer_show_cmd = cli.Command{ .name = "show", .about = "Show paste buffer: buffer show [TARGET]", .run = runBufferShow };
 const buffer_save_cmd = cli.Command{ .name = "save", .about = "Save paste buffer: buffer save PATH [TARGET]", .run = runBufferSave };
 const buffer_load_cmd = cli.Command{ .name = "load", .about = "Load paste buffer: buffer load PATH [TARGET]", .run = runBufferLoad };
+const buffer_clear_cmd = cli.Command{ .name = "clear", .about = "Clear paste buffer: buffer clear [TARGET]", .run = runBufferClear };
 fn runBuffer(ctx: *cli.Context) !u8 { _ = ctx; std.debug.print("climux: unknown command 'buffer'\n", .{}); try buffer_cmd.printHelp(); return 1; }
 fn unknownBuffer(cmd: *const cli.Command, name: []const u8) anyerror!u8 { std.debug.print("climux: unknown command 'buffer {s}'\n", .{name}); try cmd.printHelp(); return 1; }
-const buffer_cmd = cli.Command{ .name = "buffer", .about = "Manage paste buffers", .run = runBuffer, .on_unknown_command = unknownBuffer, .commands = &.{ &buffer_list_cmd, &buffer_show_cmd, &buffer_save_cmd, &buffer_load_cmd } };
+const buffer_cmd = cli.Command{ .name = "buffer", .about = "Manage paste buffers", .run = runBuffer, .on_unknown_command = unknownBuffer, .commands = &.{ &buffer_list_cmd, &buffer_show_cmd, &buffer_save_cmd, &buffer_load_cmd, &buffer_clear_cmd } };
 
 const layout_new = cli.Command{ .name = "new", .about = "Register layout: layout new NAME SHELL_SCRIPT_PATH", .run = runLayoutNew };
 const layout_use = cli.Command{ .name = "use", .about = "Apply layout: layout use NAME", .run = runLayoutUse };
+const layout_list = cli.Command{ .name = "list", .about = "List registered layouts", .run = runLayoutList };
 const layout_cmd = cli.Command{
     .name = "layout",
     .about = "Manage layouts",
     .run = runLayoutGroup,
     .on_unknown_command = unknownLayout,
-    .commands = &.{ &layout_new, &layout_use },
+    .commands = &.{ &layout_new, &layout_use, &layout_list },
 };
 
 const version_cmd = cli.Command{ .name = "version", .about = "Print version", .run = runVersion };

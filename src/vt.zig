@@ -176,9 +176,10 @@ pub const History = struct {
         var out = try History.init(h.alloc, h.max_cap, nc);
         errdefer out.deinit();
         var i: usize = 0;
+        var logical = std.ArrayList(Cell).empty;
+        defer logical.deinit(h.alloc);
         while (i < h.len) {
-            var logical = std.ArrayList(Cell).empty;
-            defer logical.deinit(h.alloc);
+            logical.clearRetainingCapacity();
             while (true) {
                 const wrapped = h.lineWrapped(i);
                 const lcols: usize = @min(h.lineLen(i), h.cols);
@@ -351,6 +352,11 @@ pub const Grid = struct {
     reverse_video: bool = false, // ?5 DECSCNM: invert the screen at draw
     mouse_pixels: bool = false, // ?1016 SGR-pixels mouse requested
     deccolm: bool = false, // ?3 132-column mode (tracked, not applied)
+    reverse_wrap: bool = false, // ?45 BS at column 0 wraps to the previous line
+    dec_lrmm: bool = false, // ?69 left/right margin mode (tracked, margins not applied)
+    meta_sends_esc: bool = false, // ?1034 meta key sends escape (input is client-side)
+    bell_control: bool = false, // ?1042 bell control (tracked)
+    color_scheme_notify: bool = false, // ?2031 report color-scheme changes
     irm: bool = false, // IRM mode 4
     lnm: bool = false, // LNM mode 20
     last_cp: u21 = ' ', // for REP (CSI b)
@@ -975,7 +981,7 @@ pub const Grid = struct {
         g.scroll_top = 0; g.scroll_bottom = g.rows - 1;
         g.pending_wrap = false;
         g.autowrap = true; g.origin_mode = false; g.cursor_visible = true;
-        g.bracketed_paste = false; g.focus_events = false; g.sync_update = false; g.alt_scroll = false; g.reverse_video = false; g.mouse_pixels = false; g.deccolm = false; g.irm = false; g.lnm = false; g.last_cp = ' ';
+        g.bracketed_paste = false; g.focus_events = false; g.sync_update = false; g.alt_scroll = false; g.reverse_video = false; g.mouse_pixels = false; g.deccolm = false; g.reverse_wrap = false; g.dec_lrmm = false; g.meta_sends_esc = false; g.bell_control = false; g.color_scheme_notify = false; g.irm = false; g.lnm = false; g.last_cp = ' ';
         g.mouse_mode = 0;
         g.cursor_style = 0; g.cursor_blink = true;
         g.saved_cx = 0; g.saved_cy = 0;
@@ -1305,9 +1311,14 @@ pub const Grid = struct {
                             12 => g.cursor_blink = on,
                             5 => g.reverse_video = on,
                             3 => g.deccolm = on,
+                            45 => g.reverse_wrap = on,
+                            69 => g.dec_lrmm = on,
+                            1034 => g.meta_sends_esc = on,
+                            1042 => g.bell_control = on,
+                            2031 => g.color_scheme_notify = on,
                             1007 => g.alt_scroll = on,
                             1016 => g.mouse_pixels = on,
-                            4, 40, 45, 69, 80, 1034, 1042, 2006, 2027, 2031 => {}, // recognized (DEC parity), no-op behavior
+                            4, 40, 80, 2006, 2027 => {}, // recognized (DEC parity), no-op behavior
                             // Mouse tracking: button/drag/motion and the
                             // encodings are each mutually exclusive.
                             9, 1000, 1002, 1003, 1005, 1006, 1015 => {
@@ -1429,20 +1440,20 @@ pub const Grid = struct {
                     7 => g.autowrap,
                     12 => g.cursor_blink,
                     25 => g.cursor_visible,
-                    45 => false, // reverse video mode (not implemented)
-                    69 => false, // DECLRMM
+                    45 => g.reverse_wrap, // reverse-wraparound mode
+                    69 => g.dec_lrmm,
+                    1034 => g.meta_sends_esc,
+                    1042 => g.bell_control,
                     80 => false, // SIXEL scrolling (not implemented)
                     47, 1047, 1049 => g.alt,
                     1048 => false, // save/restore cursor action (not a latched mode)
                     1004 => g.focus_events,
                     1007 => g.alt_scroll,
-                    1034 => false,
-                    1042 => false,
                     2004 => g.bracketed_paste,
                     2006 => false, // synchronized output not parsed
                     2026 => g.sync_update,
                     2027 => false, // grapheme cluster mode (not implemented)
-                    2031 => false, // color scheme notifications (not implemented)
+                    2031 => g.color_scheme_notify,
                     9 => (g.mouse_mode & mouse_x10) != 0,
                     1000 => (g.mouse_mode & mouse_button) != 0,
                     1002 => (g.mouse_mode & mouse_drag) != 0,
@@ -1727,7 +1738,13 @@ pub const Grid = struct {
                         0x1B => g.state = .esc,
                         '\r' => { g.cx = 0; g.pending_wrap = false; },
                         '\n', 0x0B, 0x0C => { g.row_wrap[g.cy] = false; if (g.lnm) g.cx = 0; g.linefeed(); g.pending_wrap = false; },
-                        0x08 => { if (g.cx > 0) g.cx -= 1; g.pending_wrap = false; },
+                        0x08 => {
+                            if (g.cx > 0) g.cx -= 1 else if (g.reverse_wrap and g.cy > 0) {
+                                g.cy -= 1;
+                                g.cx = g.cols - 1;
+                            }
+                            g.pending_wrap = false;
+                        },
                         '\t' => g.nextTab(),
                         0x0E => g.g1_active = true,
                         0x0F => g.g1_active = false,
@@ -3724,6 +3741,80 @@ test "OSC 7 tracks the pane cwd with percent decoding" {
     try std.testing.expectEqualStrings("/x", g.cwd);
     try g.feed("\x1b]7;not-a-uri\x07", &resp); // ignored
     try std.testing.expectEqualStrings("/x", g.cwd);
+}
+
+test "color-scheme notification mode is tracked and reported" {
+    const g = try Grid.init(std.testing.allocator, 4, 2);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(std.testing.allocator);
+    try g.feed("\x1b[?2031h", &resp);
+    try std.testing.expect(g.color_scheme_notify);
+    resp.clearRetainingCapacity();
+    try g.feed("\x1b[?2031$p", &resp);
+    try std.testing.expect(std.mem.indexOf(u8, resp.items, "\x1b[?2031;1$y") != null);
+    try g.feed("\x1b[?2031l", &resp);
+    try std.testing.expect(!g.color_scheme_notify);
+}
+
+test "bell control mode is tracked and reported" {
+    const g = try Grid.init(std.testing.allocator, 4, 2);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(std.testing.allocator);
+    try g.feed("\x1b[?1042h", &resp);
+    try std.testing.expect(g.bell_control);
+    resp.clearRetainingCapacity();
+    try g.feed("\x1b[?1042$p", &resp);
+    try std.testing.expect(std.mem.indexOf(u8, resp.items, "\x1b[?1042;1$y") != null);
+    try g.feed("\x1b[?1042l", &resp);
+    try std.testing.expect(!g.bell_control);
+}
+
+test "meta-sends-escape mode is tracked and reported" {
+    const g = try Grid.init(std.testing.allocator, 4, 2);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(std.testing.allocator);
+    try g.feed("\x1b[?1034h", &resp);
+    try std.testing.expect(g.meta_sends_esc);
+    resp.clearRetainingCapacity();
+    try g.feed("\x1b[?1034$p", &resp);
+    try std.testing.expect(std.mem.indexOf(u8, resp.items, "\x1b[?1034;1$y") != null);
+    try g.feed("\x1b[?1034l", &resp);
+    try std.testing.expect(!g.meta_sends_esc);
+}
+
+test "DECLRMM is tracked and reported" {
+    const g = try Grid.init(std.testing.allocator, 4, 2);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(std.testing.allocator);
+    try g.feed("\x1b[?69h", &resp);
+    try std.testing.expect(g.dec_lrmm);
+    resp.clearRetainingCapacity();
+    try g.feed("\x1b[?69$p", &resp);
+    try std.testing.expect(std.mem.indexOf(u8, resp.items, "\x1b[?69;1$y") != null);
+    try g.feed("\x1b[?69l", &resp);
+    try std.testing.expect(!g.dec_lrmm);
+}
+
+test "reverse-wraparound moves BS to the previous line" {
+    const g = try Grid.init(std.testing.allocator, 3, 3);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(std.testing.allocator);
+    try g.feed("ab\r\n", &resp); // row 1, col 0
+    try g.feed("\x08", &resp);
+    try std.testing.expectEqual(@as(usize, 1), g.cy);
+    try std.testing.expectEqual(@as(usize, 0), g.cx);
+    try g.feed("\x1b[?45h", &resp);
+    try g.feed("\x08", &resp);
+    try std.testing.expectEqual(@as(usize, 0), g.cy);
+    try std.testing.expectEqual(@as(usize, 2), g.cx);
+    resp.clearRetainingCapacity();
+    try g.feed("\x1b[?45$p", &resp);
+    try std.testing.expect(std.mem.indexOf(u8, resp.items, "\x1b[?45;1$y") != null);
 }
 
 test "DECCOLM is tracked and reported" {
