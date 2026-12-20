@@ -25,6 +25,44 @@ pub fn rgbColor(r: u8, g: u8, b: u8) u32 {
     return rgb_flag | (@as(u32, r) << 16) | (@as(u32, g) << 8) | @as(u32, b);
 }
 pub fn isRgb(c: u32) bool { return c & rgb_flag != 0 and c != default_color; }
+
+/// One X11 color component (1-4 hex digits), scaled to 8 bits.
+fn hexComponent(t: []const u8) ?u8 {
+    if (t.len == 0 or t.len > 4) return null;
+    var v: u32 = 0;
+    for (t) |ch| {
+        const d = std.fmt.charToDigit(ch, 16) catch return null;
+        v = v * 16 + d;
+    }
+    const maxv: u32 = (@as(u32, 1) << @intCast(4 * t.len)) - 1;
+    return @intCast((v * 255 + maxv / 2) / maxv);
+}
+
+/// `rgb:r/g/b`, `#RGB` or `#RRGGBB`.
+fn parseColorSpec(spec: []const u8) ?u32 {
+    if (std.mem.startsWith(u8, spec, "rgb:")) {
+        const rest = spec["rgb:".len..];
+        var it = std.mem.splitScalar(u8, rest, '/');
+        const r = hexComponent(it.next() orelse return null) orelse return null;
+        const gr = hexComponent(it.next() orelse return null) orelse return null;
+        const b = hexComponent(it.next() orelse return null) orelse return null;
+        if (it.next() != null) return null;
+        return rgbColor(r, gr, b);
+    }
+    if (spec.len == 7 and spec[0] == '#') {
+        const r = hexComponent(spec[1..3]) orelse return null;
+        const gr = hexComponent(spec[3..5]) orelse return null;
+        const b = hexComponent(spec[5..7]) orelse return null;
+        return rgbColor(r, gr, b);
+    }
+    if (spec.len == 4 and spec[0] == '#') {
+        const r = hexComponent(spec[1..2]) orelse return null;
+        const gr = hexComponent(spec[2..3]) orelse return null;
+        const b = hexComponent(spec[3..4]) orelse return null;
+        return rgbColor(r, gr, b);
+    }
+    return null;
+}
 pub fn rgbR(c: u32) u8 { return @intCast((c >> 16) & 0xff); }
 pub fn rgbG(c: u32) u8 { return @intCast((c >> 8) & 0xff); }
 pub fn rgbB(c: u32) u8 { return @intCast(c & 0xff); }
@@ -353,6 +391,7 @@ pub const Grid = struct {
     reverse_video: bool = false, // ?5 DECSCNM: invert the screen at draw
     mouse_pixels: bool = false, // ?1016 SGR-pixels mouse requested
     deccolm: bool = false, // ?3 132-column mode (tracked, not applied)
+    palette: [256]u32 = [_]u32{0} ** 256, // OSC 4 overrides (0 = terminal default)
     reverse_wrap: bool = false, // ?45 BS at column 0 wraps to the previous line
     protected_mode: bool = false, // DECSCA state for newly written cells
     dec_lrmm: bool = false, // ?69 left/right margin mode (tracked, margins not applied)
@@ -1542,12 +1581,33 @@ pub const Grid = struct {
         if (std.mem.eql(u8, p, "110;?")) return resp.appendSlice(alloc, "\x1b]110;rgb:eeee/eeee/eeee\x07");
         if (std.mem.eql(u8, p, "111;?")) return resp.appendSlice(alloc, "\x1b]111;rgb:0000/0000/0000\x07");
         if (std.mem.eql(u8, p, "112;?")) return resp.appendSlice(alloc, "\x1b]112;rgb:eeee/eeee/eeee\x07");
-        if (p.len > 4 and std.mem.startsWith(u8, p, "4;") and std.mem.endsWith(u8, p, ";?")) {
-            const mid = p[2 .. p.len - 2];
-            const idx = std.fmt.parseInt(u16, mid, 10) catch return;
-            var tmp: [48]u8 = undefined;
-            const s = std.fmt.bufPrint(&tmp, "\x1b]4;{d};rgb:8080/8080/8080\x07", .{idx}) catch return;
-            try resp.appendSlice(alloc, s);
+        // OSC 4: set or query a palette entry; OSC 104 resets them.
+        if (std.mem.eql(u8, p, "104")) {
+            @memset(&g.palette, 0);
+            return;
+        }
+        if (p.len > 4 and std.mem.startsWith(u8, p, "104;")) {
+            const idx = std.fmt.parseInt(u16, p[4..], 10) catch return;
+            if (idx < g.palette.len) g.palette[idx] = 0;
+            return;
+        }
+        if (p.len > 4 and std.mem.startsWith(u8, p, "4;")) {
+            const rest = p[2..];
+            const sep = std.mem.indexOfScalar(u8, rest, ';') orelse return;
+            const idx = std.fmt.parseInt(u16, rest[0..sep], 10) catch return;
+            if (idx >= g.palette.len) return;
+            const spec = rest[sep + 1 ..];
+            if (std.mem.eql(u8, spec, "?")) {
+                var tmp: [48]u8 = undefined;
+                const over = g.palette[idx];
+                const s = if (over != 0)
+                    (std.fmt.bufPrint(&tmp, "\x1b]4;{d};rgb:{x:0>4}/{x:0>4}/{x:0>4}\x07", .{ idx, @as(u32, rgbR(over)) * 257, @as(u32, rgbG(over)) * 257, @as(u32, rgbB(over)) * 257 }) catch return)
+                else
+                    (std.fmt.bufPrint(&tmp, "\x1b]4;{d};rgb:8080/8080/8080\x07", .{idx}) catch return);
+                try resp.appendSlice(alloc, s);
+                return;
+            }
+            if (parseColorSpec(spec)) |rgb| g.palette[idx] = rgb;
         }
         // OSC 9: desktop notification (iTerm2/Growl style); we just ring the bell.
         if (p.len > 2 and std.mem.startsWith(u8, p, "9;")) {
@@ -3945,6 +4005,30 @@ test "alternate scroll mode is tracked and reported" {
     try std.testing.expect(std.mem.indexOf(u8, resp.items, "\x1b[?1007;1$y") != null);
     try g.feed("\x1b[?1007l", &resp);
     try std.testing.expect(!g.alt_scroll);
+}
+
+test "OSC 4 palette set, query and reset" {
+    const g = try Grid.init(std.testing.allocator, 10, 4);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(std.testing.allocator);
+    try g.feed("\x1b]4;1;#ff0000\x07", &resp);
+    try std.testing.expectEqual(rgbColor(255, 0, 0), g.palette[1]);
+    resp.clearRetainingCapacity();
+    try g.feed("\x1b]4;1;?\x07", &resp);
+    try std.testing.expect(std.mem.indexOf(u8, resp.items, "rgb:ffff/0000/0000") != null);
+    resp.clearRetainingCapacity();
+    try g.feed("\x1b]4;1;?\x07\x1b]104;1\x07", &resp);
+    try std.testing.expectEqual(@as(u32, 0), g.palette[1]);
+    try g.feed("\x1b]4;1;#00ff00\x07", &resp);
+    try std.testing.expectEqual(rgbColor(0, 255, 0), g.palette[1]);
+    try g.feed("\x1b]104\x07", &resp);
+    try std.testing.expectEqual(@as(u32, 0), g.palette[1]);
+    try g.feed("\x1b]4;2;rgb:f/8/0\x07", &resp);
+    try std.testing.expectEqual(rgbColor(255, 136, 0), g.palette[2]);
+    resp.clearRetainingCapacity();
+    try g.feed("\x1b]4;2;?\x07", &resp);
+    try std.testing.expect(std.mem.indexOf(u8, resp.items, "rgb:ffff/8888/0000") != null);
 }
 
 test "CSI 20 t reports the window title" {

@@ -292,6 +292,7 @@ pub const PaneSnap = struct {
     reverse_video: bool = false, // DECSCNM: draw the pane inverted
     cursor_style: u8 = 0, // DECSCUSR
     cursor_blink: bool = true, // ?12
+    palette: [256]u32 = [_]u32{0} ** 256, // OSC 4 overrides (0 = terminal default)
     dead: bool = false,
 };
 
@@ -383,6 +384,16 @@ pub fn snapshotPayloadInto(alloc: std.mem.Allocator, b: *std.ArrayList(u8), s: S
         try b.append(alloc, @intFromBool(p.reverse_video));
         try b.append(alloc, p.cursor_style);
         try b.append(alloc, @intFromBool(p.cursor_blink));
+        var pcount: u16 = 0;
+        for (p.palette) |pc| {
+            if (pc != 0) pcount += 1;
+        }
+        try w16(b, alloc, pcount);
+        for (p.palette, 0..) |pc, pi| {
+            if (pc == 0) continue;
+            try b.append(alloc, @intCast(pi));
+            try w32(b, alloc, pc);
+        }
     }
     const cwd = s.cwd[0..@min(s.cwd.len, std.math.maxInt(u16))];
     try w16(b, alloc, @intCast(cwd.len)); try b.appendSlice(alloc, cwd);
@@ -502,6 +513,14 @@ pub fn parseSnapshot(alloc: std.mem.Allocator, p: []const u8) !Snapshot {
         if (r.i + 1 <= r.p.len) panes[i].reverse_video = (try r.rd8()) != 0;
         if (r.i + 1 <= r.p.len) panes[i].cursor_style = try r.rd8();
         if (r.i + 1 <= r.p.len) panes[i].cursor_blink = (try r.rd8()) != 0;
+        if (r.i + 2 <= r.p.len) {
+            const pcount = try r.rd16();
+            for (0..pcount) |_| {
+                const pi = try r.rd8();
+                const pv = try r.rd32();
+                panes[i].palette[pi] = pv;
+            }
+        }
     }
     var cwd: []const u8 = "";
     if (r.i + 2 <= r.p.len) {
@@ -667,6 +686,8 @@ test "snapshot round-trip" {
             .id = 8, .x = 0, .y = 0, .w = 2, .h = 1, .active = false, .curx = 0, .cury = 0, .grid_cols = 2, .grid_rows = 1, .cells = &cells, .copy_offset = 5,
         },
     };
+    panes[0].palette[1] = vt.rgbColor(255, 0, 0);
+    panes[0].palette[9] = vt.rgbColor(0, 128, 0);
     const wnames = [_][]const u8{"main"};
     const wflags = [_]u8{0};
     const snap = Snapshot{ .cols = 80, .rows = 24, .active_win = 0, .win_count = 1, .name = "s", .panes = &panes, .cwd = "/tmp/x", .window_names = &wnames, .window_flags = &wflags, .clients = 3 };
@@ -716,6 +737,9 @@ test "snapshot round-trip" {
     try std.testing.expectEqual(@as(usize, 1), back.window_names.len);
     try std.testing.expectEqualStrings("main", back.window_names[0]);
     try std.testing.expectEqual(@as(u16, 3), back.clients);
+    try std.testing.expectEqual(vt.rgbColor(255, 0, 0), back.panes[0].palette[1]);
+    try std.testing.expectEqual(vt.rgbColor(0, 128, 0), back.panes[0].palette[9]);
+    try std.testing.expectEqual(@as(u32, 0), back.panes[0].palette[2]);
 }
 
 test "parseSnapshot clamps out-of-range cell codepoints" {

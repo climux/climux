@@ -282,6 +282,7 @@ const PaneState = struct {
     reverse_video: bool = false, // DECSCNM
     cursor_style: u8 = 0, // DECSCUSR
     cursor_blink: bool = true, // ?12
+    palette: [256]u32 = [_]u32{0} ** 256, // OSC 4 overrides (0 = terminal default)
     dead: bool = false,
 };
 
@@ -366,6 +367,13 @@ fn sgrFor(out: *std.ArrayList(u8), alloc: std.mem.Allocator, cell: vt.Cell, last
     addColor(&codes, &cl, 58, cell.ul);
     add(&codes, &cl, "m");
     try out.appendSlice(alloc, codes[0..cl]);
+}
+
+/// Map a palette-index color through the pane's OSC 4 overrides.
+fn resolvePalette(pal: *const [256]u32, col: u32) u32 {
+    if (col == vt.default_color or vt.isRgb(col)) return col;
+    const o = pal[col & 0xff];
+    return if (o != 0) o else col;
 }
 
 /// DECSCUSR cursor shape adjusted by ?12 (0 = terminal default).
@@ -458,6 +466,9 @@ fn drawPaneRows(out: *std.ArrayList(u8), alloc: std.mem.Allocator, p: PaneState,
                 cell.fg = cell.bg;
                 cell.bg = f;
             }
+            cell.fg = resolvePalette(&p.palette, cell.fg);
+            cell.bg = resolvePalette(&p.palette, cell.bg);
+            cell.ul = resolvePalette(&p.palette, cell.ul);
             if (cell.link != 0) cell.attrs |= vt.attr_underline; // hyperlinks are underlined
             if (cell.link != last_link) {
                 if (cell.link == 0) {
@@ -916,6 +927,16 @@ test "count prefix accumulates for copy motions" {
     try std.testing.expectEqual(@as(u32, 999), ci.takeCount()); // capped
     try std.testing.expect(countRepeatable(.copy_down));
     try std.testing.expect(!countRepeatable(.copy_yank));
+}
+
+test "resolvePalette maps overridden indexes only" {
+    var pal = [_]u32{0} ** 256;
+    pal[1] = vt.rgbColor(255, 0, 0);
+    try std.testing.expectEqual(vt.rgbColor(255, 0, 0), resolvePalette(&pal, 1));
+    try std.testing.expectEqual(@as(u32, 2), resolvePalette(&pal, 2)); // not overridden
+    try std.testing.expectEqual(vt.default_color, resolvePalette(&pal, vt.default_color));
+    const rgb = vt.rgbColor(1, 2, 3);
+    try std.testing.expectEqual(rgb, resolvePalette(&pal, rgb));
 }
 
 test "cursorShape honors DECSCUSR and ?12" {
@@ -3183,7 +3204,7 @@ fn statusPad(avail: usize, label_len: usize, show: usize) usize {
             if (reused) |rp| { if (rp.title.len > 0) self.alloc.free(rp.title); }
             const tdup = try self.alloc.dupe(u8, sp.title);
             errdefer self.alloc.free(tdup);
-            try self.panes.append(self.alloc, .{ .id = sp.id, .x = sp.x, .y = sp.y, .w = sp.w, .h = sp.h, .active = sp.active, .grid = g, .copy_offset = sp.copy_offset, .copy_view = sp.copy_view, .mouse_mode = sp.mouse_mode, .bracketed_paste = sp.bracketed_paste, .title = tdup, .border_style = sp.border_style, .reverse_video = sp.reverse_video, .cursor_style = sp.cursor_style, .cursor_blink = sp.cursor_blink, .dead = sp.dead });
+            try self.panes.append(self.alloc, .{ .id = sp.id, .x = sp.x, .y = sp.y, .w = sp.w, .h = sp.h, .active = sp.active, .grid = g, .copy_offset = sp.copy_offset, .copy_view = sp.copy_view, .mouse_mode = sp.mouse_mode, .bracketed_paste = sp.bracketed_paste, .title = tdup, .border_style = sp.border_style, .reverse_video = sp.reverse_video, .cursor_style = sp.cursor_style, .cursor_blink = sp.cursor_blink, .palette = sp.palette, .dead = sp.dead });
         }
         for (old_panes.items) |p| { if (p.title.len > 0) self.alloc.free(p.title); p.grid.deinit(); }
         old_panes.deinit(self.alloc);

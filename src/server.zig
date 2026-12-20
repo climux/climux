@@ -874,6 +874,7 @@ pub const Server = struct {
                     .reverse_video = g.reverse_video,
                     .cursor_style = g.cursor_style,
                     .cursor_blink = g.cursor_blink,
+                    .palette = g.palette,
                     .dead = pane.dead,
                 });
             }
