@@ -1692,6 +1692,7 @@ pub const Server = struct {
         }
 
         if (win.active_pane != pane.id) {
+            if (ev.kind != protocol.MouseKind.press) return; // focus only on click
             const old = win.active_pane;
             win.last_pane = old;
             win.active_pane = pane.id;
