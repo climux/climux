@@ -178,6 +178,7 @@ fn openSocket() !c_int {
 }
 
 pub fn listenUnix(path: []const u8) !i32 {
+    if (path.len >= un_path_max) return error.SocketPathTooLong;
     const fd = try openSocket();
     errdefer _ = c.close(fd);
     var sa = sockaddr(path);
@@ -201,6 +202,7 @@ pub fn acceptUnix(listener: i32) !i32 {
     return fd;
 }
 pub fn connectUnix(path: []const u8) !i32 {
+    if (path.len >= un_path_max) return error.SocketPathTooLong;
     const fd = try openSocket();
     var sa = sockaddr(path);
     if (connect(fd, &sa, sockLen(path)) != 0) {

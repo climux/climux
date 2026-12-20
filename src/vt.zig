@@ -554,18 +554,31 @@ pub const Grid = struct {
             while (pos < line_len or !emitted_any) {
                 emitted_any = true;
                 const remaining = line_len - @min(pos, line_len);
-                const take = @min(new_cols, remaining);
+                var take = @min(new_cols, remaining);
+                // Don't split a wide char across the wrap boundary.
+                if (take > 1 and take < remaining) {
+                    const last = line.items[pos + take - 1];
+                    const nextc = line.items[pos + take];
+                    if (nextc.cp == 0 and last.cp != 0) take -= 1;
+                }
+                if (take == 0 and remaining > 0) take = 1;
                 try out_cells.ensureTotalCapacity(g.alloc, (out_row_count + 1) * new_cols);
                 try out_cells.appendNTimes(g.alloc, .{}, new_cols);
                 const row_base = out_row_count * new_cols;
                 if (take > 0) @memcpy(out_cells.items[row_base..][0..take], line.items[pos..][0..take]);
+                // If we cut before a continuation cell (shouldn't happen), clear it.
+                if (take > 0 and take < remaining) {
+                    const nextc = line.items[pos + take];
+                    if (nextc.cp == 0) out_cells.items[row_base + take - 1] = .{};
+                }
                 const continues = (pos + take) < line_len;
                 try out_wrap.append(g.alloc, continues);
 
                 if (cursor_in_line) |ci| {
-                    if (ci >= pos and ci < pos + new_cols) {
+                    if (ci >= pos and ci < pos + take) {
                         new_cy = out_row_count;
                         new_cx = ci - pos;
+                        if (new_cx > 0 and row_base + new_cx < out_cells.items.len and out_cells.items[row_base + new_cx].cp == 0) new_cx -= 1;
                         cursor_in_line = null;
                     } else if (!continues and ci >= pos + take) {
                         // cursor was past trimmed end; clamp to row end

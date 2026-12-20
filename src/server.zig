@@ -1506,6 +1506,7 @@ pub const Server = struct {
                 defer ids.deinit(s.alloc);
                 layout.collectIds(win.tree, &ids, s.alloc) catch return;
                 if (ids.items.len <= 1) return;
+                win.zoomed = false;
                 var ai: usize = 0;
                 var found = false;
                 for (ids.items, 0..) |id, i| { if (id == win.active_pane) { ai = i; found = true; break; } }
@@ -1525,6 +1526,7 @@ pub const Server = struct {
                 defer ids.deinit(s.alloc);
                 layout.collectIds(win.tree, &ids, s.alloc) catch return;
                 if (ids.items.len <= 1) return;
+                win.zoomed = false;
                 const first = ids.items[0];
                 std.mem.copyForwards(u32, ids.items[0 .. ids.items.len - 1], ids.items[1..]);
                 ids.items[ids.items.len - 1] = first;

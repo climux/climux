@@ -97,9 +97,22 @@ climux config set env_EDITOR nvim
 climux config list
 ```
 
-Useful keys: `prefix`, `shell`, `mouse`, `copy-on-select`, `base-index`, `theme`, `border-style`, `pane-border-status`, `status-position`, `status-left`, `status-right`, `status-interval`, `bind_*`, `env_*`.
+Useful keys:
 
-`~/.config/climux/autostart` is an optional POSIX shell hook run on client/argv invocations.
+- `prefix` (default `C-a`), `shell` (default `/bin/bash` / `$SHELL` fallback)
+- `mouse` / `copy-on-select` (`on`/`off`)
+- `base-index` (window numbering), `theme` (`dark`/`light`)
+- `border-style` (`single`/`double`/`heavy`/`none`), `pane-border-status` (`off`/`top`/`bottom`)
+- `status-position` (`top`/`bottom`), `status-left`, `status-right`, `status-interval`
+- `bind_*` / `unbind` for prefix bindings, `env_*` to inject env into panes
+
+Status tokens: `#S` session, `#W` window, `#I` index, `#P` pane, `#T` title, `#H/#h` host, `#F/#D` cwd/path, `##` literal `#`.
+
+Resize: `prefix + H/J/K/L` (repeatable within 500ms, no re-prefix) or Shift+arrows. Mouse drag on a border resizes splits.
+
+Copy/mouse: mouse is on by default (click focus, drag select, wheel scroll copy mode, right-click menus). `copy-on-select on` yanks on mouse release. Yank goes to server buffer + OSC 52 + `xclip`/`xsel`/`wl-copy`/`pbcopy` when available.
+
+`~/.config/climux/autostart` is an optional POSIX shell hook run on client/argv invocations (not by `server start`; `CLIMUX_HOOK=1` prevents re-entry).
 
 ## Build from source
 

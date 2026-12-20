@@ -296,7 +296,10 @@ fn applyBindArgs(cfg: *Config, toks: []const []const u8, unbind: bool) void {
         }
         if (t.len > 0 and t[0] == '-') continue; // ignore unknown flags (-r etc)
         // t is the key
-        const key = parseKeyToken(t) orelse return;
+        const key = parseKeyToken(t) orelse {
+            std.debug.print("climux: config: unknown bind key '{s}'\n", .{t});
+            return;
+        };
         const bt = bindTable(cfg, table);
         if (unbind) {
             bt[key] = null;
@@ -309,6 +312,8 @@ fn applyBindArgs(cfg: *Config, toks: []const []const u8, unbind: bool) void {
             bt[key] = null;
         } else if (parseActionName(action_name)) |act| {
             bt[key] = act;
+        } else {
+            std.debug.print("climux: config: unknown bind action '{s}'\n", .{action_name});
         }
         return;
     }

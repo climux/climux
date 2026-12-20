@@ -1664,10 +1664,33 @@ const Client = struct {
         self.menu_kind = .sessions;
     }
 
+    fn statusLeftWidth(self: *const Client) usize {
+        if (self.status_left.len == 0) return self.name.len + 3; // "[name] "
+        var w: usize = 0;
+        var i: usize = 0;
+        while (i < self.status_left.len) {
+            if (i + 1 < self.status_left.len and self.status_left[i] == '#') {
+                const tok = self.status_left[i + 1];
+                if (tok == 'S') { w += self.name.len; i += 2; continue; }
+                if (tok == 'W') { const wname: []const u8 = if (self.win < self.win_names.items.len) self.win_names.items[self.win] else ""; w += wname.len; i += 2; continue; }
+                if (tok == 'I') { var ibuf: [8]u8 = undefined; w += (std.fmt.bufPrint(&ibuf, "{d}", .{self.win + self.base_index}) catch "0").len; i += 2; continue; }
+                if (tok == 'P') { var pbuf: [8]u8 = undefined; const pid: u32 = if (self.activePane()) |ap| ap.id else 0; w += (std.fmt.bufPrint(&pbuf, "{d}", .{pid}) catch "0").len; i += 2; continue; }
+                if (tok == 'H' or tok == 'h') { var hbuf: [64]u8 = undefined; w += hostName(&hbuf).len; i += 2; continue; }
+                if (tok == 'F') { w += self.cwd.len; i += 2; continue; }
+                if (tok == 'D') { const d = if (std.mem.lastIndexOfScalar(u8, self.cwd, '/')) |ix| self.cwd[ix + 1 ..] else self.cwd; w += d.len; i += 2; continue; }
+                if (tok == 'T') { const tt = if (self.activePane()) |ap| ap.title else ""; w += tt.len; i += 2; continue; }
+                if (tok == '#') { w += 1; i += 2; continue; }
+            }
+            w += 1;
+            i += 1;
+        }
+        return w;
+    }
+
     fn hitWindowTab(self: *const Client, x: u16, y: u16) ?u16 {
         const srow: u16 = if (self.status_top) 0 else self.rows;
         if (y != srow) return null;
-        var tab_x: u16 = @intCast(@min(self.name.len + 3, @as(usize, std.math.maxInt(u16))));
+        var tab_x: u16 = @intCast(@min(self.statusLeftWidth(), @as(usize, std.math.maxInt(u16))));
         var wi: u16 = 0;
         while (wi < self.win_count) : (wi += 1) {
             var tbuf: [96]u8 = undefined;
@@ -1797,6 +1820,7 @@ const Client = struct {
         // pane titles on border gap (pane-border-status)
         if (self.pane_border_status != 0) {
             for (self.panes.items) |p| {
+                if (p.w == 0 or p.h == 0) continue;
                 const by: u16 = if (self.pane_border_status == 2)
                     (if (p.y + p.h < self.rows) p.y + p.h else continue)
                 else
@@ -2159,11 +2183,13 @@ const Client = struct {
         const right = rbuf[0..rlen];
         if (right.len > 0 and col_used + 1 < self.cols) {
             const avail: usize = @as(usize, self.cols) - col_used;
-            const show_len: usize = @min(right.len, if (avail > mode_label.len + 1) avail - mode_label.len - 1 else 0);
+            var show_len: usize = @min(right.len, if (avail > mode_label.len + 1) avail - mode_label.len - 1 else 0);
+            var start = right.len - show_len;
+            while (start < right.len and (right[start] & 0xC0) == 0x80) { start += 1; show_len = right.len - start; }
             const pad = avail - mode_label.len - show_len;
             for (0..pad) |_| try out.append(self.alloc, ' ');
             try out.appendSlice(self.alloc, mode_draw);
-            try out.appendSlice(self.alloc, right[right.len - show_len ..]);
+            try out.appendSlice(self.alloc, right[start..]);
         } else if (col_used < self.cols) {
             const avail: usize = @as(usize, self.cols) - col_used;
             if (mode_label.len > 0 and avail > mode_label.len) {
@@ -2195,10 +2221,15 @@ const Client = struct {
         } else if (self.rename_mode) {
             const msg = "\x1b[0;1m";
             const prompt = "rename (empty=auto): ";
-            const sr = std.fmt.bufPrint(&tmp, "\x1b[{d};1H{s}{s}", .{ srow, msg, prompt }) catch "";
+            const sr = std.fmt.bufPrint(&tmp, "\x1b[{d};1H{s}", .{ srow, msg }) catch "";
             try out.appendSlice(self.alloc, sr);
-            try out.appendSlice(self.alloc, self.rename_query.items);
-            const used: usize = prompt.len + self.rename_query.items.len;
+            const avail: usize = self.cols;
+            const prompt_show = prompt[0..@min(prompt.len, avail)];
+            try out.appendSlice(self.alloc, prompt_show);
+            const left = avail -| prompt_show.len;
+            const qshow = self.rename_query.items[0..@min(self.rename_query.items.len, left)];
+            try out.appendSlice(self.alloc, qshow);
+            const used: usize = prompt_show.len + qshow.len;
             if (used < self.cols) for (used..self.cols) |_| try out.append(self.alloc, ' ');
             try out.appendSlice(self.alloc, "\x1b[0m");
         } else if (self.command_mode) {
@@ -2238,8 +2269,9 @@ const Client = struct {
             const cs = std.fmt.bufPrint(&tmp, "\x1b[{d};{d}H\x1b[?25h", .{ srow, cur_col }) catch "";
             try out.appendSlice(self.alloc, cs);
         } else if (self.rename_mode) {
-            const prompt_len: usize = "rename (empty=auto): ".len;
-            const cur_col: u16 = @intCast(@min(1 + prompt_len + self.rename_query.items.len, @as(usize, self.cols)));
+            const prompt_len: usize = @min("rename (empty=auto): ".len, @as(usize, self.cols));
+            const qlen: usize = @min(self.rename_query.items.len, @as(usize, self.cols) -| prompt_len);
+            const cur_col: u16 = @intCast(@min(1 + prompt_len + qlen, @as(usize, self.cols)));
             const cs = std.fmt.bufPrint(&tmp, "\x1b[{d};{d}H\x1b[?25h", .{ srow, cur_col }) catch "";
             try out.appendSlice(self.alloc, cs);
         } else if (self.command_mode) {
@@ -2394,6 +2426,7 @@ fn flushPaste(cl: *Client, alloc: std.mem.Allocator, fd: i32) void {
     const payload = cl.paste_buf.items;
     if (cl.search_mode) {
         for (payload) |b| { if (b >= 0x20 and b < 0x7f) cl.search_query.append(alloc, b) catch {}; }
+        if (cl.search_query.items.len > 0) sendSearch(alloc, fd, if (cl.search_reverse) 1 else 0, cl.search_query.items) catch {};
         cl.drawAll() catch {};
     } else if (cl.rename_mode) {
         for (payload) |b| { if (b >= 0x20 and b < 0x7f) cl.rename_query.append(alloc, b) catch {}; }
@@ -2652,7 +2685,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                         // Click on session name in status row opens session picker.
                         const name_end: u16 = @intCast(@min(cl.name.len + 1, @as(usize, std.math.maxInt(u16))));
                         // Compute "+" tab position (must match drawStatus layout).
-                        var plus_x: u16 = @intCast(@min(cl.name.len + 3, @as(usize, std.math.maxInt(u16))));
+                        var plus_x: u16 = @intCast(@min(cl.statusLeftWidth(), @as(usize, std.math.maxInt(u16))));
                         var wi: u16 = 0;
                         while (wi < cl.win_count) : (wi += 1) {
                             var tbuf: [96]u8 = undefined;
@@ -2776,7 +2809,9 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                         0x0c => { cl.drawAll() catch {}; },
                         0x7f, 0x08 => {
                             if (cl.rename_query.items.len > 0) {
-                                _ = cl.rename_query.pop();
+                                var i: usize = cl.rename_query.items.len - 1;
+                                while (i > 0 and (cl.rename_query.items[i] & 0xC0) == 0x80) i -= 1;
+                                cl.rename_query.shrinkRetainingCapacity(i);
                                 cl.drawAll() catch {};
                             }
                         },
@@ -2871,7 +2906,9 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                         0x0c => { cl.drawAll() catch {}; },
                         0x7f, 0x08 => {
                             if (cl.command_query.items.len > 0) {
-                                _ = cl.command_query.pop();
+                                var i: usize = cl.command_query.items.len - 1;
+                                while (i > 0 and (cl.command_query.items[i] & 0xC0) == 0x80) i -= 1;
+                                cl.command_query.shrinkRetainingCapacity(i);
                                 cl.drawAll() catch {};
                             }
                         },
@@ -2986,6 +3023,8 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                         0x15 => { // Ctrl-U clear
                             if (cl.search_query.items.len > 0) {
                                 cl.search_query.clearRetainingCapacity();
+                                cl.search_active = false;
+                                cl.search_matches = 0;
                                 cl.drawAll() catch {};
                             }
                         },
@@ -2993,7 +3032,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                             if (cl.search_query.items.len > 0) {
                                 while (cl.search_query.items.len > 0 and cl.search_query.items[cl.search_query.items.len - 1] == ' ') _ = cl.search_query.pop();
                                 while (cl.search_query.items.len > 0 and cl.search_query.items[cl.search_query.items.len - 1] != ' ') _ = cl.search_query.pop();
-                                if (cl.search_query.items.len > 0) sendSearch(alloc, fd, if (cl.search_reverse) 1 else 0, cl.search_query.items) catch {};
+                                if (cl.search_query.items.len > 0) sendSearch(alloc, fd, if (cl.search_reverse) 1 else 0, cl.search_query.items) catch {} else { cl.search_active = false; cl.search_matches = 0; }
                                 cl.drawAll() catch {};
                             }
                         },
@@ -3006,8 +3045,10 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                         0x0c => { cl.drawAll() catch {}; },
                         0x7f, 0x08 => {
                             if (cl.search_query.items.len > 0) {
-                                _ = cl.search_query.pop();
-                                if (cl.search_query.items.len > 0) sendSearch(alloc, fd, if (cl.search_reverse) 1 else 0, cl.search_query.items) catch {};
+                                var i: usize = cl.search_query.items.len - 1;
+                                while (i > 0 and (cl.search_query.items[i] & 0xC0) == 0x80) i -= 1;
+                                cl.search_query.shrinkRetainingCapacity(i);
+                                if (cl.search_query.items.len > 0) sendSearch(alloc, fd, if (cl.search_reverse) 1 else 0, cl.search_query.items) catch {} else { cl.search_active = false; cl.search_matches = 0; }
                                 cl.drawAll() catch {};
                             }
                         },
