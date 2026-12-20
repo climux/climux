@@ -101,7 +101,7 @@ const Session = struct {
     cols: u16 = 80,
     rows: u16 = 24,
     copy: ?Copy = null,
-    paste_buf: ?[]u8 = null,
+    buffers: std.ArrayList([]u8) = .empty, // paste buffers, oldest first (newest last)
     border_drag: bool = false,
     border_style: u8 = 1,
     last_search: ?[]u8 = null,
@@ -109,6 +109,43 @@ const Session = struct {
     last_search_case: bool = false,
     last_snap_hash: u64 = 0, // skip sending an identical snapshot
 };
+const max_buffers: usize = 20;
+
+fn pushBuffer(sess: *Session, alloc: std.mem.Allocator, data: []const u8) void {
+    if (data.len == 0) return;
+    const copy = alloc.dupe(u8, data) catch return;
+    if (sess.buffers.items.len >= max_buffers) {
+        alloc.free(sess.buffers.items[0]);
+        _ = sess.buffers.orderedRemove(0);
+    }
+    sess.buffers.append(alloc, copy) catch {
+        alloc.free(copy);
+        return;
+    };
+}
+/// 0 = newest.
+fn bufferAt(sess: *Session, n: usize) ?[]u8 {
+    if (n >= sess.buffers.items.len) return null;
+    return sess.buffers.items[sess.buffers.items.len - 1 - n];
+}
+fn freeBuffers(sess: *Session, alloc: std.mem.Allocator) void {
+    for (sess.buffers.items) |b| alloc.free(b);
+    sess.buffers.deinit(alloc);
+}
+
+fn pasteBuffer(s: *Server, sess: *Session, buf: []const u8) void {
+    if (s.activePane(sess)) |p| {
+        if (p.dead or p.fd < 0) return;
+        if (p.grid.bracketed_paste) {
+            pty.writeAllRaw(p.fd, "\x1b[200~") catch {};
+            pty.writeAllRaw(p.fd, buf) catch {};
+            pty.writeAllRaw(p.fd, "\x1b[201~") catch {};
+        } else {
+            pty.writeAllRaw(p.fd, buf) catch {};
+        }
+    }
+}
+
 const Client = struct {
     fd: i32,
     buf: std.ArrayList(u8) = .empty,
@@ -1032,7 +1069,7 @@ pub const Server = struct {
             layout.freeTree(s.alloc, w.tree);
             s.alloc.destroy(w);
         }
-        if (sess.paste_buf) |b| s.alloc.free(b);
+        freeBuffers(sess, s.alloc);
         if (sess.last_search) |b| s.alloc.free(b);
         s.alloc.free(sess.name);
         for (s.sessions.items, 0..) |ss, i| {
@@ -1071,7 +1108,7 @@ pub const Server = struct {
         for (s.sessions.items, 0..) |ss, idx| {
             if (ss == sess) { _ = s.sessions.swapRemove(idx); break; }
         }
-        if (sess.paste_buf) |b| s.alloc.free(b);
+        freeBuffers(sess, s.alloc);
         if (sess.last_search) |b| s.alloc.free(b);
         for (s.clients.items) |cl| {
             if (!attachedTo(cl, sess)) continue;
@@ -1581,19 +1618,9 @@ pub const Server = struct {
                 }
             },
             .paste_buffer => {
-                const buf = sess.paste_buf orelse return;
-                if (s.activePane(sess)) |p| {
-                    if (!p.dead and p.fd >= 0) {
-                        if (p.grid.bracketed_paste) {
-                            pty.writeAllRaw(p.fd, "\x1b[200~") catch {};
-                            pty.writeAllRaw(p.fd, buf) catch {};
-                            pty.writeAllRaw(p.fd, "\x1b[201~") catch {};
-                        } else {
-                            pty.writeAllRaw(p.fd, buf) catch {};
-                        }
-                    }
-                }
+                if (bufferAt(sess, 0)) |buf| pasteBuffer(s, sess, buf);
             },
+            .paste_buffer_n => {}, // needs index payload; handled in handleFrame
             .join_pane => {}, // needs dest payload; handled in do_action/.action paths
             .pipe_pane => {}, // needs path payload
             .break_pane => {
@@ -1794,8 +1821,7 @@ pub const Server = struct {
             s.sendSnapshot(sess) catch {};
             return;
         }
-        if (sess.paste_buf) |old| s.alloc.free(old);
-        sess.paste_buf = text;
+        pushBuffer(sess, s.alloc, text);
         for (s.clients.items) |cl| {
             if (!attachedTo(cl, sess)) continue;
             s.sendFrame(cl.fd, .clipboard, text);
@@ -2090,18 +2116,20 @@ pub const Server = struct {
                         const sess = t.sess;
                         var out = std.ArrayList(u8).empty;
                         defer out.deinit(s.alloc);
-                        if (sess.paste_buf) |b| {
+                        if (sess.buffers.items.len == 0) try out.appendSlice(s.alloc, "no buffers\n");
+                        for (0..sess.buffers.items.len) |bi| {
+                            const b = bufferAt(sess, bi) orelse continue;
                             var tmp: [64]u8 = undefined;
-                            const line = std.fmt.bufPrint(&tmp, "0: {d} bytes\n", .{b.len}) catch "0: buffer\n";
+                            const line = std.fmt.bufPrint(&tmp, "{d}: {d} bytes\n", .{ bi, b.len }) catch continue;
                             try out.appendSlice(s.alloc, line);
-                        } else try out.appendSlice(s.alloc, "no buffers\n");
+                        }
                         s.sendText(cl.fd, .result, out.items);
                         cl.close_after = true;
                     },
                     .show_buffer => {
                         const t = s.resolveTarget(if (h.name.len > 0) h.name else "default") orelse { s.sendText(cl.fd, .err, "no such session"); cl.close_after = true; return; };
                         const sess = t.sess;
-                        if (sess.paste_buf) |b| s.sendText(cl.fd, .result, b) else s.sendText(cl.fd, .err, "no buffer");
+                        if (bufferAt(sess, 0)) |b| s.sendText(cl.fd, .result, b) else s.sendText(cl.fd, .err, "no buffer");
                         cl.close_after = true;
                     },
                     .detach_session => {
@@ -2455,6 +2483,8 @@ pub const Server = struct {
                                 win.zoomed = false;
                                 if (layout.grow(win.tree, win.active_pane, dir, d)) s.relayout(t.sess) catch {};
                             }
+                        } else if (act == .paste_buffer_n) {
+                            if (adir.len >= 2) if (bufferAt(t.sess, adir[1])) |buf| pasteBuffer(s, t.sess, buf);
                         } else if (act == .select_layout) {
                             const layout_name = adir[1..];
                             const win2 = activeWindow(t.sess) orelse { s.sendText(cl.fd, .err, "no window"); cl.close_after = true; return; };
@@ -2634,7 +2664,7 @@ pub const Server = struct {
                         defer s.alloc.free(cpath);
                         const sess = t.sess;
                         if (h.cmd == .save_buffer) {
-                            const buf = sess.paste_buf orelse { s.sendText(cl.fd, .err, "no buffer"); cl.close_after = true; return; };
+                            const buf = bufferAt(sess, 0) orelse { s.sendText(cl.fd, .err, "no buffer"); cl.close_after = true; return; };
                             const fd2 = std.c.open(cpath.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
                             if (fd2 < 0) { s.sendText(cl.fd, .err, "open failed"); cl.close_after = true; return; }
                             _ = std.c.write(fd2, buf.ptr, buf.len);
@@ -2651,18 +2681,15 @@ pub const Server = struct {
                                 if (got == 0) break;
                                 list.appendSlice(s.alloc, rbuf[0..got]) catch break;
                             }
-                            if (sess.paste_buf) |old| s.alloc.free(old);
-                            sess.paste_buf = list.toOwnedSlice(s.alloc) catch null;
+                            pushBuffer(sess, s.alloc, list.items);
                         }
                         s.sendText(cl.fd, .result, "ok");
                         cl.close_after = true;
                     },
                     .clear_buffer => {
                         const t = s.resolveTarget(if (h.name.len > 0) h.name else "default") orelse { s.sendText(cl.fd, .err, "no such session"); cl.close_after = true; return; };
-                        if (t.sess.paste_buf) |old| {
-                            s.alloc.free(old);
-                            t.sess.paste_buf = null;
-                        }
+                        for (t.sess.buffers.items) |b| s.alloc.free(b);
+                        t.sess.buffers.clearRetainingCapacity();
                         s.sendText(cl.fd, .result, "ok");
                         cl.close_after = true;
                     },
@@ -2921,6 +2948,8 @@ pub const Server = struct {
                                     s.saveState();
                                 }
                             }
+                        } else if (act == .paste_buffer_n) {
+                            if (payload.len >= 2) if (bufferAt(sess, payload[1])) |buf| pasteBuffer(s, sess, buf);
                         } else if (act == .select_layout) {
                             const layout_name = payload[1..];
                             const win2 = activeWindow(sess) orelse return;
@@ -5116,6 +5145,25 @@ test "integration: buffer load and save round-trip a file" {
     defer alloc.free(back);
     try std.testing.expectEqualStrings("hello buffer\n", back);
 
+    // a second load pushes another buffer; the list shows both, newest first
+    try tmp.dir.writeFile(io, .{ .sub_path = "src2.txt", .data = "second\n" });
+    const src2 = try std.fmt.allocPrint(alloc, "{s}/src2.txt", .{pbuf[0..plen]});
+    defer alloc.free(src2);
+    for ([_]protocol.CmdKind{ .load_buffer, .list_buffers }) |cmd| {
+        const cfd = try connectRetry(path);
+        defer pty.closeFd(cfd);
+        var cbuf = std.ArrayList(u8).empty;
+        defer cbuf.deinit(alloc);
+        const payload = try protocol.helloPayload(alloc, .{ .mode = .command, .cmd = cmd, .cols = 80, .rows = 24, .name = "bufio", .dir = if (cmd == .load_buffer) src2 else "" });
+        defer alloc.free(payload);
+        try sendTag(alloc, cfd, .hello, payload);
+        const res = (try waitFrameTag(alloc, cfd, &cbuf, .result, 40)) orelse return error.ResultTimeout;
+        defer alloc.free(res.payload);
+        if (cmd == .list_buffers) {
+            try std.testing.expect(std.mem.indexOf(u8, res.payload, "0: ") != null);
+            try std.testing.expect(std.mem.indexOf(u8, res.payload, "1: ") != null);
+        }
+    }
     // clear, then the buffer list is empty
     for ([_]protocol.CmdKind{ .clear_buffer, .list_buffers }) |cmd| {
         const cfd = try connectRetry(path);

@@ -2132,7 +2132,7 @@ const Client = struct {
     early_err: ?[]u8 = null,
     menu: ?Menu = null,
     menu_input: MenuInput = .{},
-    menu_kind: enum { none, actions, sessions, window_tab } = .none,
+    menu_kind: enum { none, actions, sessions, window_tab, buffers } = .none,
     menu_window: u16 = 0,
     menu_owned_items: std.ArrayList(MenuItem) = .empty,
     menu_owned_labels: std.ArrayList([]u8) = .empty,
@@ -2263,6 +2263,26 @@ const Client = struct {
     /// #h: hostname up to the first dot (tmux short form).
 fn hostShort(h: []const u8) []const u8 {
     return h[0 .. std.mem.indexOfScalar(u8, h, '.') orelse h.len];
+}
+
+fn openBufferMenuImpl(self: *Client, sock_path: []const u8, anchor_x: u16, anchor_y: u16) !void {
+    self.clearMenu();
+    const raw: []const u8 = queryCommand(self.alloc, sock_path, .list_buffers, self.name) catch return;
+    defer self.alloc.free(raw);
+    var it = std.mem.splitScalar(u8, raw, '\n');
+    while (it.next()) |line| {
+        if (line.len == 0 or std.mem.startsWith(u8, line, "no buffers")) continue;
+        const dup = try self.alloc.dupe(u8, line);
+        errdefer self.alloc.free(dup);
+        try self.menu_owned_labels.append(self.alloc, dup);
+    }
+    if (self.menu_owned_labels.items.len == 0) return;
+    for (self.menu_owned_labels.items) |l| {
+        try self.menu_owned_items.append(self.alloc, .{ .label = l });
+    }
+    self.menu = .{ .items = self.menu_owned_items.items, .selected = 0, .x = anchor_x, .y = anchor_y };
+    self.menu_input = .{};
+    self.menu_kind = .buffers;
 }
 
 fn utf8Cols(s: []const u8) usize {
@@ -4208,6 +4228,16 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                                             break :outer;
                                         }
                                         cl.drawAll() catch {};
+                                    } else if (cl.menu_kind == .buffers) {
+                                        if (idx < menu.items.len) {
+                                            const label = menu.items[idx].label;
+                                            const colon = std.mem.indexOfScalar(u8, label, ':') orelse label.len;
+                                            const bn = std.fmt.parseInt(u8, label[0..colon], 10) catch 0;
+                                            const pb = [_]u8{ @intFromEnum(protocol.Action.paste_buffer_n), bn };
+                                            sendFrame(alloc, fd, .action, &pb) catch {};
+                                        }
+                                        cl.clearMenu();
+                                        cl.drawAll() catch {};
                                     } else if (cl.menu_kind == .window_tab) {
                                         const win_idx = cl.menu_window;
                                         cl.clearMenu();
@@ -4427,6 +4457,10 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                         'R' => try actions.append(alloc, @intFromEnum(protocol.Action.respawn_pane)),
                         's', 'w' => {
                             cl.openSessionMenu(sock_path, 1, cl.rows) catch {};
+                            cl.drawAll() catch {};
+                        },
+                        '=' => {
+                            Client.openBufferMenuImpl(&cl, sock_path, 1, cl.rows) catch {};
                             cl.drawAll() catch {};
                         },
                         '?' => { cl.help_mode = true; cl.help_off = 0; cl.drawAll() catch {}; },
