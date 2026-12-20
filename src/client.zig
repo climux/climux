@@ -375,6 +375,46 @@ fn cursorShape(style: u8, blink: bool) u8 {
     return style;
 }
 
+/// Cursor-aware line editing shared by the prompts.
+fn leInsert(list: *std.ArrayList(u8), cursor: *usize, alloc: std.mem.Allocator, byte: u8) void {
+    list.insert(alloc, cursor.*, byte) catch return;
+    cursor.* += 1;
+}
+fn leBackspace(list: *std.ArrayList(u8), cursor: *usize) void {
+    if (cursor.* == 0) return;
+    const start = prevCp(list.items, cursor.*);
+    for (0..cursor.* - start) |_| _ = list.orderedRemove(start);
+    cursor.* = start;
+}
+fn leDeleteAt(list: *std.ArrayList(u8), cursor: *usize) void {
+    if (cursor.* >= list.items.len) return;
+    const end = nextCp(list.items, cursor.*);
+    for (0..end - cursor.*) |_| _ = list.orderedRemove(cursor.*);
+}
+fn leDeleteWord(list: *std.ArrayList(u8), cursor: *usize) void {
+    var i = cursor.*;
+    while (i > 0 and list.items[i - 1] == ' ') i -= 1;
+    while (i > 0 and list.items[i - 1] != ' ') i -= 1;
+    for (0..cursor.* - i) |_| _ = list.orderedRemove(i);
+    cursor.* = i;
+}
+fn leKillToEnd(list: *std.ArrayList(u8), cursor: usize) void {
+    list.shrinkRetainingCapacity(cursor);
+}
+
+/// Previous/next UTF-8 codepoint boundary.
+fn prevCp(buf: []const u8, i: usize) usize {
+    var j: usize = i -| 1;
+    while (j > 0 and (buf[j] & 0xC0) == 0x80) j -= 1;
+    return j;
+}
+fn nextCp(buf: []const u8, i: usize) usize {
+    if (i >= buf.len) return i;
+    var j: usize = i + 1;
+    while (j < buf.len and (buf[j] & 0xC0) == 0x80) j += 1;
+    return j;
+}
+
 fn containsIgnoreCase(hay: []const u8, needle: []const u8) bool {
     if (needle.len == 0) return true;
     if (needle.len > hay.len) return false;
@@ -508,6 +548,33 @@ test "normalizeStatusTokens maps long forms to short ones" {
     try std.testing.expectEqualStrings("#F", Client.normalizeStatusTokens(&buf, "#{pane_current_path}"));
     try std.testing.expectEqualStrings("abc", Client.normalizeStatusTokens(&buf, "a#{bogus}bc")); // unknown dropped
     try std.testing.expectEqualStrings("##", Client.normalizeStatusTokens(&buf, "##"));
+}
+
+test "command prompt line editing" {
+    const a = std.testing.allocator;
+    var cl = Client{ .alloc = a };
+    defer cl.command_query.deinit(a);
+    cl.cmdInsert(a, 'a');
+    cl.cmdInsert(a, 'b');
+    cl.cmdInsert(a, 'c');
+    try std.testing.expectEqualStrings("abc", cl.command_query.items);
+    cl.command_cursor = 1;
+    cl.cmdInsert(a, 'X'); // aXbc
+    try std.testing.expectEqualStrings("aXbc", cl.command_query.items);
+    cl.cmdBackspace(); // abc, cursor 1
+    try std.testing.expectEqualStrings("abc", cl.command_query.items);
+    try std.testing.expectEqual(@as(usize, 1), cl.command_cursor);
+    cl.cmdDeleteAt(); // ac
+    try std.testing.expectEqualStrings("ac", cl.command_query.items);
+    cl.command_cursor = 2;
+    cl.cmdInsert(a, ' ');
+    cl.cmdInsert(a, 'd'); // "ac d"
+    cl.cmdDeleteWord(); // "ac "
+    try std.testing.expectEqualStrings("ac ", cl.command_query.items);
+    try std.testing.expectEqual(@as(usize, 3), cl.command_cursor);
+    cl.command_cursor = 1;
+    cl.cmdKillToEnd(); // "a"
+    try std.testing.expectEqualStrings("a", cl.command_query.items);
 }
 
 test "command history recalls older commands" {
@@ -2020,6 +2087,7 @@ const Client = struct {
     search_history: std.ArrayList([]u8) = .empty,
     search_hist_idx: usize = 0,
     search_query: std.ArrayList(u8) = .empty,
+    search_cursor: usize = 0, // edit position inside search_query
     search_active: bool = false,
     search_matches: u16 = 0,
     search_reverse: bool = false,
@@ -2037,11 +2105,14 @@ const Client = struct {
     rename_mode: bool = false,
     rename_win: u16 = 0,
     rename_query: std.ArrayList(u8) = .empty,
+    rename_cursor: usize = 0, // edit position inside rename_query
+    rename_esc: u8 = 0, // 1=ESC, 2=ESC[ while editing the rename prompt
     command_mode: bool = false,
     command_esc: u8 = 0, // 1=ESC, 2=ESC[ while recalling command history
     command_history: std.ArrayList([]u8) = .empty,
     command_hist_idx: usize = 0,
     command_query: std.ArrayList(u8) = .empty,
+    command_cursor: usize = 0, // edit position inside command_query
     last_command: std.ArrayList(u8) = .empty,
 
     paste_capturing: bool = false,
@@ -2351,6 +2422,33 @@ fn statusPad(avail: usize, label_len: usize, show: usize) usize {
         }
         self.command_hist_idx = 0;
     }
+    fn cmdInsert(self: *Client, alloc: std.mem.Allocator, byte: u8) void {
+        leInsert(&self.command_query, &self.command_cursor, alloc, byte);
+    }
+    fn cmdBackspace(self: *Client) void {
+        leBackspace(&self.command_query, &self.command_cursor);
+    }
+    fn cmdDeleteAt(self: *Client) void {
+        leDeleteAt(&self.command_query, &self.command_cursor);
+    }
+    fn cmdDeleteWord(self: *Client) void {
+        leDeleteWord(&self.command_query, &self.command_cursor);
+    }
+    fn cmdKillToEnd(self: *Client) void {
+        leKillToEnd(&self.command_query, self.command_cursor);
+    }
+    /// Visible window of the command prompt, scrolled so the cursor stays inside.
+    fn commandView(self: *const Client) struct { start: usize, end: usize } {
+        const avail: usize = @max(self.cols, 1) -| 1;
+        if (avail == 0) return .{ .start = 0, .end = 0 };
+        const items = self.command_query.items;
+        var start: usize = if (self.command_cursor >= avail) self.command_cursor - avail + 1 else 0;
+        while (start > 0 and start < items.len and (items[start] & 0xC0) == 0x80) start -= 1;
+        var end: usize = @min(items.len, start + avail);
+        while (end > start and end < items.len and (items[end] & 0xC0) == 0x80) end -= 1;
+        return .{ .start = start, .end = end };
+    }
+
     /// Up/down through old commands; true when the query changed. Empty at idx 0 (the draft).
     fn recallCommand(self: *Client, alloc: std.mem.Allocator, up: bool) bool {
         if (up) {
@@ -2365,6 +2463,7 @@ fn statusPad(avail: usize, label_len: usize, show: usize) usize {
             const h = self.command_history.items[self.command_history.items.len - self.command_hist_idx];
             self.command_query.appendSlice(alloc, h) catch {};
         }
+        self.command_cursor = self.command_query.items.len;
         return true;
     }
 
@@ -2400,6 +2499,7 @@ fn statusPad(avail: usize, label_len: usize, show: usize) usize {
             const h = self.search_history.items[self.search_history.items.len - self.search_hist_idx];
             self.search_query.appendSlice(alloc, h) catch {};
         }
+        self.search_cursor = self.search_query.items.len;
         return true;
     }
 
@@ -2914,10 +3014,9 @@ fn statusPad(avail: usize, label_len: usize, show: usize) usize {
             const msg = "\x1b[0;1m";
             const sr = std.fmt.bufPrint(&tmp, "\x1b[{d};1H{s}:", .{ srow, msg }) catch "";
             try out.appendSlice(self.alloc, sr);
-            var qend: usize = @min(self.command_query.items.len, self.cols -| 1);
-            while (qend > 0 and qend < self.command_query.items.len and (self.command_query.items[qend] & 0xC0) == 0x80) qend -= 1;
-            try out.appendSlice(self.alloc, self.command_query.items[0..qend]);
-            const used: usize = 1 + utf8Cols(self.command_query.items[0..qend]);
+            const cv = self.commandView();
+            try out.appendSlice(self.alloc, self.command_query.items[cv.start..cv.end]);
+            const used: usize = 1 + utf8Cols(self.command_query.items[cv.start..cv.end]);
             if (used < self.cols) for (used..self.cols) |_| try out.append(self.alloc, ' ');
             try out.appendSlice(self.alloc, "\x1b[0m");
         } else if (self.confirm_mode) {
@@ -2949,20 +3048,22 @@ fn statusPad(avail: usize, label_len: usize, show: usize) usize {
         } else if (self.search_mode) {
             var qend: usize = @min(self.search_query.items.len, self.cols -| 1);
             while (qend > 0 and qend < self.search_query.items.len and (self.search_query.items[qend] & 0xC0) == 0x80) qend -= 1;
-            const cur_col: u16 = @intCast(@min(2 + utf8Cols(self.search_query.items[0..qend]), @as(usize, self.cols)));
+            const sc = @min(self.search_cursor, qend);
+            const cur_col: u16 = @intCast(@min(2 + utf8Cols(self.search_query.items[0..sc]), @as(usize, self.cols)));
             const cs = std.fmt.bufPrint(&tmp, "\x1b[{d};{d}H\x1b[?25h", .{ srow, cur_col }) catch "";
             try out.appendSlice(self.alloc, cs);
         } else if (self.rename_mode) {
             const prompt_len: usize = @min(utf8Cols("rename (empty=auto): "), @as(usize, self.cols));
             var qend: usize = @min(self.rename_query.items.len, @as(usize, self.cols) -| prompt_len);
             while (qend > 0 and qend < self.rename_query.items.len and (self.rename_query.items[qend] & 0xC0) == 0x80) qend -= 1;
-            const cur_col: u16 = @intCast(@min(1 + prompt_len + utf8Cols(self.rename_query.items[0..qend]), @as(usize, self.cols)));
+            const rc = @min(self.rename_cursor, qend);
+            const cur_col: u16 = @intCast(@min(1 + prompt_len + utf8Cols(self.rename_query.items[0..rc]), @as(usize, self.cols)));
             const cs = std.fmt.bufPrint(&tmp, "\x1b[{d};{d}H\x1b[?25h", .{ srow, cur_col }) catch "";
             try out.appendSlice(self.alloc, cs);
         } else if (self.command_mode) {
-            var qend: usize = @min(self.command_query.items.len, self.cols -| 1);
-            while (qend > 0 and qend < self.command_query.items.len and (self.command_query.items[qend] & 0xC0) == 0x80) qend -= 1;
-            const cur_col: u16 = @intCast(@min(2 + utf8Cols(self.command_query.items[0..qend]), @as(usize, self.cols)));
+            const cv = self.commandView();
+            const cc = @min(self.command_cursor, cv.end);
+            const cur_col: u16 = @intCast(@min(2 + utf8Cols(self.command_query.items[cv.start..cc]), @as(usize, self.cols)));
             const cs = std.fmt.bufPrint(&tmp, "\x1b[{d};{d}H\x1b[?25h", .{ srow, cur_col }) catch "";
             try out.appendSlice(self.alloc, cs);
         } else if (self.confirm_mode) {
@@ -3122,14 +3223,14 @@ fn termSize() struct { cols: u16, rows: u16 } {
 fn flushPaste(cl: *Client, alloc: std.mem.Allocator, fd: i32) void {
     const payload = cl.paste_buf.items;
     if (cl.search_mode) {
-        for (payload) |b| { if (b >= 0x20 and b != 0x7f) cl.search_query.append(alloc, b) catch {}; }
+        for (payload) |b| { if (b >= 0x20 and b != 0x7f) leInsert(&cl.search_query, &cl.search_cursor, alloc, b); }
         if (cl.search_query.items.len > 0) sendSearch(alloc, fd, cl.searchDirBits(), cl.search_query.items) catch {};
         cl.drawAll() catch {};
     } else if (cl.rename_mode) {
-        for (payload) |b| { if (b >= 0x20 and b != 0x7f) cl.rename_query.append(alloc, b) catch {}; }
+        for (payload) |b| { if (b >= 0x20 and b != 0x7f) leInsert(&cl.rename_query, &cl.rename_cursor, alloc, b); }
         cl.drawAll() catch {};
     } else if (cl.command_mode) {
-        for (payload) |b| { if (b >= 0x20 and b != 0x7f) cl.command_query.append(alloc, b) catch {}; }
+        for (payload) |b| { if (b >= 0x20 and b != 0x7f) cl.cmdInsert(alloc, b); }
         cl.drawAll() catch {};
     } else if (cl.menu == null and !cl.help_mode and !cl.confirm_mode and !cl.copy_mode and !cl.pane_pick_mode) {
         if (cl.readonly) {
@@ -3352,6 +3453,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                                         if (win_idx < cl.win_names.items.len) {
                                             cl.rename_query.appendSlice(alloc, cl.win_names.items[win_idx]) catch {};
                                         }
+                                        cl.rename_cursor = cl.rename_query.items.len;
                                     }
                                     cl.drawAll() catch {};
                                 } else if (cl.menu) |*menu| {
@@ -3435,6 +3537,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                                     cl.rename_win = hit_tab.?;
                                     cl.rename_query.clearRetainingCapacity();
                                     if (hit_tab.? < cl.win_names.items.len) cl.rename_query.appendSlice(alloc, cl.win_names.items[hit_tab.?]) catch {};
+                                    cl.rename_cursor = cl.rename_query.items.len;
                                     cl.drawAll() catch {};
                                     renamed = true;
                                 } else {
@@ -3532,16 +3635,35 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
             while (ki < kept) : (ki += 1) {
                 const byte = keptbuf[ki];
                 if (cl.rename_mode) {
+                    if (cl.rename_esc == 1) {
+                        cl.rename_esc = if (byte == '[') 2 else 0;
+                        if (cl.rename_esc == 0) { cl.rename_mode = false; cl.drawAll() catch {}; }
+                        continue;
+                    }
+                    if (cl.rename_esc == 2) {
+                        cl.rename_esc = 0;
+                        switch (byte) {
+                            'C' => { cl.rename_cursor = nextCp(cl.rename_query.items, cl.rename_cursor); cl.drawAll() catch {}; },
+                            'D' => { cl.rename_cursor = prevCp(cl.rename_query.items, cl.rename_cursor); cl.drawAll() catch {}; },
+                            'H' => { cl.rename_cursor = 0; cl.drawAll() catch {}; },
+                            'F' => { cl.rename_cursor = cl.rename_query.items.len; cl.drawAll() catch {}; },
+                            else => { cl.rename_mode = false; cl.drawAll() catch {}; },
+                        }
+                        continue;
+                    }
                     switch (byte) {
-                        0x1b, 0x03, 0x07 => {
+                        0x1b => { cl.rename_esc = 1; },
+                        0x03, 0x07 => {
                             cl.rename_mode = false;
                             cl.drawAll() catch {};
                         },
-                        0x04 => { // Ctrl-D cancel when empty
+                        0x04 => { // Ctrl-D: delete at cursor, or cancel when empty
                             if (cl.rename_query.items.len == 0) {
                                 cl.rename_mode = false;
-                                cl.drawAll() catch {};
+                            } else {
+                                leDeleteAt(&cl.rename_query, &cl.rename_cursor);
                             }
+                            cl.drawAll() catch {};
                         },
                         '\r', '\n' => {
                             var p = std.ArrayList(u8).empty;
@@ -3555,37 +3677,44 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                             cl.rename_mode = false;
                             cl.drawAll() catch {};
                         },
+                        0x01 => { // Ctrl-A home
+                            cl.rename_cursor = 0;
+                            cl.drawAll() catch {};
+                        },
+                        0x05 => { // Ctrl-E end
+                            cl.rename_cursor = cl.rename_query.items.len;
+                            cl.drawAll() catch {};
+                        },
                         0x15 => { // Ctrl-U clear
                             if (cl.rename_query.items.len > 0) {
                                 cl.rename_query.clearRetainingCapacity();
+                                cl.rename_cursor = 0;
                                 cl.drawAll() catch {};
                             }
                         },
                         0x17 => { // Ctrl-W delete word
                             if (cl.rename_query.items.len > 0) {
-                                while (cl.rename_query.items.len > 0 and cl.rename_query.items[cl.rename_query.items.len - 1] == ' ') _ = cl.rename_query.pop();
-                                while (cl.rename_query.items.len > 0 and cl.rename_query.items[cl.rename_query.items.len - 1] != ' ') _ = cl.rename_query.pop();
+                                leDeleteWord(&cl.rename_query, &cl.rename_cursor);
                                 cl.drawAll() catch {};
                             }
                         },
                         0x0e => { // Ctrl-N clear
                             if (cl.rename_query.items.len > 0) {
                                 cl.rename_query.clearRetainingCapacity();
+                                cl.rename_cursor = 0;
                                 cl.drawAll() catch {};
                             }
                         },
                         0x0c => { cl.drawAll() catch {}; },
                         0x7f, 0x08 => {
-                            if (cl.rename_query.items.len > 0) {
-                                var i: usize = cl.rename_query.items.len - 1;
-                                while (i > 0 and (cl.rename_query.items[i] & 0xC0) == 0x80) i -= 1;
-                                cl.rename_query.shrinkRetainingCapacity(i);
+                            if (cl.rename_cursor > 0) {
+                                leBackspace(&cl.rename_query, &cl.rename_cursor);
                                 cl.drawAll() catch {};
                             }
                         },
                         else => {
                             if (byte >= 0x20 and byte < 0x7f) {
-                                cl.rename_query.append(alloc, byte) catch {};
+                                leInsert(&cl.rename_query, &cl.rename_cursor, alloc, byte);
                                 cl.drawAll() catch {};
                             }
                         },
@@ -3600,11 +3729,13 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                     }
                     if (cl.command_esc == 2) {
                         cl.command_esc = 0;
-                        if (byte == 'A' or byte == 'B') {
-                            if (cl.recallCommand(alloc, byte == 'A')) cl.drawAll() catch {};
-                        } else {
-                            cl.command_mode = false;
-                            cl.drawAll() catch {};
+                        switch (byte) {
+                            'A', 'B' => { if (cl.recallCommand(alloc, byte == 'A')) cl.drawAll() catch {}; },
+                            'C' => { cl.command_cursor = nextCp(cl.command_query.items, cl.command_cursor); cl.drawAll() catch {}; },
+                            'D' => { cl.command_cursor = prevCp(cl.command_query.items, cl.command_cursor); cl.drawAll() catch {}; },
+                            'H' => { cl.command_cursor = 0; cl.drawAll() catch {}; },
+                            'F' => { cl.command_cursor = cl.command_query.items.len; cl.drawAll() catch {}; },
+                            else => { cl.command_mode = false; cl.drawAll() catch {}; },
                         }
                         continue;
                     }
@@ -3614,11 +3745,13 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                             cl.command_mode = false;
                             cl.drawAll() catch {};
                         },
-                        0x04 => { // Ctrl-D cancel when empty
+                        0x04 => { // Ctrl-D: delete at cursor, or cancel when empty
                             if (cl.command_query.items.len == 0) {
                                 cl.command_mode = false;
-                                cl.drawAll() catch {};
+                            } else {
+                                cl.cmdDeleteAt();
                             }
+                            cl.drawAll() catch {};
                         },
                         '\r', '\n' => {
                             const line = cl.command_query.items;
@@ -3662,16 +3795,28 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                             cl.drawAll() catch {};
                         },
 
+                        0x01 => { // Ctrl-A home
+                            cl.command_cursor = 0;
+                            cl.drawAll() catch {};
+                        },
+                        0x05 => { // Ctrl-E end
+                            cl.command_cursor = cl.command_query.items.len;
+                            cl.drawAll() catch {};
+                        },
+                        0x0b => { // Ctrl-K kill to end
+                            cl.cmdKillToEnd();
+                            cl.drawAll() catch {};
+                        },
                         0x15 => { // Ctrl-U clear
                             if (cl.command_query.items.len > 0) {
                                 cl.command_query.clearRetainingCapacity();
+                                cl.command_cursor = 0;
                                 cl.drawAll() catch {};
                             }
                         },
                         0x17 => { // Ctrl-W delete word
                             if (cl.command_query.items.len > 0) {
-                                while (cl.command_query.items.len > 0 and cl.command_query.items[cl.command_query.items.len - 1] == ' ') _ = cl.command_query.pop();
-                                while (cl.command_query.items.len > 0 and cl.command_query.items[cl.command_query.items.len - 1] != ' ') _ = cl.command_query.pop();
+                                cl.cmdDeleteWord();
                                 cl.drawAll() catch {};
                             }
                         },
@@ -3682,6 +3827,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                                 if (completeCommand(&done, alloc, cl.command_query.items)) {
                                     cl.command_query.clearRetainingCapacity();
                                     cl.command_query.appendSlice(alloc, done.items) catch {};
+                                    cl.command_cursor = cl.command_query.items.len;
                                 }
                                 cl.drawAll() catch {};
                             }
@@ -3697,16 +3843,14 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                         },
                         0x0c => { cl.drawAll() catch {}; },
                         0x7f, 0x08 => {
-                            if (cl.command_query.items.len > 0) {
-                                var i: usize = cl.command_query.items.len - 1;
-                                while (i > 0 and (cl.command_query.items[i] & 0xC0) == 0x80) i -= 1;
-                                cl.command_query.shrinkRetainingCapacity(i);
+                            if (cl.command_cursor > 0) {
+                                cl.cmdBackspace();
                                 cl.drawAll() catch {};
                             }
                         },
                         else => {
                             if (byte >= 0x20 and byte < 0x7f) {
-                                cl.command_query.append(alloc, byte) catch {};
+                                cl.cmdInsert(alloc, byte);
                                 cl.drawAll() catch {};
                             }
                         },
@@ -3832,14 +3976,18 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                     }
                     if (cl.search_esc == 2) {
                         cl.search_esc = 0;
-                        if (byte == 'A' or byte == 'B') {
-                            if (cl.recallSearch(alloc, byte == 'A')) {
-                                if (cl.search_query.items.len > 0) sendSearch(alloc, fd, cl.searchDirBits(), cl.search_query.items) catch {} else { cl.search_active = false; cl.search_matches = 0; }
-                                cl.drawAll() catch {};
-                            }
-                        } else {
-                            cl.search_mode = false;
-                            cl.drawAll() catch {};
+                        switch (byte) {
+                            'A', 'B' => {
+                                if (cl.recallSearch(alloc, byte == 'A')) {
+                                    if (cl.search_query.items.len > 0) sendSearch(alloc, fd, cl.searchDirBits(), cl.search_query.items) catch {} else { cl.search_active = false; cl.search_matches = 0; }
+                                    cl.drawAll() catch {};
+                                }
+                            },
+                            'C' => { cl.search_cursor = nextCp(cl.search_query.items, cl.search_cursor); cl.drawAll() catch {}; },
+                            'D' => { cl.search_cursor = prevCp(cl.search_query.items, cl.search_cursor); cl.drawAll() catch {}; },
+                            'H' => { cl.search_cursor = 0; cl.drawAll() catch {}; },
+                            'F' => { cl.search_cursor = cl.search_query.items.len; cl.drawAll() catch {}; },
+                            else => { cl.search_mode = false; cl.drawAll() catch {}; },
                         }
                         continue;
                     }
@@ -3849,11 +3997,14 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                             cl.search_mode = false;
                             cl.drawAll() catch {};
                         },
-                        0x04 => { // Ctrl-D cancel when empty
+                        0x04 => { // Ctrl-D: delete at cursor, or cancel when empty
                             if (cl.search_query.items.len == 0) {
                                 cl.search_mode = false;
-                                cl.drawAll() catch {};
+                            } else {
+                                leDeleteAt(&cl.search_query, &cl.search_cursor);
+                                if (cl.search_query.items.len > 0) sendSearch(alloc, fd, cl.searchDirBits(), cl.search_query.items) catch {} else { cl.search_active = false; cl.search_matches = 0; }
                             }
+                            cl.drawAll() catch {};
                         },
                         '\r', '\n' => {
                             if (cl.search_query.items.len > 0) {
@@ -3865,9 +4016,18 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                             cl.search_mode = false;
                             cl.drawAll() catch {};
                         },
+                        0x01 => { // Ctrl-A home
+                            cl.search_cursor = 0;
+                            cl.drawAll() catch {};
+                        },
+                        0x05 => { // Ctrl-E end
+                            cl.search_cursor = cl.search_query.items.len;
+                            cl.drawAll() catch {};
+                        },
                         0x15 => { // Ctrl-U clear
                             if (cl.search_query.items.len > 0) {
                                 cl.search_query.clearRetainingCapacity();
+                                cl.search_cursor = 0;
                                 cl.search_active = false;
                                 cl.search_matches = 0;
                                 cl.drawAll() catch {};
@@ -3875,8 +4035,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                         },
                         0x17 => { // Ctrl-W delete word
                             if (cl.search_query.items.len > 0) {
-                                while (cl.search_query.items.len > 0 and cl.search_query.items[cl.search_query.items.len - 1] == ' ') _ = cl.search_query.pop();
-                                while (cl.search_query.items.len > 0 and cl.search_query.items[cl.search_query.items.len - 1] != ' ') _ = cl.search_query.pop();
+                                leDeleteWord(&cl.search_query, &cl.search_cursor);
                                 if (cl.search_query.items.len > 0) sendSearch(alloc, fd, cl.searchDirBits(), cl.search_query.items) catch {} else { cl.search_active = false; cl.search_matches = 0; }
                                 cl.drawAll() catch {};
                             }
@@ -3884,22 +4043,21 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                         0x0e => { // Ctrl-N clear
                             if (cl.search_query.items.len > 0) {
                                 cl.search_query.clearRetainingCapacity();
+                                cl.search_cursor = 0;
                                 cl.drawAll() catch {};
                             }
                         },
                         0x0c => { cl.drawAll() catch {}; },
                         0x7f, 0x08 => {
-                            if (cl.search_query.items.len > 0) {
-                                var i: usize = cl.search_query.items.len - 1;
-                                while (i > 0 and (cl.search_query.items[i] & 0xC0) == 0x80) i -= 1;
-                                cl.search_query.shrinkRetainingCapacity(i);
+                            if (cl.search_cursor > 0) {
+                                leBackspace(&cl.search_query, &cl.search_cursor);
                                 if (cl.search_query.items.len > 0) sendSearch(alloc, fd, cl.searchDirBits(), cl.search_query.items) catch {} else { cl.search_active = false; cl.search_matches = 0; }
                                 cl.drawAll() catch {};
                             }
                         },
                         else => {
                             if (byte >= 0x20 and byte < 0x7f) {
-                                cl.search_query.append(alloc, byte) catch {};
+                                leInsert(&cl.search_query, &cl.search_cursor, alloc, byte);
                                 sendSearch(alloc, fd, cl.searchDirBits(), cl.search_query.items) catch {};
                                 cl.drawAll() catch {};
                             }
@@ -4014,6 +4172,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                                             if (win_idx < cl.win_names.items.len) {
                                                 cl.rename_query.appendSlice(alloc, cl.win_names.items[win_idx]) catch {};
                                             }
+                                            cl.rename_cursor = cl.rename_query.items.len;
                                         }
                                         cl.drawAll() catch {};
                                     } else if (resolveMenuItem(menu, idx)) |res| {
@@ -4046,7 +4205,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                 }
                 if (cl.copy_mode) {
                     if (byte == '/' or byte == '?') {
-                        cl.search_mode = true;
+                        cl.search_mode = true; cl.search_cursor = cl.search_query.items.len;
                         cl.search_reverse = byte == '?';
                         cl.drawAll() catch {};
                         continue;
@@ -4148,7 +4307,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                                 break :outer;
                             },
                             .search => {
-                                cl.search_mode = true;
+                                cl.search_mode = true; cl.search_cursor = cl.search_query.items.len;
                                 cl.search_reverse = false;
                                 cl.drawAll() catch {};
                             },
@@ -4156,6 +4315,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                                 cl.command_mode = true;
                                 cl.command_query.clearRetainingCapacity();
                                 cl.command_query.appendSlice(alloc, cl.last_command.items) catch {};
+                                cl.command_cursor = cl.command_query.items.len;
                                 cl.drawAll() catch {};
                             },
                             .session_menu => {
@@ -4222,6 +4382,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                             if (cl.win < cl.win_names.items.len) {
                                 cl.rename_query.appendSlice(alloc, cl.win_names.items[cl.win]) catch {};
                             }
+                            cl.rename_cursor = cl.rename_query.items.len;
                             cl.drawAll() catch {};
                         },
                         '$' => {
@@ -4229,12 +4390,14 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                             cl.command_query.clearRetainingCapacity();
                             cl.command_query.appendSlice(alloc, "rename-session ") catch {};
                             cl.command_query.appendSlice(alloc, cl.name) catch {};
+                            cl.command_cursor = cl.command_query.items.len;
                             cl.drawAll() catch {};
                         },
                         '.' => {
                             cl.command_mode = true;
                             cl.command_query.clearRetainingCapacity();
                             cl.command_query.appendSlice(alloc, "move-window -t ") catch {};
+                            cl.command_cursor = cl.command_query.items.len;
                             cl.drawAll() catch {};
                         },
                         'q' => {
@@ -4249,7 +4412,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                         },
                         ']' => try actions.append(alloc, @intFromEnum(protocol.Action.paste_buffer)),
                         '/' => {
-                            cl.search_mode = true;
+                            cl.search_mode = true; cl.search_cursor = cl.search_query.items.len;
                             cl.search_reverse = false;
                             cl.drawAll() catch {};
                         },
@@ -4278,7 +4441,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                             exit_msg = "";
                             break :outer;
                         },
-                        .search => { cl.search_mode = true; cl.search_reverse = false; cl.drawAll() catch {}; },
+                        .search => { cl.search_mode = true; cl.search_cursor = cl.search_query.items.len; cl.search_reverse = false; cl.drawAll() catch {}; },
                         .command => { cl.command_mode = true; cl.command_query.clearRetainingCapacity(); cl.command_query.appendSlice(alloc, cl.last_command.items) catch {}; cl.drawAll() catch {}; },
                         .session_menu => { cl.openSessionMenu(sock_path, 1, cl.rows) catch {}; cl.drawAll() catch {}; },
                         .pane_pick => { cl.pane_pick_mode = true; cl.pane_pick_val = 0; cl.pane_pick_len = 0; cl.drawAll() catch {}; },
@@ -4301,6 +4464,11 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                         cl.drawAll() catch {};
                     }
                 }
+            }
+            if (cl.rename_mode and cl.rename_esc == 1) { // lone ESC at the end of the read
+                cl.rename_esc = 0;
+                cl.rename_mode = false;
+                cl.drawAll() catch {};
             }
             if (cl.command_mode and cl.command_esc == 1) { // lone ESC at the end of the read
                 cl.command_esc = 0;
