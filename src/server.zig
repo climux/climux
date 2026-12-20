@@ -171,6 +171,9 @@ fn countMatches(g: *vt.Grid, query: []const u8) u16 {
         while (col + qlen <= g.cols) : (col += 1) {
             if (matchAt(g, line, col, q)) {
                 n +|= 1;
+                if (n >= 999) return n;
+                col += qlen; // skip past match (display count only)
+                continue;
             }
         }
     }
@@ -1348,14 +1351,8 @@ pub const Server = struct {
                 }
                 for (ids.items) |id| {
                     if (s.findPane(id)) |p| {
-                        pty.closeFd(p.fd);
-                        pty.killPid(p.pid, 9);
-                        for (s.panes.items, 0..) |pp, idx| {
-                            if (pp == p) {
-                                _ = s.panes.swapRemove(idx);
-                                break;
-                            }
-                        }
+                        if (sess.copy) |cp| { if (cp.pane == p.id) sess.copy = null; }
+                        s.discardPane(p);
                     }
                 }
                 if (sess.windows.items.len == 0) { s.removeSession(sess); return; }

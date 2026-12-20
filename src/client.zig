@@ -644,6 +644,15 @@ const mouse_wheel_down = protocol.MouseKind.wheel_down;
 
 /// Parse one complete mouse report at the start of `b`: SGR (\x1b[<b;x;yM/m)
 /// or the X10/UTF-8 form (\x1b[M b x y). Null when incomplete or not a report.
+fn isIncompleteSgrMouse(b: []const u8) bool {
+    if (b.len < 3 or b[0] != 0x1b or b[1] != '[' or b[2] != '<') return false;
+    for (b[3..]) |ch| {
+        if (ch == 'M' or ch == 'm') return false;
+        if (!(ch == ';' or (ch >= '0' and ch <= '9'))) return false;
+    }
+    return b.len < 48;
+}
+
 fn parseMouseAt(b: []const u8) ?struct { ev: MouseEvent, len: usize } {
     if (b.len < 3 or b[0] != 0x1b or b[1] != '[') return null;
     if (b[2] == '<') {
@@ -899,6 +908,13 @@ fn execCommandLine(alloc: std.mem.Allocator, cl: *Client, io: std.Io, fd: i32, s
         p.append(alloc, @intFromEnum(protocol.Action.select_layout)) catch return .none;
         p.appendSlice(alloc, name) catch return .none;
         sendFrame(alloc, fd, .action, p.items) catch {};
+        return .none;
+    }
+    if (std.mem.eql(u8, t[0], "mouse") or std.mem.eql(u8, t[0], "toggle-mouse")) {
+        cl.mouse = !cl.mouse;
+        const seq = if (cl.mouse) "\x1b[?1000h\x1b[?1002h\x1b[?1006h" else "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l";
+        pty.writeAllRaw(1, seq) catch {};
+        cl.drawAll() catch {};
         return .none;
     }
     if (std.mem.eql(u8, t[0], "source-file") or std.mem.eql(u8, t[0], "source")) {
@@ -1585,6 +1601,7 @@ const Client = struct {
     paste_capturing: bool = false,
     paste_state: u8 = 0,
     paste_buf: std.ArrayList(u8) = .empty,
+    mouse_carry: std.ArrayList(u8) = .empty,
 
     fn menuRect(self: *const Client) ?Rect {
         const m = self.menu orelse return null;
@@ -1728,6 +1745,7 @@ const Client = struct {
         return (near_x and in_y) or (near_y and in_x);
     }
     fn drawAll(self: *Client) !void {
+        if (self.cols == 0 or self.rows == 0) return;
         if (self.draw_buf.capacity > 4 * 1024 * 1024) self.draw_buf.clearAndFree(self.alloc);
         self.draw_buf.clearRetainingCapacity();
         var out = self.draw_buf;
@@ -1847,11 +1865,14 @@ const Client = struct {
                 " c new  n/p/Tab next/prev win",
                 " 0-9 win  ,/$ rename win/ses ",
                 " \\ - split v/h      . move   ",
-                " h/j/k/l/arrows focus HJKL/S-arrows size ",
+                " h/j/k/l arrows focus        ",
+                " H/J/K/L resize (repeatable) ",
                 " z zoom  o rotate  space lay ",
-                " [ copy  / search  : command ",
-                " s/w sessions  q panes  ?help",
+                " [ copy  ] paste  / search   ",
+                " : cmd  q panes  s/w sessions",
+                " ! break  {/} swap  ; last-p ",
                 " d detach  R respawn  x/&kill",
+                " Ctrl-L redraw  mouse: click ",
                 "      (any key to close)     ",
             };
             var mw: usize = 0;
@@ -2173,10 +2194,11 @@ const Client = struct {
             try out.appendSlice(self.alloc, "\x1b[0m");
         } else if (self.rename_mode) {
             const msg = "\x1b[0;1m";
-            const sr = std.fmt.bufPrint(&tmp, "\x1b[{d};1H{s}rename: ", .{ srow, msg }) catch "";
+            const prompt = "rename (empty=auto): ";
+            const sr = std.fmt.bufPrint(&tmp, "\x1b[{d};1H{s}{s}", .{ srow, msg, prompt }) catch "";
             try out.appendSlice(self.alloc, sr);
             try out.appendSlice(self.alloc, self.rename_query.items);
-            const used: usize = 8 + self.rename_query.items.len;
+            const used: usize = prompt.len + self.rename_query.items.len;
             if (used < self.cols) for (used..self.cols) |_| try out.append(self.alloc, ' ');
             try out.appendSlice(self.alloc, "\x1b[0m");
         } else if (self.command_mode) {
@@ -2216,7 +2238,8 @@ const Client = struct {
             const cs = std.fmt.bufPrint(&tmp, "\x1b[{d};{d}H\x1b[?25h", .{ srow, cur_col }) catch "";
             try out.appendSlice(self.alloc, cs);
         } else if (self.rename_mode) {
-            const cur_col: u16 = @intCast(@min(9 + self.rename_query.items.len, @as(usize, self.cols)));
+            const prompt_len: usize = "rename (empty=auto): ".len;
+            const cur_col: u16 = @intCast(@min(1 + prompt_len + self.rename_query.items.len, @as(usize, self.cols)));
             const cs = std.fmt.bufPrint(&tmp, "\x1b[{d};{d}H\x1b[?25h", .{ srow, cur_col }) catch "";
             try out.appendSlice(self.alloc, cs);
         } else if (self.command_mode) {
@@ -2479,6 +2502,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
         cl.command_query.deinit(alloc);
         cl.last_command.deinit(alloc);
         cl.paste_buf.deinit(alloc);
+        cl.mouse_carry.deinit(alloc);
         cl.draw_buf.deinit(alloc);
     }
     var inbuf = std.ArrayList(u8).empty;
@@ -2522,9 +2546,16 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                 sendFrame(alloc, fd, .detach, "") catch {};
                 break;
             }
+            var combined = std.ArrayList(u8).empty;
+            defer combined.deinit(alloc);
+            if (cl.mouse_carry.items.len > 0) {
+                combined.appendSlice(alloc, cl.mouse_carry.items) catch {};
+                cl.mouse_carry.clearRetainingCapacity();
+            }
+            combined.appendSlice(alloc, stdinbuf[0..n]) catch {};
             var paste_filtered = std.ArrayList(u8).empty;
             defer paste_filtered.deinit(alloc);
-            filterPaste(&cl, alloc, fd, stdinbuf[0..n], &paste_filtered);
+            filterPaste(&cl, alloc, fd, combined.items, &paste_filtered);
             const inbytes = paste_filtered.items;
             // Mouse reports are terminal events, not keys: strip them from the
             // chunk (in place) before the copy/prefix machines see the bytes.
@@ -2684,6 +2715,9 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                         }
                     }
                     mi += m.len;
+                } else if (isIncompleteSgrMouse(inbytes[mi..])) {
+                    cl.mouse_carry.appendSlice(alloc, inbytes[mi..]) catch {};
+                    break;
                 } else {
                     if (kept < keptbuf.len) { keptbuf[kept] = inbytes[mi]; kept += 1; }
                     mi += 1;

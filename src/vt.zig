@@ -594,12 +594,13 @@ pub const Grid = struct {
             // If cursor is near top but content overflows bottom, drop from top only as needed.
             if (drop_rows < max_drop and new_cy < drop_rows) drop_rows = @min(max_drop, new_cy);
         }
-        if (!g.alt) {
-            if (g.history) |*h| {
-                var i: usize = 0;
-                while (i < drop_rows and (i + 1) * new_cols <= out_cells.items.len) : (i += 1) {
-                    h.pushWrapped(out_cells.items[i * new_cols .. (i + 1) * new_cols], if (i < out_wrap.items.len) out_wrap.items[i] else false);
-                }
+        // Resize history to new width first (reflows existing history correctly),
+        // then push dropped top rows which are already at new_cols.
+        if (g.history) |*h| try h.resize(new_cols);
+        if (g.history) |*h| {
+            var i: usize = 0;
+            while (i < drop_rows and (i + 1) * new_cols <= out_cells.items.len) : (i += 1) {
+                h.pushWrapped(out_cells.items[i * new_cols .. (i + 1) * new_cols], if (i < out_wrap.items.len) out_wrap.items[i] else false);
             }
         }
 
@@ -653,9 +654,9 @@ pub const Grid = struct {
         g.rows = new_rows;
         g.cx = new_cx;
         g.cy = new_cy;
-        if (g.history) |*h| try h.resize(new_cols);
         g.scroll_top = 0;
         g.scroll_bottom = new_rows - 1;
+        g.origin_mode = false;
         g.pending_wrap = false;
     }
 
@@ -884,6 +885,7 @@ pub const Grid = struct {
         g.autowrap = g.saved_autowrap; g.origin_mode = g.saved_origin;
         g.g0_line_drawing = g.saved_g0_line_drawing; g.g1_line_drawing = g.saved_g1_line_drawing; g.g1_active = g.saved_g1_active;
         g.cursor_style = g.saved_cursor_style; g.cursor_blink = g.saved_cursor_blink;
+        if (g.origin_mode) g.cy = @min(@max(g.cy, g.scroll_top), g.scroll_bottom);
         g.pending_wrap = false;
     }
 
@@ -1336,9 +1338,9 @@ pub const Grid = struct {
             // minimal non-xterm identity to avoid steering apps into xterm-only modes.
             'c' => if ((!g.csi_special or g.csi_private) and !g.csi_dollar and (n == 0 or params[0] == 0 or params[0] == 6)) {
                 try resp.appendSlice(alloc, "\x1b[?1;2c");
-            } else if (!g.csi_private and !g.csi_dollar and g.csi_len > 0 and g.csi_buf[0] == '>' and (n == 0 or params[0] == 0)) {
+            } else if (!g.csi_private and !g.csi_dollar and g.csi_len > 0 and g.csi_buf[0] == '>') {
                 try resp.appendSlice(alloc, "\x1b[>0;10;0c");
-            } else if (!g.csi_private and !g.csi_dollar and g.csi_len > 0 and g.csi_buf[0] == '=' and (n == 0 or params[0] == 0)) {
+            } else if (!g.csi_private and !g.csi_dollar and g.csi_len > 0 and g.csi_buf[0] == '=') {
                 // DA3: report a zero unit id (DECRPTUI).
                 try resp.appendSlice(alloc, "\x1bP!|00000000\x1b\\");
             },
@@ -1811,6 +1813,84 @@ test "scroll region + CPR + alt screen" {
     try std.testing.expectEqual(@as(u21, '!'), g.cellAt(2, 3).cp); // cursor saved on alt-enter, restored on exit
     try std.testing.expectEqualStrings("top", trimmed(g, 0, &buf));
     try std.testing.expectEqualStrings("bb", trimmed(g, 1, &buf));
+}
+
+test "scroll region origin mode combos" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 6, 6);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    // DECSTBM homes; origin mode homes to scroll_top; CUP is region-relative
+    try g.feed("\x1b[2;5r", &resp);
+    try std.testing.expectEqual(@as(usize, 0), g.cy);
+    try g.feed("\x1b[?6h", &resp);
+    try std.testing.expectEqual(@as(usize, 1), g.cy);
+    try g.feed("\x1b[1;2H", &resp); // row 1,col 2 in region => abs row 1, col 1
+    try std.testing.expectEqual(@as(usize, 1), g.cy);
+    try std.testing.expectEqual(@as(usize, 1), g.cx);
+    try g.feed("\x1b[99A", &resp);
+    try std.testing.expectEqual(@as(usize, 1), g.cy);
+    try g.feed("\x1b[99B", &resp);
+    try std.testing.expectEqual(@as(usize, 4), g.cy);
+    // IL/DL act only inside region and keep outside lines
+    try g.feed("\x1b[?6l\x1b[1;1HT\x1b[6;1HZ\x1b[?6h", &resp);
+    try g.feed("\x1b[2;1HA\r\nB\r\nC", &resp);
+    try g.feed("\x1b[2;1H\x1b[L", &resp);
+    var buf: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("T", trimmed(g, 0, &buf));
+    try std.testing.expectEqualStrings("", trimmed(g, 1, &buf));
+    try std.testing.expectEqualStrings("", trimmed(g, 2, &buf));
+    try std.testing.expectEqualStrings("A", trimmed(g, 3, &buf));
+    try std.testing.expectEqualStrings("B", trimmed(g, 4, &buf));
+    try std.testing.expectEqualStrings("Z", trimmed(g, 5, &buf));
+    try g.feed("\x1b[2;1H\x1b[M", &resp);
+    try std.testing.expectEqualStrings("A", trimmed(g, 2, &buf));
+    try std.testing.expectEqualStrings("B", trimmed(g, 3, &buf));
+    try std.testing.expectEqualStrings("", trimmed(g, 4, &buf));
+    // LF below region moves down without scrolling region; RI above moves up
+    try g.feed("\x1b[?6l\x1b[2;4r", &resp); // region rows 2..4
+    try g.feed("\x1b[1;1HT\x1b[2;1HA\x1b[3;1HB\x1b[4;1HC\x1b[5;1HZ\x1b[6;1HQ", &resp);
+    try g.feed("\x1b[5;1H\n", &resp); // below region -> moves to row 6, no scroll
+    try std.testing.expectEqual(@as(usize, 5), g.cy);
+    try std.testing.expectEqualStrings("T", trimmed(g, 0, &buf));
+    try std.testing.expectEqualStrings("A", trimmed(g, 1, &buf));
+    try std.testing.expectEqualStrings("Z", trimmed(g, 4, &buf));
+    try g.feed("\x1b[1;1H\x1bM", &resp); // above region RI -> moves up to row 0
+    try std.testing.expectEqual(@as(usize, 0), g.cy);
+    try std.testing.expectEqualStrings("T", trimmed(g, 0, &buf));
+    try std.testing.expectEqualStrings("A", trimmed(g, 1, &buf));
+}
+
+test "restoreCursor clamps to scroll region in origin mode" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 6, 6);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("\x1b[2;5r\x1b[?6h\x1b[1;1H\x1b7", &resp); // save at region top
+    try g.feed("\x1b[?6l\x1b[4;6r\x1b[?6h", &resp); // new lower region
+    try g.feed("\x1b8", &resp);
+    try std.testing.expect(g.origin_mode);
+    try std.testing.expectEqual(@as(usize, 3), g.cy);
+}
+
+test "alt-screen resize resets region/origin and keeps history" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 4, 3);
+    defer g.deinit();
+    try g.enableHistory();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("AAAA\r\nBBBB\r\nCCCC", &resp);
+    const hlen = g.history.?.len;
+    try g.feed("\x1b[?1049h\x1b[2;3r\x1b[?6h", &resp);
+    try g.resize(3, 2);
+    try std.testing.expect(g.alt);
+    try std.testing.expectEqual(@as(usize, 0), g.scroll_top);
+    try std.testing.expectEqual(@as(usize, 1), g.scroll_bottom);
+    try std.testing.expect(!g.origin_mode);
+    try std.testing.expectEqual(hlen, g.history.?.len);
 }
 
 test "wrap and scroll at bottom, utf8" {
