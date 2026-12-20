@@ -341,17 +341,36 @@ fn setEnvEntry(cfg: *Config, alloc: std.mem.Allocator, name: []const u8, value: 
         var replaced = false;
         for (list.items) |*e| {
             if (std.mem.eql(u8, e.name, name)) {
-                e.* = .{ .name = name, .value = alloc.dupe(u8, v) catch v };
+                const n = alloc.dupe(u8, name) catch return;
+                const val = alloc.dupe(u8, v) catch {
+                    alloc.free(n);
+                    return;
+                };
+                alloc.free(e.name);
+                alloc.free(e.value);
+                e.* = .{ .name = n, .value = val };
                 replaced = true;
                 break;
             }
         }
-        if (!replaced) list.append(alloc, .{ .name = alloc.dupe(u8, name) catch name, .value = alloc.dupe(u8, v) catch v }) catch {};
+        if (!replaced) {
+            const n = alloc.dupe(u8, name) catch return;
+            const val = alloc.dupe(u8, v) catch {
+                alloc.free(n);
+                return;
+            };
+            list.append(alloc, .{ .name = n, .value = val }) catch {
+                alloc.free(n);
+                alloc.free(val);
+            };
+        }
     } else {
         var i: usize = 0;
         while (i < list.items.len) {
             if (std.mem.eql(u8, list.items[i].name, name)) {
-                _ = list.swapRemove(i);
+                const gone = list.swapRemove(i);
+                alloc.free(gone.name);
+                alloc.free(gone.value);
             } else i += 1;
         }
     }
@@ -441,16 +460,20 @@ pub fn parseOutput(out: []const u8) Config {
             continue;
         }
         if (std.mem.startsWith(u8, line, "source-file ") or std.mem.startsWith(u8, line, "source ")) continue; // merged earlier
+        if (bindKeyPrefixLen(line)) |bp| {
+            if (line.len <= bp + 1) continue;
+            // Split after the fixed key byte: the bound key itself may be '='.
+            const k = line[0 .. bp + 1];
+            const v = line[bp + 2 ..];
+            const table: Table = if (std.mem.startsWith(u8, k, "bindn")) .root else if (std.mem.startsWith(u8, k, "bindc")) .copy_mode else .prefix;
+            const bt = bindTable(&cfg, table);
+            const kb = bindKeyByte(k);
+            if (isNoneAction(v)) bt[kb] = null else if (parseActionName(v)) |act| bt[kb] = act;
+            continue;
+        }
         if (std.mem.indexOfScalar(u8, line, '=')) |eq| {
             const k = line[0..eq];
             const v = line[eq + 1 ..];
-            if (isBindKey(k)) {
-                const table: Table = if (std.mem.startsWith(u8, k, "bindn")) .root else if (std.mem.startsWith(u8, k, "bindc")) .copy_mode else .prefix;
-                const bt = bindTable(&cfg, table);
-                const kb = bindKeyByte(k);
-                if (isNoneAction(v)) bt[kb] = null else if (parseActionName(v)) |act| bt[kb] = act;
-                continue;
-            }
             if (v.len == 0) continue;
             applyKv(&cfg, k, v);
         }
@@ -515,7 +538,7 @@ fn readFileIfExists(alloc: std.mem.Allocator, io: std.Io, path: []const u8) ?[]u
 }
 
 fn mergedContent(alloc: std.mem.Allocator, io: std.Io, content: []const u8, depth: u8) []u8 {
-    if (depth == 0) return alloc.dupe(u8, content) catch return alloc.dupe(u8, "") catch unreachable;
+    if (depth == 0) return alloc.dupe(u8, content) catch &.{}; // zero-length slice: freeing it is a no-op
     var out = std.ArrayList(u8).empty;
     var lines = std.mem.splitScalar(u8, content, '\n');
     while (lines.next()) |line| {
@@ -539,7 +562,7 @@ fn mergedContent(alloc: std.mem.Allocator, io: std.Io, content: []const u8, dept
         if (out.items.len > 0) out.append(alloc, '\n') catch {};
         out.appendSlice(alloc, line) catch {};
     }
-    return out.toOwnedSlice(alloc) catch alloc.dupe(u8, content) catch unreachable;
+    return out.toOwnedSlice(alloc) catch alloc.dupe(u8, content) catch &.{};
 }
 
 pub fn layoutsPath(alloc: std.mem.Allocator, env: *const std.process.Environ.Map) !?[]u8 {
@@ -743,6 +766,13 @@ fn isEnvKey(key: []const u8) bool {
     if (!std.ascii.isAlphabetic(name[0]) and name[0] != '_') return false;
     for (name[1..]) |c| if (!std.ascii.isAlphanumeric(c) and c != '_') return false;
     return true;
+}
+
+fn bindKeyPrefixLen(line: []const u8) ?usize {
+    if (std.mem.startsWith(u8, line, "bind_")) return 5;
+    if (std.mem.startsWith(u8, line, "bindn_")) return 6;
+    if (std.mem.startsWith(u8, line, "bindc_")) return 6;
+    return null;
 }
 
 fn isBindKey(key: []const u8) bool {
@@ -1157,6 +1187,10 @@ fn runCommandTo(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.En
             std.debug.print("climux: config: bind expects a single key\n", .{});
             return 1;
         }
+        if (rest[0][0] < 0x20 or rest[0][0] == 0x7f) {
+            std.debug.print("climux: config: bind expects a printable key\n", .{});
+            return 1;
+        }
         var keybuf: [7]u8 = undefined;
         @memcpy(keybuf[0..prefix.len], prefix);
         keybuf[prefix.len] = rest[0][0];
@@ -1171,6 +1205,10 @@ fn runCommandTo(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.En
             std.debug.print("climux: config: unbind expects a single key\n", .{});
             return 1;
         }
+        if (rest[0][0] < 0x20 or rest[0][0] == 0x7f) {
+            std.debug.print("climux: config: unbind expects a printable key\n", .{});
+            return 1;
+        }
         var keybuf: [7]u8 = undefined;
         @memcpy(keybuf[0..prefix.len], prefix);
         keybuf[prefix.len] = rest[0][0];
@@ -1179,6 +1217,32 @@ fn runCommandTo(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.En
 
     std.debug.print("climux: config: unknown command '{s}'\n", .{verb});
     return usageErr("");
+}
+
+test "mergedContent degrades to empty on OOM instead of aborting" {
+    var fa = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    const got = mergedContent(fa.allocator(), std.testing.io, "x", 0);
+    defer fa.allocator().free(got); // zero-length free is a no-op
+    try std.testing.expectEqual(@as(usize, 0), got.len);
+}
+
+test "setenv replace owns the name and frees the old entry" {
+    const a = std.testing.allocator;
+    var cfg = Config{};
+    defer {
+        for (cfg.env) |e| {
+            a.free(e.name);
+            a.free(e.value);
+        }
+        if (cfg.env.len > 0) a.free(cfg.env);
+    }
+    const src = try a.dupe(u8, "FOO"); // stands for a merged config line, freed by the caller
+    defer a.free(src);
+    setEnvEntry(&cfg, a, src, "first");
+    setEnvEntry(&cfg, a, "FOO", "second");
+    try std.testing.expectEqual(@as(usize, 1), cfg.env.len);
+    try std.testing.expectEqualStrings("FOO", cfg.env[0].name);
+    try std.testing.expectEqualStrings("second", cfg.env[0].value);
 }
 
 test "path precedence: CLIMUX_CONFIG > XDG > HOME, empty treated as unset" {
@@ -1449,6 +1513,7 @@ test "runCommand: set/unset edit settings; get/list reflect values" {
     try std.testing.expectEqualStrings("", unset);
 
     // bind -n writes the root (no-prefix) table.
+    try std.testing.expectEqual(@as(u8, 1), try runCommand(a, io, &env, &.{ "bind", "\n", "kill-pane" })); // control-byte key
     try std.testing.expectEqual(@as(u8, 0), try runCommand(a, io, &env, &.{ "bind", "-n", "x", "kill-pane" }));
     const bound = try tmp.dir.readFileAlloc(io, "settings", a, .limited(1 << 20));
     try std.testing.expectEqualStrings("bindn_x=kill-pane\n", bound);
@@ -1457,6 +1522,13 @@ test "runCommand: set/unset edit settings; get/list reflect values" {
     try std.testing.expectEqual(@as(u8, 0), try runCommand(a, io, &env, &.{ "unbind", "-n", "x" }));
     const rebound = try tmp.dir.readFileAlloc(io, "settings", a, .limited(1 << 20));
     try std.testing.expectEqualStrings("", rebound);
+
+    // A binding on '=' survives list -> parse (the separator is ambiguous otherwise).
+    try std.testing.expectEqual(@as(u8, 0), try runCommand(a, io, &env, &.{ "bind", "=", "kill-pane" }));
+    const listed_eq = try captureRun(a, io, &env, &tmp, &.{"list"});
+    try std.testing.expect(std.mem.indexOf(u8, listed_eq, "bind_==kill_pane\n") != null);
+    const parsed_eq = parseOutputAlloc(a, listed_eq);
+    try std.testing.expect(parsed_eq.binds['='] != null);
 
     try env.put("CLIMUX_CONFIG", try std.fmt.allocPrint(a, "{s}/absent", .{pbuf[0..plen]}));
     try std.testing.expectEqual(@as(u8, 0), try runCommand(a, io, &env, &.{ "unset", "shell" }));

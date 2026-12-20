@@ -207,6 +207,12 @@ fn validName(name: []const u8) bool {
     for (name) |b| if (b < 0x21 or b == 0x7f) return false;
     return true;
 }
+/// Window/pane labels may contain spaces (auto-names come from cwd), but no control bytes.
+fn validLabel(name: []const u8) bool {
+    if (name.len > 64) return false;
+    for (name) |b| if (b < 0x20 or b == 0x7f) return false;
+    return true;
+}
 
 fn runAttachLoop(a: *App, name: []const u8, detach_others: bool, readonly: bool) !u8 {
     var target_owned: ?[]u8 = null;
@@ -287,6 +293,7 @@ fn runSessionNew(ctx: *cli.Context) !u8 {
         std.debug.print("climux: bad directory '{s}': {s}\n", .{ dir, @errorName(e) });
         return 1;
     });
+    defer if (dir_arg.len > 0) a.alloc.free(dir_arg);
     const rc = try client.runCommandWithDir(a.alloc, a.sock_path, .new_session, n, dir_arg);
     if (rc != 0) return rc;
     const attach = ctx.flagBool("attach") or ctx.flagBool("attach-or-create");
@@ -354,6 +361,7 @@ fn runSessionHas(ctx: *cli.Context) !u8 {
 fn runSessionRename(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
     if (ctx.positionals.len != 2) { std.debug.print("climux: session rename needs OLD NEW\n", .{}); return 1; }
+    if (!validName(ctx.positionals[1])) { std.debug.print("climux: invalid session name '{s}' (1-64 chars, no spaces or control bytes)\n", .{ctx.positionals[1]}); return 1; }
     return try client.runCommandWithDir(a.alloc, a.sock_path, .rename_session, ctx.positionals[0], ctx.positionals[1]);
 }
 
@@ -387,6 +395,7 @@ fn runWindowNew(ctx: *cli.Context) !u8 {
         else if (p.len > 0 and p[0] != '-') t = p;
     }
     if (wname.len > 0) {
+        if (!validLabel(wname)) { std.debug.print("climux: invalid window name (<=64 chars, no control bytes)\n", .{}); return 1; }
         var buf = std.ArrayList(u8).empty;
         defer buf.deinit(a.alloc);
         try buf.appendSlice(a.alloc, cwd);
@@ -421,6 +430,7 @@ fn runWindowRename(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
     if (ctx.positionals.len < 1 or ctx.positionals.len > 2) { std.debug.print("climux: window rename needs TARGET [NEW-NAME]\n", .{}); return 1; }
     const new_name = if (ctx.positionals.len == 2) ctx.positionals[1] else "";
+    if (!validLabel(new_name)) { std.debug.print("climux: invalid window name (<=64 chars, no control bytes)\n", .{}); return 1; }
     return try client.runCommandWithDir(a.alloc, a.sock_path, .rename_window, ctx.positionals[0], new_name);
 }
 fn runWindowNext(ctx: *cli.Context) !u8 {
@@ -505,6 +515,7 @@ fn runPaneRename(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
     if (ctx.positionals.len < 1 or ctx.positionals.len > 2) { std.debug.print("climux: pane rename needs TARGET [NEW-NAME]\n", .{}); return 1; }
     const new_name = if (ctx.positionals.len == 2) ctx.positionals[1] else "";
+    if (!validLabel(new_name)) { std.debug.print("climux: invalid pane name (<=64 chars, no control bytes)\n", .{}); return 1; }
     return try client.runCommandWithDir(a.alloc, a.sock_path, .rename_pane, ctx.positionals[0], new_name);
 }
 fn runPanePath(ctx: *cli.Context) !u8 {

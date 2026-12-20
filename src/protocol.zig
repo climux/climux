@@ -366,9 +366,11 @@ pub fn snapshotPayloadInto(alloc: std.mem.Allocator, b: *std.ArrayList(u8), s: S
         try b.append(alloc, p.border_style);
     }
     try w16(b, alloc, @intCast(s.cwd.len)); try b.appendSlice(alloc, s.cwd);
-    for (s.window_names) |wn| {
-        try w16(b, alloc, @intCast(wn.len));
-        try b.appendSlice(alloc, wn);
+    for (0..@as(usize, s.win_count)) |i| {
+        const wn: []const u8 = if (i < s.window_names.len) s.window_names[i] else "";
+        const t = wn[0..@min(wn.len, std.math.maxInt(u16))];
+        try w16(b, alloc, @intCast(t.len));
+        try b.appendSlice(alloc, t);
     }
     for (0..@as(usize, s.win_count)) |i| try b.append(alloc, if (i < s.window_flags.len) s.window_flags[i] else 0);
     try w16(b, alloc, @intCast(s.links.len));
@@ -462,7 +464,6 @@ pub fn parseSnapshot(alloc: std.mem.Allocator, p: []const u8) !Snapshot {
             var ok: usize = 0;
             errdefer { for (arr[0..ok]) |s| alloc.free(s); alloc.free(arr); }
             for (0..lc) |li| {
-                if (r.i + 2 > r.p.len) { arr[li] = try alloc.dupe(u8, ""); ok = li + 1; continue; }
                 const ln = try r.rd16();
                 const bytes = try r.take(ln);
                 arr[li] = try alloc.dupe(u8, bytes);
@@ -513,7 +514,6 @@ pub fn parseSnapshot(alloc: std.mem.Allocator, p: []const u8) !Snapshot {
         var ok: usize = 0;
         errdefer { for (arr[0..ok]) |s| alloc.free(s); alloc.free(arr); }
         for (0..lc) |i| {
-            if (r.i + 2 > r.p.len) { arr[i] = try alloc.dupe(u8, ""); ok = i + 1; continue; }
             const ln = try r.rd16();
             const bytes = try r.take(ln);
             arr[i] = try alloc.dupe(u8, bytes);
@@ -723,6 +723,54 @@ test "parseSnapshot rejects a claimed cell count beyond the payload" {
     std.mem.writeInt(u16, payload[31..33], 0xffff, .little);
     std.mem.writeInt(u16, payload[33..35], 0xffff, .little);
     try std.testing.expectError(error.BadFrame, parseSnapshot(a, payload));
+}
+
+test "parseSnapshot rejects a truncated link table" {
+    const a = std.testing.allocator;
+    var uri_buf = "LINKURI-abc".*;
+    const plinks = [_][]u8{&uri_buf};
+    var cells = [_]vt.Cell{.{}} ** 1;
+    var panes = [_]PaneSnap{.{
+        .id = 1, .x = 0, .y = 0, .w = 1, .h = 1, .active = true,
+        .curx = 0, .cury = 0, .grid_cols = 1, .grid_rows = 1, .cells = &cells, .links = &plinks,
+    }};
+    const wnames = [_][]const u8{""};
+    const snap = Snapshot{ .cols = 1, .rows = 1, .active_win = 0, .win_count = 1, .name = "s", .panes = &panes, .cwd = "", .window_names = &wnames };
+    const payload = try snapshotPayload(a, snap);
+    defer a.free(payload);
+    const idx = std.mem.indexOf(u8, payload, &uri_buf).?;
+    try std.testing.expectError(error.BadFrame, parseSnapshot(a, payload[0 .. idx - 2])); // cut right after the count
+}
+
+test "snapshot writes one window name per window" {
+    const a = std.testing.allocator;
+    var cells = [_]vt.Cell{.{}} ** 1;
+    var panes = [_]PaneSnap{.{
+        .id = 1, .x = 0, .y = 0, .w = 1, .h = 1, .active = true,
+        .curx = 0, .cury = 0, .grid_cols = 1, .grid_rows = 1, .cells = &cells,
+    }};
+    const wnames = [_][]const u8{"main"}; // fewer names than windows
+    const wflags = [_]u8{ 1, 2 };
+    const snap = Snapshot{ .cols = 1, .rows = 1, .active_win = 0, .win_count = 2, .name = "s", .panes = &panes, .cwd = "", .window_names = &wnames, .window_flags = &wflags };
+    const payload = try snapshotPayload(a, snap);
+    defer a.free(payload);
+    const back = try parseSnapshot(a, payload);
+    defer {
+        for (back.panes) |p| {
+            a.free(p.cells);
+            if (p.saved_main) |sm| a.free(sm);
+            for (p.links) |lnk| a.free(lnk);
+            if (p.links.len > 0) a.free(p.links);
+        }
+        a.free(back.panes);
+        if (back.window_names.len > 0) a.free(back.window_names);
+        if (back.window_flags.len > 0) a.free(back.window_flags);
+    }
+    try std.testing.expectEqual(@as(usize, 2), back.window_names.len);
+    try std.testing.expectEqualStrings("main", back.window_names[0]);
+    try std.testing.expectEqualStrings("", back.window_names[1]);
+    try std.testing.expectEqual(@as(usize, 2), back.window_flags.len);
+    try std.testing.expectEqual(@as(u8, 2), back.window_flags[1]);
 }
 
 test "snapshot truncates over-long hyperlinks" {

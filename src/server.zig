@@ -1973,7 +1973,7 @@ pub const Server = struct {
                 cl.copy_on_select = h.copy_on_select;
                 cl.cols = cols;
                 cl.rows = rows;
-                sess.border_style = h.border_style;
+                if (h.border_style <= 4) sess.border_style = h.border_style; // same range as set_border_style
                 sess.copy = null; // a new attachment always starts live
                 s.recomputeSize(sess);
                 try s.relayout(sess);
@@ -4852,6 +4852,24 @@ test "integration: unknown action byte is rejected, not a panic" {
     try sendTag(alloc, fd, .hello, payload);
     const err = (try waitFrameTag(alloc, fd, &buf, .err, 40)) orelse return error.ErrTimeout;
     defer alloc.free(err.payload);
+}
+
+test "integration: invalid border style in hello is ignored" {
+    const alloc = std.testing.allocator;
+    var path_buf: [128]u8 = undefined;
+    const path = std.fmt.bufPrint(&path_buf, "/tmp/climux-it-bstyle-{d}.sock", .{pty.myPid()}) catch unreachable;
+    const pid = try spawnTestServer(path);
+    defer killServerChild(pid);
+    const fd = try connectRetry(path);
+    defer pty.closeFd(fd);
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(alloc);
+    const payload = try protocol.helloPayload(alloc, .{ .mode = .attach, .cmd = .none, .cols = 80, .rows = 24, .name = "bstyle", .border_style = 200 });
+    defer alloc.free(payload);
+    try sendTag(alloc, fd, .hello, payload);
+    const snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    defer freeSnapshot(alloc, snap);
+    try std.testing.expectEqual(@as(u8, 1), snap.panes[0].border_style); // default kept
 }
 
 test "integration: active pane bell reaches the client" {

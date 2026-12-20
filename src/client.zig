@@ -65,7 +65,7 @@ fn restoreTermios() void {
 pub fn spawnDetachedServer() void {
     var exe_buf: [256]u8 = undefined;
     const exe = pty.selfExePath(&exe_buf) orelse return;
-    var exe_z: [256]u8 = undefined;
+    var exe_z: [exe_buf.len + 1]u8 = undefined; // room for the NUL even at max path length
     @memcpy(exe_z[0..exe.len], exe);
     exe_z[exe.len] = 0;
     const pid = fork();
@@ -493,6 +493,13 @@ test "command history recalls older commands" {
     try std.testing.expectEqualStrings("new-window", cl.command_query.items);
     try std.testing.expect(cl.recallCommand(a, false));
     try std.testing.expectEqualStrings("", cl.command_query.items); // back to the draft
+    for (0..60) |i| {
+        var nb: [8]u8 = undefined;
+        const lbl = std.fmt.bufPrint(&nb, "c{d}", .{i}) catch unreachable;
+        cl.pushCommandHistory(a, lbl);
+    }
+    try std.testing.expectEqual(max_prompt_history, cl.command_history.items.len); // capped
+    try std.testing.expectEqualStrings("c10", cl.command_history.items[0]);
 }
 
 test "search history recalls older queries" {
@@ -520,6 +527,16 @@ test "search history recalls older queries" {
     try std.testing.expect(cl.recallSearch(a, false));
     try std.testing.expectEqualStrings("", cl.search_query.items); // back to the draft
     try std.testing.expect(!cl.recallSearch(a, false));
+    // capped
+    for (0..60) |i| {
+        var nb: [8]u8 = undefined;
+        const lbl = std.fmt.bufPrint(&nb, "q{d}", .{i}) catch unreachable;
+        cl.search_query.clearRetainingCapacity();
+        cl.search_query.appendSlice(a, lbl) catch {};
+        cl.pushSearchHistory(a);
+    }
+    try std.testing.expectEqual(max_prompt_history, cl.search_history.items.len);
+    try std.testing.expectEqualStrings("q10", cl.search_history.items[0]);
 }
 
 test "statusPad saturates when the mode label does not fit" {
@@ -776,8 +793,10 @@ const mouse_wheel_down = protocol.MouseKind.wheel_down;
 
 /// Parse one complete mouse report at the start of `b`: SGR (\x1b[<b;x;yM/m)
 /// or the X10/UTF-8 form (\x1b[M b x y). Null when incomplete or not a report.
-fn isIncompleteSgrMouse(b: []const u8) bool {
-    if (b.len < 3 or b[0] != 0x1b or b[1] != '[' or b[2] != '<') return false;
+fn isIncompleteMouse(b: []const u8) bool {
+    if (b.len < 3 or b[0] != 0x1b or b[1] != '[') return false;
+    if (b[2] == 'M') return b.len < 6; // X10: button + x + y
+    if (b[2] != '<') return false;
     for (b[3..]) |ch| {
         if (ch == 'M' or ch == 'm') return false;
         if (!(ch == ';' or (ch >= '0' and ch <= '9'))) return false;
@@ -805,23 +824,12 @@ fn parseMouseAt(b: []const u8) ?struct { ev: MouseEvent, len: usize } {
         return null;
     }
     if (b[2] == 'M') {
-        if (b.len < 4) return null;
+        if (b.len < 6) return null;
         const button: u32 = b[3] -| 32;
-        var i: usize = 4;
-        const x = decodeCp(b, &i) orelse return null;
-        const y = decodeCp(b, &i) orelse return null;
-        return .{ .ev = mouseEvent(button, x -| 33, y -| 33, false), .len = i };
+        // X10 coordinates are raw bytes (+32); UTF-8 (1005) mouse is not supported.
+        return .{ .ev = mouseEvent(button, @as(u32, b[4]) -| 33, @as(u32, b[5]) -| 33, false), .len = 6 };
     }
     return null;
-}
-
-fn decodeCp(b: []const u8, i: *usize) ?u32 {
-    if (i.* >= b.len) return null;
-    const l = std.unicode.utf8ByteSequenceLength(b[i.*]) catch return null;
-    if (i.* + l > b.len) return null;
-    const cp = std.unicode.utf8Decode(b[i.*..][0..l]) catch return null;
-    i.* += l;
-    return cp;
 }
 
 fn mouseEvent(raw: u32, x: u32, y: u32, sgr_release: bool) MouseEvent {
@@ -1382,12 +1390,45 @@ fn sendMouse(alloc: std.mem.Allocator, fd: i32, ev: MouseEvent) !void {
 }
 
 
+test "isIncompleteMouse carries split X10 and SGR reports" {
+    try std.testing.expect(isIncompleteMouse("\x1b[M"));
+    try std.testing.expect(isIncompleteMouse("\x1b[M\x20\x21"));
+    try std.testing.expect(!isIncompleteMouse("\x1b[M\x20\x21\x21"));
+    try std.testing.expect(isIncompleteMouse("\x1b[<0;10"));
+    try std.testing.expect(!isIncompleteMouse("\x1b[<0;10;5M"));
+}
+
+test "filterPaste caps a never-ending paste" {
+    const a = std.testing.allocator;
+    var cl = Client{ .alloc = a };
+    defer cl.paste_buf.deinit(a);
+    var out = std.ArrayList(u8).empty;
+    defer out.deinit(a);
+    filterPaste(&cl, a, -1, "\x1b[200~", &out);
+    try std.testing.expect(cl.paste_capturing);
+    const chunk = try a.alloc(u8, 1 << 20);
+    defer a.free(chunk);
+    @memset(chunk, 'x');
+    var written: usize = 0;
+    while (written < max_paste + chunk.len) : (written += chunk.len) filterPaste(&cl, a, -1, chunk, &out);
+    try std.testing.expectEqual(max_paste, cl.paste_buf.items.len);
+    filterPaste(&cl, a, -1, "\x1b[201~", &out); // end marker is still detected after the cap
+    try std.testing.expect(!cl.paste_capturing);
+}
+
 test "parseMouseAt parses X10 release" {
     const rel = parseMouseAt("\x1b[M\x23\x21\x21").?; // 0x23-32 = 3 => release
     try std.testing.expectEqual(@as(u8, mouse_release), rel.ev.kind);
     try std.testing.expectEqual(@as(u16, 0), rel.ev.x);
     try std.testing.expectEqual(@as(u16, 0), rel.ev.y);
 }
+test "parseMouseAt reads X10 coordinates as raw bytes" {
+    const r = parseMouseAt("\x1b[M\x20\xA1\xA2").?; // high coordinate bytes are not UTF-8
+    try std.testing.expectEqual(@as(u16, 0xA1 - 33), r.ev.x);
+    try std.testing.expectEqual(@as(u16, 0xA2 - 33), r.ev.y);
+    try std.testing.expectEqual(@as(usize, 6), r.len);
+}
+
 test "parseMouseAt parses SGR modifiers/release/drag" {
     const mods = parseMouseAt("\x1b[<60;2;3M").?; // drag+shift+alt+ctrl
     try std.testing.expectEqual(@as(u8, mouse_drag), mods.ev.kind);
@@ -1467,7 +1508,7 @@ fn menuLayout(m: Menu, cols: u16, rows: u16) Rect {
     }
     const natural_w: usize = max_len + 2;
     const natural_h: usize = m.items.len + 2;
-    const total_rows: u16 = rows + 1;
+    const total_rows: u16 = rows +| 1;
     const w: u16 = @intCast(@min(natural_w, @as(usize, cols)));
     const h: u16 = @intCast(@min(natural_h, @as(usize, total_rows)));
     const x: u16 = if (w > 0) @intCast(@min(m.x, cols - w)) else 0;
@@ -1676,6 +1717,8 @@ test "resolveMenuItem maps detach and actions" {
     try std.testing.expect(resolveMenuItem(&Menu{ .items = &menu_items, .selected = 0, .x = 0, .y = 0 }, 99) == null);
 }
 
+const max_prompt_history: usize = 50; // search/command recall entries kept
+
 const help_lines = [_][]const u8{
     " climux keys (prefix + key)  ",
     " c new  n/p/Tab next/prev win",
@@ -1760,6 +1803,7 @@ const Client = struct {
 
     paste_capturing: bool = false,
     paste_state: u8 = 0,
+    paste_tail: [6]u8 = [_]u8{0} ** 6, // rolling tail for the end marker while capped
     paste_buf: std.ArrayList(u8) = .empty,
     mouse_carry: std.ArrayList(u8) = .empty,
 
@@ -1782,6 +1826,7 @@ const Client = struct {
         const labels = [_][]const u8{ "Rename", "New window", "Close" };
         for (labels) |name| {
             const dup = try self.alloc.dupe(u8, name);
+            errdefer self.alloc.free(dup);
             try self.menu_owned_labels.append(self.alloc, dup);
         }
         for (self.menu_owned_labels.items) |name| {
@@ -1805,6 +1850,7 @@ const Client = struct {
             const name = line[0..colon];
             if (name.len == 0) continue;
             const dup = try self.alloc.dupe(u8, name);
+            errdefer self.alloc.free(dup);
             try self.menu_owned_labels.append(self.alloc, dup);
         }
         if (self.menu_owned_labels.items.len == 0) return;
@@ -1895,7 +1941,7 @@ const Client = struct {
     fn menuItemAt(self: *const Client, x: u16, y: u16) ?usize {
         const rect = self.menuRect() orelse return null;
         if (rect.w < 2 or rect.h < 2) return null;
-        if (x < rect.x + 1 or x + 1 >= rect.x + rect.w) return null;
+        if (x < rect.x + 1 or x +| 1 >= rect.x + rect.w) return null;
         if (y < rect.y + 1) return null;
         const row: usize = y - (rect.y + 1);
         const max_rows: usize = @min(@as(usize, rect.h) - 2, self.menu.?.items.len);
@@ -2021,6 +2067,10 @@ fn statusPad(avail: usize, label_len: usize, show: usize) usize {
         if (self.command_history.items.len > 0 and std.mem.eql(u8, self.command_history.items[self.command_history.items.len - 1], dup)) {
             alloc.free(dup);
         } else {
+            if (self.command_history.items.len >= max_prompt_history) {
+                alloc.free(self.command_history.items[0]);
+                _ = self.command_history.orderedRemove(0);
+            }
             self.command_history.append(alloc, dup) catch alloc.free(dup);
         }
         self.command_hist_idx = 0;
@@ -2048,6 +2098,10 @@ fn statusPad(avail: usize, label_len: usize, show: usize) usize {
         if (self.search_history.items.len > 0 and std.mem.eql(u8, self.search_history.items[self.search_history.items.len - 1], dup)) {
             alloc.free(dup);
         } else {
+            if (self.search_history.items.len >= max_prompt_history) {
+                alloc.free(self.search_history.items[0]);
+                _ = self.search_history.orderedRemove(0);
+            }
             self.search_history.append(alloc, dup) catch alloc.free(dup);
         }
         self.search_hist_idx = 0;
@@ -2194,7 +2248,7 @@ fn statusPad(avail: usize, label_len: usize, show: usize) usize {
             const hlines = help_lines;
             var mw: usize = 0;
             for (hlines) |ln| { if (ln.len > mw) mw = ln.len; }
-            const total_rows: u16 = self.rows + 1;
+            const total_rows: u16 = self.rows +| 1;
             const bw: u16 = @intCast(@min(mw + 2, @as(usize, self.cols)));
             const bh: u16 = @intCast(@min(hlines.len + 2, @as(usize, total_rows)));
             const bx: u16 = if (bw > 0) @intCast((@as(usize, self.cols) -| @as(usize, bw)) / 2) else 0;
@@ -2227,7 +2281,7 @@ fn statusPad(avail: usize, label_len: usize, show: usize) usize {
             try out.appendSlice(self.alloc, "┘");
         }
         // status row
-        const srow: u16 = if (self.status_top) 1 else self.rows + 1;
+        const srow: u16 = if (self.status_top) 1 else self.rows +| 1;
         const st = statusSgr(self.theme);
         const s = std.fmt.bufPrint(&tmp, "\x1b[{d};1H{s}", .{ srow, st }) catch "";
         try out.appendSlice(self.alloc, s);
@@ -2349,8 +2403,8 @@ fn statusPad(avail: usize, label_len: usize, show: usize) usize {
                 const hs: []const u8 = if (self.search_matches == 1) "hit" else "hits";
                 break :blk (std.fmt.bufPrint(&cbuf, "[copy +{d} {c}{s}{s} {d} {s}{s}] ", .{ copy_off, dir, qshow, qmore, self.search_matches, hs, selm }) catch "[copy] ");
             }
-            if (copy_off > 0) break :blk (std.fmt.bufPrint(&cbuf, "[copy +{d} {d}:{d}{s}] ", .{ copy_off, copy_cr + 1, copy_cc + 1, selm }) catch "[copy] ");
-            break :blk (std.fmt.bufPrint(&cbuf, "[copy {d}:{d}{s}] ", .{ copy_cr + 1, copy_cc + 1, selm }) catch "[copy] ");
+            if (copy_off > 0) break :blk (std.fmt.bufPrint(&cbuf, "[copy +{d} {d}:{d}{s}] ", .{ copy_off, copy_cr +| 1, copy_cc +| 1, selm }) catch "[copy] ");
+            break :blk (std.fmt.bufPrint(&cbuf, "[copy {d}:{d}{s}] ", .{ copy_cr +| 1, copy_cc +| 1, selm }) catch "[copy] ");
         } else "[copy] ";
         const copy_draw: []const u8 = if (in_copy) blk: {
             if (self.search_active) {
@@ -2362,8 +2416,8 @@ fn statusPad(avail: usize, label_len: usize, show: usize) usize {
                 const hs: []const u8 = if (self.search_matches == 1) "hit" else "hits";
                 break :blk (std.fmt.bufPrint(&cdraw, "\x1b[1m[copy +{d} {c}{s}{s} {d} {s}{s}]\x1b[22m ", .{ copy_off, dir, qshow, qmore, self.search_matches, hs, selm }) catch "\x1b[1m[copy]\x1b[22m ");
             }
-            if (copy_off > 0) break :blk (std.fmt.bufPrint(&cdraw, "\x1b[1m[copy +{d} {d}:{d}{s}]\x1b[22m ", .{ copy_off, copy_cr + 1, copy_cc + 1, selm }) catch "\x1b[1m[copy]\x1b[22m ");
-            break :blk (std.fmt.bufPrint(&cdraw, "\x1b[1m[copy {d}:{d}{s}]\x1b[22m ", .{ copy_cr + 1, copy_cc + 1, selm }) catch "\x1b[1m[copy]\x1b[22m ");
+            if (copy_off > 0) break :blk (std.fmt.bufPrint(&cdraw, "\x1b[1m[copy +{d} {d}:{d}{s}]\x1b[22m ", .{ copy_off, copy_cr +| 1, copy_cc +| 1, selm }) catch "\x1b[1m[copy]\x1b[22m ");
+            break :blk (std.fmt.bufPrint(&cdraw, "\x1b[1m[copy {d}:{d}{s}]\x1b[22m ", .{ copy_cr +| 1, copy_cc +| 1, selm }) catch "\x1b[1m[copy]\x1b[22m ");
         } else "\x1b[1m[copy]\x1b[22m ";
         var mlbuf: [48]u8 = undefined;
         var mdrbuf: [96]u8 = undefined;
@@ -2651,7 +2705,7 @@ fn statusPad(avail: usize, label_len: usize, show: usize) usize {
                 }
             }
             const g = if (reused) |rp| rp.grid else try vt.Grid.init(self.alloc, @max(sp.grid_cols, 1), @max(sp.grid_rows, 1));
-            errdefer if (reused == null) g.deinit();
+            errdefer g.deinit(); // also covers a reused grid: it is not in self.panes until the append succeeds
             if (sp.cells.len == g.cells.len) @memcpy(g.cells, sp.cells);
             g.cx = sp.curx;
             g.cy = sp.cury;
@@ -2767,14 +2821,17 @@ fn flushPaste(cl: *Client, alloc: std.mem.Allocator, fd: i32) void {
     cl.paste_state = 0;
 }
 
+const max_paste = protocol.max_frame - 64; // anything more could not be sent as one input frame
+
 fn filterPaste(cl: *Client, alloc: std.mem.Allocator, fd: i32, chunk: []const u8, out: *std.ArrayList(u8)) void {
     // Detect ESC[200~ ... ESC[201~. State: 0 normal,1 esc,2 [,3 2,4 0,5 0(start),6 ~
     for (chunk) |byte| {
         if (cl.paste_capturing) {
-            cl.paste_buf.append(alloc, byte) catch {};
-            const items = cl.paste_buf.items;
-            if (items.len >= 6 and std.mem.eql(u8, items[items.len - 6 ..], "\x1b[201~")) {
-                cl.paste_buf.shrinkRetainingCapacity(items.len - 6);
+            if (cl.paste_buf.items.len < max_paste) cl.paste_buf.append(alloc, byte) catch {};
+            std.mem.copyForwards(u8, cl.paste_tail[0..5], cl.paste_tail[1..6]);
+            cl.paste_tail[5] = byte;
+            if (std.mem.eql(u8, &cl.paste_tail, "\x1b[201~")) {
+                if (std.mem.endsWith(u8, cl.paste_buf.items, "\x1b[201~")) cl.paste_buf.shrinkRetainingCapacity(cl.paste_buf.items.len - 6);
                 flushPaste(cl, alloc, fd);
             }
             continue;
@@ -2788,6 +2845,7 @@ fn filterPaste(cl: *Client, alloc: std.mem.Allocator, fd: i32, chunk: []const u8
             5 => if (byte == '~') {
                 cl.paste_capturing = true;
                 cl.paste_state = 0;
+                cl.paste_tail = [_]u8{0} ** 6;
                 cl.paste_buf.clearRetainingCapacity();
             } else { out.appendSlice(alloc, "\x1b[200") catch {}; out.append(alloc, byte) catch {}; cl.paste_state = 0; },
             else => { out.append(alloc, byte) catch {}; cl.paste_state = 0; },
@@ -2905,7 +2963,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
             const inbytes = paste_filtered.items;
             // Mouse reports are terminal events, not keys: strip them from the
             // chunk (in place) before the copy/prefix machines see the bytes.
-            var keptbuf: [8192]u8 = undefined;
+            var keptbuf: [stdinbuf.len + 64]u8 = undefined; // + a carried mouse prefix
             var kept: usize = 0;
             var mi: usize = 0;
             while (mi < inbytes.len) {
@@ -3061,7 +3119,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                         }
                     }
                     mi += m.len;
-                } else if (isIncompleteSgrMouse(inbytes[mi..])) {
+                } else if (isIncompleteMouse(inbytes[mi..])) {
                     cl.mouse_carry.appendSlice(alloc, inbytes[mi..]) catch {};
                     break;
                 } else {
