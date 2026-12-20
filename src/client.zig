@@ -366,6 +366,7 @@ fn sgrFor(out: *std.ArrayList(u8), alloc: std.mem.Allocator, cell: vt.Cell, last
 }
 
 fn drawPaneRows(out: *std.ArrayList(u8), alloc: std.mem.Allocator, p: PaneState, yoff: u16) !void {
+    if (p.w == 0 or p.h == 0) return;
     var last: ?vt.Cell = null;
     var last_link: u16 = 0;
     var cup: [32]u8 = undefined;
@@ -1664,25 +1665,39 @@ const Client = struct {
         self.menu_kind = .sessions;
     }
 
+    fn utf8Cols(s: []const u8) usize {
+        var w: usize = 0;
+        var i: usize = 0;
+        while (i < s.len) {
+            const b = s[i];
+            const len: usize = if (b < 0x80) 1 else if (b < 0xE0) 2 else if (b < 0xF0) 3 else 4;
+            i += @min(len, s.len - i);
+            w += 1; // 1 col per codepoint (ASCII-safe; CJK width not tracked)
+        }
+        return w;
+    }
+
     fn statusLeftWidth(self: *const Client) usize {
-        if (self.status_left.len == 0) return self.name.len + 3; // "[name] "
+        if (self.status_left.len == 0) return utf8Cols(self.name) + 3; // "[name] "
         var w: usize = 0;
         var i: usize = 0;
         while (i < self.status_left.len) {
             if (i + 1 < self.status_left.len and self.status_left[i] == '#') {
                 const tok = self.status_left[i + 1];
-                if (tok == 'S') { w += self.name.len; i += 2; continue; }
-                if (tok == 'W') { const wname: []const u8 = if (self.win < self.win_names.items.len) self.win_names.items[self.win] else ""; w += wname.len; i += 2; continue; }
+                if (tok == 'S') { w += utf8Cols(self.name); i += 2; continue; }
+                if (tok == 'W') { const wname: []const u8 = if (self.win < self.win_names.items.len) self.win_names.items[self.win] else ""; w += utf8Cols(wname); i += 2; continue; }
                 if (tok == 'I') { var ibuf: [8]u8 = undefined; w += (std.fmt.bufPrint(&ibuf, "{d}", .{self.win + self.base_index}) catch "0").len; i += 2; continue; }
                 if (tok == 'P') { var pbuf: [8]u8 = undefined; const pid: u32 = if (self.activePane()) |ap| ap.id else 0; w += (std.fmt.bufPrint(&pbuf, "{d}", .{pid}) catch "0").len; i += 2; continue; }
-                if (tok == 'H' or tok == 'h') { var hbuf: [64]u8 = undefined; w += hostName(&hbuf).len; i += 2; continue; }
-                if (tok == 'F') { w += self.cwd.len; i += 2; continue; }
-                if (tok == 'D') { const d = if (std.mem.lastIndexOfScalar(u8, self.cwd, '/')) |ix| self.cwd[ix + 1 ..] else self.cwd; w += d.len; i += 2; continue; }
-                if (tok == 'T') { const tt = if (self.activePane()) |ap| ap.title else ""; w += tt.len; i += 2; continue; }
+                if (tok == 'H' or tok == 'h') { var hbuf: [64]u8 = undefined; w += utf8Cols(hostName(&hbuf)); i += 2; continue; }
+                if (tok == 'F') { w += utf8Cols(self.cwd); i += 2; continue; }
+                if (tok == 'D') { const d = if (std.mem.lastIndexOfScalar(u8, self.cwd, '/')) |ix| self.cwd[ix + 1 ..] else self.cwd; w += utf8Cols(d); i += 2; continue; }
+                if (tok == 'T') { const tt = if (self.activePane()) |ap| ap.title else ""; w += utf8Cols(tt); i += 2; continue; }
                 if (tok == '#') { w += 1; i += 2; continue; }
             }
+            const b = self.status_left[i];
+            const len: usize = if (b < 0x80) 1 else if (b < 0xE0) 2 else if (b < 0xF0) 3 else 4;
+            i += @min(len, self.status_left.len - i);
             w += 1;
-            i += 1;
         }
         return w;
     }
@@ -1873,8 +1888,9 @@ const Client = struct {
                     (std.fmt.bufPrint(&idbuf, " {d}[{d}]:{s}{s}{s} {d}x{d} ", .{ p.id, idx, tshow, star, dead, p.w, p.h }) catch std.fmt.bufPrint(&idbuf, " {d}[{d}]{s}{s} {d}x{d} ", .{ p.id, idx, star, dead, p.w, p.h }) catch continue)
                 else
                     (std.fmt.bufPrint(&idbuf, " {d}[{d}]{s}{s} {d}x{d} ", .{ p.id, idx, star, dead, p.w, p.h }) catch continue);
-                const lw: u16 = @intCast(@min(label.len, @as(usize, p.w)));
-                const lx: u16 = p.x + (p.w -| lw) / 2;
+                var lw: usize = @min(label.len, @as(usize, p.w));
+                while (lw > 0 and lw < label.len and (label[lw] & 0xC0) == 0x80) lw -= 1;
+                const lx: u16 = p.x + (p.w -| @as(u16, @intCast(lw))) / 2;
                 const ly: u16 = p.y + p.h / 2;
                 const ps = std.fmt.bufPrint(&tmp, "\x1b[{d};{d}H", .{ ly + 1 + yoff, lx + 1 }) catch continue;
                 try out.appendSlice(self.alloc, ps);
@@ -1920,7 +1936,8 @@ const Client = struct {
                 try out.appendSlice(self.alloc, ps2);
                 try out.appendSlice(self.alloc, "\x1b[0m│");
                 const ln = hlines[li];
-                const n: usize = @min(ln.len, innerw);
+                var n: usize = @min(ln.len, innerw);
+                while (n > 0 and n < ln.len and (ln[n] & 0xC0) == 0x80) n -= 1;
                 try out.appendSlice(self.alloc, ln[0..n]);
                 for (n..innerw) |_| try out.append(self.alloc, ' ');
                 try out.appendSlice(self.alloc, "│");
@@ -2183,13 +2200,21 @@ const Client = struct {
         const right = rbuf[0..rlen];
         if (right.len > 0 and col_used + 1 < self.cols) {
             const avail: usize = @as(usize, self.cols) - col_used;
-            var show_len: usize = @min(right.len, if (avail > mode_label.len + 1) avail - mode_label.len - 1 else 0);
-            var start = right.len - show_len;
-            while (start < right.len and (right[start] & 0xC0) == 0x80) { start += 1; show_len = right.len - start; }
-            const pad = avail - mode_label.len - show_len;
+            const max_show: usize = if (avail > mode_label.len + 1) avail - mode_label.len - 1 else 0;
+            // trim by UTF-8 codepoint count (ASCII-safe; avoids mid-codepoint cut)
+            var show_cols: usize = 0;
+            var start: usize = right.len;
+            while (start > 0 and show_cols < max_show) {
+                var j: usize = start - 1;
+                while (j > 0 and (right[j] & 0xC0) == 0x80) j -= 1;
+                start = j;
+                show_cols += 1;
+            }
+            const show_slice = right[start..];
+            const pad = avail - mode_label.len - show_cols;
             for (0..pad) |_| try out.append(self.alloc, ' ');
             try out.appendSlice(self.alloc, mode_draw);
-            try out.appendSlice(self.alloc, right[start..]);
+            try out.appendSlice(self.alloc, show_slice);
         } else if (col_used < self.cols) {
             const avail: usize = @as(usize, self.cols) - col_used;
             if (mode_label.len > 0 and avail > mode_label.len) {
@@ -2425,14 +2450,14 @@ fn termSize() struct { cols: u16, rows: u16 } {
 fn flushPaste(cl: *Client, alloc: std.mem.Allocator, fd: i32) void {
     const payload = cl.paste_buf.items;
     if (cl.search_mode) {
-        for (payload) |b| { if (b >= 0x20 and b < 0x7f) cl.search_query.append(alloc, b) catch {}; }
+        for (payload) |b| { if (b >= 0x20 and b != 0x7f) cl.search_query.append(alloc, b) catch {}; }
         if (cl.search_query.items.len > 0) sendSearch(alloc, fd, if (cl.search_reverse) 1 else 0, cl.search_query.items) catch {};
         cl.drawAll() catch {};
     } else if (cl.rename_mode) {
-        for (payload) |b| { if (b >= 0x20 and b < 0x7f) cl.rename_query.append(alloc, b) catch {}; }
+        for (payload) |b| { if (b >= 0x20 and b != 0x7f) cl.rename_query.append(alloc, b) catch {}; }
         cl.drawAll() catch {};
     } else if (cl.command_mode) {
-        for (payload) |b| { if (b >= 0x20 and b < 0x7f) cl.command_query.append(alloc, b) catch {}; }
+        for (payload) |b| { if (b >= 0x20 and b != 0x7f) cl.command_query.append(alloc, b) catch {}; }
         cl.drawAll() catch {};
     } else if (cl.menu == null and !cl.help_mode and !cl.confirm_mode and !cl.copy_mode and !cl.pane_pick_mode) {
         if (cl.readonly) {

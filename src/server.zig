@@ -1454,6 +1454,7 @@ pub const Server = struct {
                 defer ids2.deinit(s.alloc);
                 layout.collectIds(win.tree, &ids2, s.alloc) catch {};
                 if (ids2.items.len > 0) win.active_pane = ids2.items[0];
+                if (win.last_pane == active.id) win.last_pane = 0;
                 const w = s.alloc.create(Window) catch return;
                 w.* = .{ .tree = layout.Node.leaf(s.alloc, active.id) catch return, .active_pane = active.id, .last_output = time(null) };
                 active.window = w;
@@ -1614,6 +1615,13 @@ pub const Server = struct {
         const x1 = @min(if (cp.linewise) (if (g.cols > 0) g.cols - 1 else 0) else s1.col, if (g.cols > 0) g.cols - 1 else 0);
         const linear = !cp.linewise and !cp.rect;
         const text = vt.selectionText(g, x0, x1, y0, y1, off, linear) catch return;
+        if (text.len == 0) {
+            s.alloc.free(text);
+            cp.anchor = null;
+            sess.copy = null;
+            s.sendSnapshot(sess) catch {};
+            return;
+        }
         if (sess.paste_buf) |old| s.alloc.free(old);
         sess.paste_buf = text;
         for (s.clients.items) |cl| {
@@ -1795,6 +1803,11 @@ pub const Server = struct {
                         if (cp.offset == 0) { sess.copy = null; try s.sendSnapshot(sess); return; }
                         cp.offset -|= 3;
                     }
+                    const top_id: usize = hlen - @min(cp.offset, hlen);
+                    const bot_id: usize = top_id + (if (g.rows > 0) g.rows - 1 else 0);
+                    if (cp.cursor.line < top_id) cp.cursor.line = top_id;
+                    if (cp.cursor.line > bot_id) cp.cursor.line = bot_id;
+                    cp.cursor.col = @min(cp.want_col, if (g.cols > 0) g.cols - 1 else 0);
                 }
                 try s.sendSnapshot(sess);
             },
@@ -2081,6 +2094,18 @@ pub const Server = struct {
                         if (win.name.len > 0) s.alloc.free(win.name);
                         win.name = nn;
                         win.manual_name = h.dir.len > 0;
+                        if (!win.manual_name) {
+                            if (s.findPane(win.active_pane)) |p| {
+                                const cwd = s.paneCwd(p);
+                                const bn = baseName(cwd);
+                                if (bn.len > 0) {
+                                    if (s.alloc.dupe(u8, bn)) |auto| {
+                                        s.alloc.free(win.name);
+                                        win.name = auto;
+                                    } else |_| {}
+                                }
+                            }
+                        }
                         s.sendSnapshot(t.sess) catch {};
                         s.sendText(cl.fd, .result, "ok");
                         cl.close_after = true;
@@ -2299,6 +2324,7 @@ pub const Server = struct {
                                         break;
                                     } }
                                     for (s.panes.items) |pp| if (pp.window == win2) { pp.session = target; };
+                                    if (t.sess.copy) |cp| { for (s.panes.items) |pp| { if (pp.id == cp.pane and pp.window == win2) { t.sess.copy = null; break; } } }
                                     target.windows.append(s.alloc, win2) catch { s.sendText(cl.fd, .err, "failed"); cl.close_after = true; return; };
                                     target.active_win = target.windows.items.len - 1;
                                     if (t.sess.windows.items.len == 0) { s.removeSession(t.sess); } else {
@@ -2561,6 +2587,18 @@ pub const Server = struct {
                                         if (win.name.len > 0) s.alloc.free(win.name);
                                         win.name = copy;
                                         win.manual_name = new_name.len > 0;
+                                        if (!win.manual_name) {
+                                            if (s.findPane(win.active_pane)) |p| {
+                                                const cwd = s.paneCwd(p);
+                                                const bn = baseName(cwd);
+                                                if (bn.len > 0) {
+                                                    if (s.alloc.dupe(u8, bn)) |auto| {
+                                                        s.alloc.free(win.name);
+                                                        win.name = auto;
+                                                    } else |_| {}
+                                                }
+                                            }
+                                        }
                                         s.sendSnapshot(sess) catch {};
                                     }
                                 }
@@ -2607,6 +2645,7 @@ pub const Server = struct {
                                         }
                                     }
                                     for (s.panes.items) |pp| if (pp.window == win2) { pp.session = target; };
+                                    if (sess.copy) |cp| { for (s.panes.items) |pp| { if (pp.id == cp.pane and pp.window == win2) { sess.copy = null; break; } } }
                                     target.windows.append(s.alloc, win2) catch return;
                                     target.active_win = target.windows.items.len - 1;
                                     if (sess.windows.items.len == 0) { s.removeSession(sess); } else {
