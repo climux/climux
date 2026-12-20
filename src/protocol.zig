@@ -17,6 +17,7 @@ pub const Tag = enum(u8) {
     result = 23, // text (one-shot command reply)
     err = 24, // text
     clipboard = 25,
+    bell = 26, // server->client: ring the outer terminal
     mouse = 28, // client->server: [u8 kind][u8 button][u8 mods][u16 x][u16 y]
     search = 30, // client->server: [u8 dir][query bytes] dir:0=next 1=prev
     _,
@@ -101,6 +102,9 @@ pub const Action = enum(u8) {
     copy_yank_end_of_line = 86,
     join_pane = 87, // payload: [dst target bytes]
     pipe_pane = 88, // payload: [file path bytes] (empty = stop)
+    copy_match_bracket = 89, // jump to the matching bracket under the cursor
+    copy_search_word = 90, // search forward for the word under the cursor
+    copy_search_word_back = 91, // search backward for the word under the cursor
 };
 
 pub const HelloMode = enum(u8) { attach = 0, command = 1 };
@@ -131,6 +135,7 @@ pub const CmdKind = enum(u8) {
     list_clients = 26,
     show_buffer = 27,
     list_buffers = 28,
+    server_info = 29, // reply: version, pid, session/window/pane counts
 };
 
 /// Semantic mouse event carried by Tag.mouse:

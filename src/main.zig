@@ -130,7 +130,7 @@ pub fn main(init: std.process.Init) void {
         const state_path = (state_mod.path(arena_alloc, init.environ_map) catch |e| die(e)) orelse "";
         var extra_env = std.ArrayList(pty.EnvEntry).empty;
         for (file_cfg.env) |e| extra_env.append(arena_alloc, .{ .name = e.name, .value = e.value }) catch oom();
-        var srv = server_mod.Server{ .alloc = aa, .shell = shell, .base_index = file_cfg.base_index, .extra_env = extra_env.items, .state_path = state_path, .io = init.io };
+        var srv = server_mod.Server{ .alloc = aa, .shell = shell, .version = version, .base_index = file_cfg.base_index, .extra_env = extra_env.items, .state_path = state_path, .io = init.io };
         srv.runSocket(sock) catch |e| die(e);
         return;
     }
@@ -235,6 +235,26 @@ fn runVersion(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
     try std.Io.File.stdout().writeStreamingAll(a.init.io, version ++ "\n");
     return 0;
+}
+
+fn runShell(ctx: *cli.Context) !u8 {
+    const a = getApp(ctx);
+    if (ctx.positionals.len == 0) {
+        std.debug.print("climux: run-shell needs CMD\n", .{});
+        return 1;
+    }
+    var cmd = std.ArrayList(u8).empty;
+    defer cmd.deinit(a.alloc);
+    for (ctx.positionals, 0..) |p, i| {
+        if (i > 0) try cmd.append(a.alloc, ' ');
+        try cmd.appendSlice(a.alloc, p);
+    }
+    var child = std.process.spawn(a.init.io, .{ .argv = &.{ "/bin/sh", "-c", cmd.items } }) catch return 1;
+    const term = child.wait(a.init.io) catch return 1;
+    return switch (term) {
+        .exited => |code| @intCast(@min(code, 255)),
+        else => 1,
+    };
 }
 
 fn runAttach(ctx: *cli.Context) !u8 {
@@ -824,6 +844,7 @@ const server_kill = cli.Command{ .name = "kill", .about = "Stop server", .run = 
 const server_restart = cli.Command{ .name = "restart", .about = "Restart server", .run = runServerRestart };
 const server_path = cli.Command{ .name = "path", .about = "Print socket path", .run = runServerPath };
 const server_status = cli.Command{ .name = "status", .about = "Check if server is running", .run = runServerStatus };
+const server_info_cmd = cli.Command{ .name = "info", .about = "Show server version, pid and counts", .run = runServerInfo };
 
 fn runServerPath(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
@@ -839,6 +860,10 @@ fn runServerStatus(ctx: *cli.Context) !u8 {
     pty.closeFd(fd);
     std.debug.print("running {s}\n", .{a.sock_path});
     return 0;
+}
+fn runServerInfo(ctx: *cli.Context) !u8 {
+    const a = getApp(ctx);
+    return try client.runCommand(a.alloc, a.sock_path, .server_info, "");
 }
 fn runClientList(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
@@ -925,7 +950,7 @@ const server_cmd = cli.Command{
     .about = "Manage server",
     .run = runServer,
     .on_unknown_command = unknownServer,
-    .commands = &.{ &server_kill, &server_restart, &server_path, &server_status },
+    .commands = &.{ &server_kill, &server_restart, &server_path, &server_status, &server_info_cmd },
 };
 
 const client_list_cmd = cli.Command{ .name = "list", .about = "List attached clients", .run = runClientList };
@@ -950,6 +975,7 @@ const layout_cmd = cli.Command{
 };
 
 const version_cmd = cli.Command{ .name = "version", .about = "Print version", .run = runVersion };
+const run_shell_cmd = cli.Command{ .name = "run-shell", .about = "Run a shell command: run-shell CMD...", .run = runShell };
 
 const session_has = cli.Command{ .name = "has", .about = "Exit 0 if session exists", .run = runSessionHas };
 const session_rename = cli.Command{ .name = "rename", .about = "Rename session: session rename OLD NEW", .run = runSessionRename };
@@ -1024,5 +1050,5 @@ const root = cli.Command{
     .about = "Terminal multiplexer",
     .run = runDefault,
     .on_unknown_command = unknownRoot,
-    .commands = &.{ &session_cmd, &attach_cmd, &window_cmd, &pane_cmd, &client_cmd, &buffer_cmd, &server_cmd, &layout_cmd, &version_cmd },
+    .commands = &.{ &session_cmd, &attach_cmd, &window_cmd, &pane_cmd, &client_cmd, &buffer_cmd, &server_cmd, &layout_cmd, &version_cmd, &run_shell_cmd },
 };

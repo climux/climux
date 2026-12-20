@@ -347,6 +347,7 @@ pub const Grid = struct {
     focus_events: bool = false, // ?1004
     sync_update: bool = false, // ?2026 (buffered by caller; we track for DECRQM)
     sync_seen: bool = false, // set when 2026 turned on; caller clears after snapshot
+    alt_scroll: bool = false, // ?1007 alternate scroll (wheel -> arrows on the alt screen)
     irm: bool = false, // IRM mode 4
     lnm: bool = false, // LNM mode 20
     last_cp: u21 = ' ', // for REP (CSI b)
@@ -357,6 +358,8 @@ pub const Grid = struct {
     links: std.ArrayList([]u8) = .empty, // 1-based ids stored in Cell.link (0 = none)
     cur_link: u16 = 0,
     title: []u8 = &.{}, // OSC 0/2
+    cwd: []u8 = &.{}, // OSC 7 file URI path (shell integration), preferred over /proc
+    title_stack: std.ArrayList([]u8) = .empty, // CSI 22;0t push / 23;0t pop
     modify_other_keys: u8 = 0, // CSI > 4;Ps m
     kitty_kbd_flags: u16 = 0,
     kitty_kbd_stack: [16]u16 = [_]u16{0} ** 16,
@@ -408,6 +411,9 @@ pub const Grid = struct {
         for (g.links.items) |s| g.alloc.free(s);
         g.links.deinit(g.alloc);
         if (g.title.len > 0) g.alloc.free(g.title);
+        if (g.cwd.len > 0) g.alloc.free(g.cwd);
+        for (g.title_stack.items) |t| g.alloc.free(t);
+        g.title_stack.deinit(g.alloc);
         if (g.history) |*h| h.deinit();
         if (g.tab_stops.len > 0) g.alloc.free(g.tab_stops);
         if (g.row_wrap.len > 0) g.alloc.free(g.row_wrap);
@@ -849,6 +855,30 @@ pub const Grid = struct {
         for (start..to) |i| g.cells[i] = g.blank();
     }
 
+    fn insertColumns(g: *Grid, n: usize) void {
+        const cnt = @min(n, g.cols - g.cx);
+        if (cnt == 0) return;
+        for (g.scroll_top..g.scroll_bottom + 1) |y| {
+            const base = y * g.cols;
+            std.mem.copyBackwards(Cell, g.cells[base + g.cx + cnt .. base + g.cols], g.cells[base + g.cx .. base + g.cols - cnt]);
+            for (g.cx..g.cx + cnt) |x| g.cells[base + x] = g.blank();
+            if (g.cx > 0 and g.cells[base + g.cx].cp == 0) g.cells[base + g.cx - 1] = g.blank();
+        }
+        g.pending_wrap = false;
+    }
+    fn deleteColumns(g: *Grid, n: usize) void {
+        const cnt = @min(n, g.cols - g.cx);
+        if (cnt == 0) return;
+        for (g.scroll_top..g.scroll_bottom + 1) |y| {
+            const base = y * g.cols;
+            if (g.cx > 0 and g.cells[base + g.cx].cp == 0) g.cells[base + g.cx - 1] = g.blank();
+            std.mem.copyForwards(Cell, g.cells[base + g.cx .. base + g.cols - cnt], g.cells[base + g.cx + cnt .. base + g.cols]);
+            for (g.cols - cnt..g.cols) |x| g.cells[base + x] = g.blank();
+            if (g.cx < g.cols - 1 and g.cells[base + g.cx].cp == 0) g.cells[base + g.cx] = g.blank();
+        }
+        g.pending_wrap = false;
+    }
+
     fn enterAlt(g: *Grid, save_cursor: bool) !void {
         if (g.alt) return;
         const s = try g.alloc.alloc(Cell, g.cells.len);
@@ -934,13 +964,15 @@ pub const Grid = struct {
         if (g.history) |*h| h.clear();
         for (g.links.items) |s| g.alloc.free(s);
         g.links.clearRetainingCapacity();
+        for (g.title_stack.items) |t| g.alloc.free(t);
+        g.title_stack.clearRetainingCapacity();
         g.cur_link = 0;
         g.alt = false; g.cx = 0; g.cy = 0;
         g.cur_fg = default_color; g.cur_bg = default_color; g.cur_ul = default_color; g.cur_attrs = 0;
         g.scroll_top = 0; g.scroll_bottom = g.rows - 1;
         g.pending_wrap = false;
         g.autowrap = true; g.origin_mode = false; g.cursor_visible = true;
-        g.bracketed_paste = false; g.focus_events = false; g.sync_update = false; g.irm = false; g.lnm = false; g.last_cp = ' ';
+        g.bracketed_paste = false; g.focus_events = false; g.sync_update = false; g.alt_scroll = false; g.irm = false; g.lnm = false; g.last_cp = ' ';
         g.mouse_mode = 0;
         g.cursor_style = 0; g.cursor_blink = true;
         g.saved_cx = 0; g.saved_cy = 0;
@@ -1268,7 +1300,8 @@ pub const Grid = struct {
                                 if (on) g.sync_seen = true;
                             },
                             12 => g.cursor_blink = on,
-                            3, 4, 5, 40, 45, 69, 80, 1007, 1016, 1034, 1042, 2006, 2027, 2031 => {}, // recognized (DEC parity), no-op behavior
+                            1007 => g.alt_scroll = on,
+                            3, 4, 5, 40, 45, 69, 80, 1016, 1034, 1042, 2006, 2027, 2031 => {}, // recognized (DEC parity), no-op behavior
                             // Mouse tracking: button/drag/motion and the
                             // encodings are each mutually exclusive.
                             9, 1000, 1002, 1003, 1005, 1006, 1015 => {
@@ -1344,10 +1377,26 @@ pub const Grid = struct {
                     var tmp: [32]u8 = undefined;
                     const s = std.fmt.bufPrint(&tmp, "\x1b[9;{d};{d}t", .{ g.rows, g.cols }) catch "";
                     try resp.appendSlice(alloc, s);
+                } else if (op == 20) {
+                    // report window title: OSC l <title> ST
+                    try resp.appendSlice(alloc, "\x1b]l");
+                    try resp.appendSlice(alloc, g.title);
+                    try resp.appendSlice(alloc, "\x1b\\");
                 } else if (op == 21) {
                     try resp.appendSlice(alloc, "\x1b]l");
                     try resp.appendSlice(alloc, g.title);
                     try resp.appendSlice(alloc, "\x1b\\");
+                } else if (op == 22 and paramOr(params, 1, 0) == 0) {
+                    // push title (CSI 22;0t), bounded so a pane cannot grow it forever
+                    if (g.title_stack.items.len < 8) {
+                        const copy = g.alloc.dupe(u8, g.title) catch return;
+                        g.title_stack.append(g.alloc, copy) catch g.alloc.free(copy);
+                    }
+                } else if (op == 23 and paramOr(params, 1, 0) == 0) {
+                    if (g.title_stack.pop()) |prev| {
+                        if (g.title.len > 0) g.alloc.free(g.title);
+                        g.title = prev;
+                    }
                 }
             },
             // DA1/DA2: answer both so probes don't hang (fish). DA2 reports a
@@ -1380,7 +1429,7 @@ pub const Grid = struct {
                     47, 1047, 1049 => g.alt,
                     1048 => false, // save/restore cursor action (not a latched mode)
                     1004 => g.focus_events,
-                    1007 => false, // alternate scroll
+                    1007 => g.alt_scroll,
                     1034 => false,
                     1042 => false,
                     2004 => g.bracketed_paste,
@@ -1433,6 +1482,11 @@ pub const Grid = struct {
                     const s = g.sgr_stack[g.sgr_stack_len];
                     g.cur_fg = s.fg; g.cur_bg = s.bg; g.cur_ul = s.ul; g.cur_attrs = s.attrs;
                 }
+            } else if (!g.csi_private and !g.csi_dollar and g.csi_len > 0 and g.csi_buf[g.csi_len - 1] == '\'') {
+                g.insertColumns(@intCast(@max(0, p0)));
+            },
+            '~' => if (!g.csi_private and !g.csi_dollar and g.csi_len > 0 and g.csi_buf[g.csi_len - 1] == '\'') {
+                g.deleteColumns(@intCast(@max(0, p0)));
             },
             'q' => if (!g.csi_private and g.csi_space and !g.csi_dollar) {
                 g.cursor_style = @intCast(@max(0, @min(6, paramOr(params, 0, 0))));
@@ -1450,12 +1504,48 @@ pub const Grid = struct {
         if (std.mem.eql(u8, p, "10;?")) return resp.appendSlice(alloc, "\x1b]10;rgb:eeee/eeee/eeee\x07");
         if (std.mem.eql(u8, p, "11;?")) return resp.appendSlice(alloc, "\x1b]11;rgb:0000/0000/0000\x07");
         if (std.mem.eql(u8, p, "12;?")) return resp.appendSlice(alloc, "\x1b]12;rgb:eeee/eeee/eeee\x07");
+        // Reset dynamic colors: nothing is overridden, so a query returns the defaults.
+        if (std.mem.eql(u8, p, "110;?")) return resp.appendSlice(alloc, "\x1b]110;rgb:eeee/eeee/eeee\x07");
+        if (std.mem.eql(u8, p, "111;?")) return resp.appendSlice(alloc, "\x1b]111;rgb:0000/0000/0000\x07");
+        if (std.mem.eql(u8, p, "112;?")) return resp.appendSlice(alloc, "\x1b]112;rgb:eeee/eeee/eeee\x07");
         if (p.len > 4 and std.mem.startsWith(u8, p, "4;") and std.mem.endsWith(u8, p, ";?")) {
             const mid = p[2 .. p.len - 2];
             const idx = std.fmt.parseInt(u16, mid, 10) catch return;
             var tmp: [48]u8 = undefined;
             const s = std.fmt.bufPrint(&tmp, "\x1b]4;{d};rgb:8080/8080/8080\x07", .{idx}) catch return;
             try resp.appendSlice(alloc, s);
+        }
+        // OSC 7: report cwd as file://host/path (shell integration).
+        if (p.len > 2 and std.mem.startsWith(u8, p, "7;")) {
+            const uri = p[2..];
+            if (std.mem.startsWith(u8, uri, "file://")) {
+                const rest = uri["file://".len..];
+                const slash = std.mem.indexOfScalar(u8, rest, '/') orelse return;
+                const raw = rest[slash..];
+                var buf: [1024]u8 = undefined;
+                var n: usize = 0;
+                var i: usize = 0;
+                while (i < raw.len and n < buf.len) {
+                    if (raw[i] == '%' and i + 2 < raw.len) {
+                        const hi = std.fmt.charToDigit(raw[i + 1], 16) catch null;
+                        const lo = std.fmt.charToDigit(raw[i + 2], 16) catch null;
+                        if (hi != null and lo != null) {
+                            buf[n] = hi.? * 16 + lo.?;
+                            n += 1;
+                            i += 3;
+                            continue;
+                        }
+                    }
+                    buf[n] = raw[i];
+                    n += 1;
+                    i += 1;
+                }
+                if (n == 0 or buf[0] != '/') return;
+                const copy = g.alloc.dupe(u8, buf[0..n]) catch return;
+                if (g.cwd.len > 0) g.alloc.free(g.cwd);
+                g.cwd = copy;
+            }
+            return;
         }
         // OSC 0/2: query or set window/pane title
         if (p.len > 2 and (std.mem.startsWith(u8, p, "0;") or std.mem.startsWith(u8, p, "2;"))) {
@@ -3180,6 +3270,27 @@ test "IL/DL respect scroll region and origin mode" {
     try std.testing.expectEqualStrings("", trimmed(g, 3, &b));
 }
 
+test "DECIC/DECDC insert and delete columns" {
+    const g = try Grid.init(std.testing.allocator, 5, 2);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(std.testing.allocator);
+    try g.feed("abcde\r\nfghij", &resp);
+    try g.feed("\x1b[2G", &resp); // cursor to column 1 (0-based)
+    try g.feed("\x1b[2'}", &resp); // DECIC 2
+    try std.testing.expectEqual(@as(u21, 'a'), g.cells[0].cp);
+    try std.testing.expectEqual(@as(u21, ' '), g.cells[1].cp);
+    try std.testing.expectEqual(@as(u21, ' '), g.cells[2].cp);
+    try std.testing.expectEqual(@as(u21, 'b'), g.cells[3].cp);
+    try std.testing.expectEqual(@as(u21, 'c'), g.cells[4].cp);
+    try g.feed("\x1b[1'~", &resp); // DECDC 1
+    try std.testing.expectEqual(@as(u21, 'a'), g.cells[0].cp);
+    try std.testing.expectEqual(@as(u21, ' '), g.cells[1].cp);
+    try std.testing.expectEqual(@as(u21, 'b'), g.cells[2].cp);
+    try std.testing.expectEqual(@as(u21, 'c'), g.cells[3].cp);
+    try std.testing.expectEqual(@as(u21, ' '), g.cells[4].cp);
+}
+
 test "ICH/DCH/ECH clear wide-char orphans" {
     const a = std.testing.allocator;
     const g = try Grid.init(a, 6, 1);
@@ -3594,6 +3705,77 @@ test "DA3 tertiary device attributes reply" {
     resp.clearRetainingCapacity();
     try g.feed("\x1b[=0c", &resp);
     try std.testing.expectEqualStrings("\x1bP!|00000000\x1b\\", resp.items);
+}
+
+test "OSC 7 tracks the pane cwd with percent decoding" {
+    const g = try Grid.init(std.testing.allocator, 10, 4);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(std.testing.allocator);
+    try g.feed("\x1b]7;file://host/tmp/a%20b\x07", &resp);
+    try std.testing.expectEqualStrings("/tmp/a b", g.cwd);
+    try g.feed("\x1b]7;file:///x\x07", &resp);
+    try std.testing.expectEqualStrings("/x", g.cwd);
+    try g.feed("\x1b]7;not-a-uri\x07", &resp); // ignored
+    try std.testing.expectEqualStrings("/x", g.cwd);
+}
+
+test "alternate scroll mode is tracked and reported" {
+    const g = try Grid.init(std.testing.allocator, 10, 4);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(std.testing.allocator);
+    try g.feed("\x1b[?1007h", &resp);
+    try std.testing.expect(g.alt_scroll);
+    resp.clearRetainingCapacity();
+    try g.feed("\x1b[?1007$p", &resp); // DECRQM
+    try std.testing.expect(std.mem.indexOf(u8, resp.items, "\x1b[?1007;1$y") != null);
+    try g.feed("\x1b[?1007l", &resp);
+    try std.testing.expect(!g.alt_scroll);
+}
+
+test "CSI 20 t reports the window title" {
+    const g = try Grid.init(std.testing.allocator, 10, 4);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(std.testing.allocator);
+    try g.feed("\x1b]2;hello\x07", &resp);
+    resp.clearRetainingCapacity();
+    try g.feed("\x1b[20t", &resp);
+    try std.testing.expectEqualStrings("\x1b]lhello\x1b\\", resp.items);
+}
+
+test "OSC 110/111/112 reset queries reply with defaults" {
+    const g = try Grid.init(std.testing.allocator, 10, 4);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(std.testing.allocator);
+    try g.feed("\x1b]110;?\x07", &resp);
+    try std.testing.expect(std.mem.indexOf(u8, resp.items, "\x1b]110;rgb:") != null);
+    resp.clearRetainingCapacity();
+    try g.feed("\x1b]111;?\x07", &resp);
+    try std.testing.expect(std.mem.indexOf(u8, resp.items, "\x1b]111;rgb:") != null);
+    resp.clearRetainingCapacity();
+    try g.feed("\x1b]112;?\x07", &resp);
+    try std.testing.expect(std.mem.indexOf(u8, resp.items, "\x1b]112;rgb:") != null);
+    resp.clearRetainingCapacity();
+    try g.feed("\x1b]110\x07", &resp); // plain reset: no reply
+    try std.testing.expectEqual(@as(usize, 0), resp.items.len);
+}
+
+test "CSI 22;0t / 23;0t push and pop the title" {
+    const g = try Grid.init(std.testing.allocator, 10, 4);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(std.testing.allocator);
+    try g.feed("\x1b]2;first\x07", &resp);
+    try g.feed("\x1b[22;0t", &resp);
+    try g.feed("\x1b]2;second\x07", &resp);
+    try std.testing.expectEqualStrings("second", g.title);
+    try g.feed("\x1b[23;0t", &resp);
+    try std.testing.expectEqualStrings("first", g.title);
+    try g.feed("\x1b[23;0t", &resp); // empty stack: no-op
+    try std.testing.expectEqualStrings("first", g.title);
 }
 
 test "OSC 0/2 title query replies with current title" {

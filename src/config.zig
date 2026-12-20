@@ -1052,16 +1052,77 @@ fn sourceFile(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Envi
     return 0;
 }
 
+fn keyLabel(b: u8, buf: []u8) []const u8 {
+    if (b == 0x7f) return "BSpace";
+    if (b == ' ') return "Space";
+    if (b < 0x20) {
+        if (b == 0) return "C-Space";
+        return std.fmt.bufPrint(buf, "C-{c}", .{@as(u8, 'a') + b - 1}) catch "?";
+    }
+    if (b < 0x7f) {
+        buf[0] = b;
+        return buf[0..1];
+    }
+    return "?";
+}
+
+fn actionLabel(act: BindAction, buf: []u8) []const u8 {
+    const tag = switch (act) {
+        .action => |a| @tagName(a),
+        else => @tagName(act),
+    };
+    var n: usize = 0;
+    for (tag) |ch| {
+        if (n >= buf.len) break;
+        buf[n] = if (ch == '_') '-' else ch;
+        n += 1;
+    }
+    return buf[0..n];
+}
+
+/// Print every binding from the evaluated config: `<table> <key> <action>`.
+fn listBinds(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, out: std.Io.File) u8 {
+    const cfg = read(alloc, io, env);
+    const tables = .{
+        .{ "prefix", bindTableConst(&cfg, .prefix) },
+        .{ "root", bindTableConst(&cfg, .root) },
+        .{ "copy-mode", bindTableConst(&cfg, .copy_mode) },
+    };
+    inline for (tables) |t| {
+        for (t[1], 0..) |maybe, b| {
+            const act = maybe orelse continue;
+            var kb: [8]u8 = undefined;
+            var ab: [40]u8 = undefined;
+            var lb: [96]u8 = undefined;
+            const line = std.fmt.bufPrint(&lb, "{s} {s} {s}\n", .{ t[0], keyLabel(@intCast(b), &kb), actionLabel(act, &ab) }) catch continue;
+            out.writeStreamingAll(io, line) catch return 1;
+        }
+    }
+    return 0;
+}
+
 fn runCommandTo(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, args: []const []const u8, out: std.Io.File) !u8 {
     if (args.len == 0) return usageErr("");
     const verb = args[0];
     if (std.mem.eql(u8, verb, "set")) {
-        if (args.len != 3) return usageErr("set <key> <value>");
-        return editKey(alloc, io, env, args[1], args[2]);
+        var rest = args[1..];
+        // tmux-style scope flags: -g/-w/-p/-s are accepted and ignored; -u means unset.
+        while (rest.len > 1 and rest[0].len > 1 and rest[0][0] == '-') {
+            if (std.mem.eql(u8, rest[0], "-u")) {
+                if (rest.len != 2) return usageErr("set -u <key>");
+                return editKey(alloc, io, env, rest[1], null);
+            }
+            if (!std.mem.eql(u8, rest[0], "-g") and !std.mem.eql(u8, rest[0], "-w") and !std.mem.eql(u8, rest[0], "-p") and !std.mem.eql(u8, rest[0], "-s")) break;
+            rest = rest[1..];
+        }
+        if (rest.len != 2) return usageErr("set [-g|-w] <key> <value>");
+        return editKey(alloc, io, env, rest[0], rest[1]);
     }
     if (std.mem.eql(u8, verb, "unset")) {
-        if (args.len != 2) return usageErr("unset <key>");
-        return editKey(alloc, io, env, args[1], null);
+        var rest = args[1..];
+        while (rest.len > 0 and (std.mem.eql(u8, rest[0], "-g") or std.mem.eql(u8, rest[0], "-w") or std.mem.eql(u8, rest[0], "-p") or std.mem.eql(u8, rest[0], "-s"))) rest = rest[1..];
+        if (rest.len != 1) return usageErr("unset [-g|-w] <key>");
+        return editKey(alloc, io, env, rest[0], null);
     }
     if (std.mem.eql(u8, verb, "get")) {
         if (args.len != 2) return usageErr("get <key>");
@@ -1087,22 +1148,33 @@ fn runCommandTo(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.En
         return 0;
     }
     if (std.mem.eql(u8, verb, "bind")) {
-        if (args.len != 3) return usageErr("bind <key> <action>");
-        if (args[1].len != 1) {
+        var rest = args[1..];
+        var prefix: []const u8 = "bind_";
+        if (rest.len > 0 and std.mem.eql(u8, rest[0], "-n")) { prefix = "bindn_"; rest = rest[1..]; } // root (no-prefix) bind
+        if (rest.len == 0) return listBinds(alloc, io, env, out); // no action: list current bindings
+        if (rest.len != 2) return usageErr("bind [-n] <key> <action>");
+        if (rest[0].len != 1) {
             std.debug.print("climux: config: bind expects a single key\n", .{});
             return 1;
         }
-        const key = [_]u8{ 'b', 'i', 'n', 'd', '_', args[1][0] };
-        return editKey(alloc, io, env, &key, args[2]);
+        var keybuf: [7]u8 = undefined;
+        @memcpy(keybuf[0..prefix.len], prefix);
+        keybuf[prefix.len] = rest[0][0];
+        return editKey(alloc, io, env, keybuf[0 .. prefix.len + 1], rest[1]);
     }
     if (std.mem.eql(u8, verb, "unbind")) {
-        if (args.len != 2) return usageErr("unbind <key>");
-        if (args[1].len != 1) {
+        var rest = args[1..];
+        var prefix: []const u8 = "bind_";
+        if (rest.len > 0 and std.mem.eql(u8, rest[0], "-n")) { prefix = "bindn_"; rest = rest[1..]; }
+        if (rest.len != 1) return usageErr("unbind [-n] <key>");
+        if (rest[0].len != 1) {
             std.debug.print("climux: config: unbind expects a single key\n", .{});
             return 1;
         }
-        const key = [_]u8{ 'b', 'i', 'n', 'd', '_', args[1][0] };
-        return editKey(alloc, io, env, &key, null);
+        var keybuf: [7]u8 = undefined;
+        @memcpy(keybuf[0..prefix.len], prefix);
+        keybuf[prefix.len] = rest[0][0];
+        return editKey(alloc, io, env, keybuf[0 .. prefix.len + 1], null);
     }
 
     std.debug.print("climux: config: unknown command '{s}'\n", .{verb});
@@ -1357,6 +1429,15 @@ test "runCommand: set/unset edit settings; get/list reflect values" {
     const twice = try tmp.dir.readFileAlloc(io, "settings", a, .limited(1 << 20));
     try std.testing.expectEqualStrings("prefix=C-c\n", twice);
 
+    // tmux-style flags: -g/-w accepted and ignored, -u unsets.
+    try std.testing.expectEqual(@as(u8, 0), try runCommand(a, io, &env, &.{ "set", "-g", "prefix", "C-d" }));
+    const with_g = try tmp.dir.readFileAlloc(io, "settings", a, .limited(1 << 20));
+    try std.testing.expectEqualStrings("prefix=C-d\n", with_g);
+    try std.testing.expectEqual(@as(u8, 0), try runCommand(a, io, &env, &.{ "set", "-u", "prefix" }));
+    const with_u = try tmp.dir.readFileAlloc(io, "settings", a, .limited(1 << 20));
+    try std.testing.expectEqualStrings("", with_u);
+    try std.testing.expectEqual(@as(u8, 0), try runCommand(a, io, &env, &.{ "set", "prefix", "C-c" }));
+
     const got = try captureRun(a, io, &env, &tmp, &.{ "get", "prefix" });
     try std.testing.expectEqualStrings("C-c\n", got);
     const listed = try captureRun(a, io, &env, &tmp, &.{ "list" });
@@ -1366,6 +1447,16 @@ test "runCommand: set/unset edit settings; get/list reflect values" {
     try std.testing.expectEqual(@as(u8, 0), try runCommand(a, io, &env, &.{ "unset", "prefix" }));
     const unset = try tmp.dir.readFileAlloc(io, "settings", a, .limited(1 << 20));
     try std.testing.expectEqualStrings("", unset);
+
+    // bind -n writes the root (no-prefix) table.
+    try std.testing.expectEqual(@as(u8, 0), try runCommand(a, io, &env, &.{ "bind", "-n", "x", "kill-pane" }));
+    const bound = try tmp.dir.readFileAlloc(io, "settings", a, .limited(1 << 20));
+    try std.testing.expectEqualStrings("bindn_x=kill-pane\n", bound);
+    const listed_binds = try captureRun(a, io, &env, &tmp, &.{"bind"});
+    try std.testing.expect(std.mem.indexOf(u8, listed_binds, "root x kill-pane\n") != null);
+    try std.testing.expectEqual(@as(u8, 0), try runCommand(a, io, &env, &.{ "unbind", "-n", "x" }));
+    const rebound = try tmp.dir.readFileAlloc(io, "settings", a, .limited(1 << 20));
+    try std.testing.expectEqualStrings("", rebound);
 
     try env.put("CLIMUX_CONFIG", try std.fmt.allocPrint(a, "{s}/absent", .{pbuf[0..plen]}));
     try std.testing.expectEqual(@as(u8, 0), try runCommand(a, io, &env, &.{ "unset", "shell" }));

@@ -9,6 +9,7 @@ const vt = @import("vt.zig");
 const pty = @import("pty.zig");
 const state_mod = @import("state.zig");
 
+
 const c = std.c;
 const Tag = protocol.Tag;
 
@@ -328,6 +329,65 @@ fn isWordCell(cell: vt.Cell) bool {
 }
 
 /// Word (non-space run) around `pos`, clamped to its line.
+/// Matching bracket for `%`: from the bracket at (or after) the cursor,
+/// scanning forward for openers and backward for closers.
+fn bracketMatch(g: *vt.Grid, start: Pos) ?Pos {
+    const total = totalLines(g);
+    if (total == 0 or g.cols == 0) return null;
+    var col: usize = 0;
+    var ch: u21 = 0;
+    while (col + start.col < g.cols) : (col += 1) {
+        const cp = absCell(g, start.line, start.col + col).cp;
+        if (cp != 0) { ch = cp; break; }
+    }
+    var open: u21 = undefined;
+    var close: u21 = undefined;
+    var forward = true;
+    switch (ch) {
+        '(', '[', '{' => {
+            open = ch;
+            close = switch (ch) { '(' => ')', '[' => ']', else => '}' };
+        },
+        ')', ']', '}' => {
+            close = ch;
+            open = switch (ch) { ')' => '(', ']' => '[', else => '{' };
+            forward = false;
+        },
+        else => return null,
+    }
+    if (!forward) {
+        const t = open;
+        open = close;
+        close = t;
+    }
+    var depth: i32 = 1;
+    var line = start.line;
+    var c2 = start.col + col;
+    while (true) {
+        if (forward) {
+            c2 += 1;
+            if (c2 >= g.cols) {
+                c2 = 0;
+                line += 1;
+                if (line >= total) return null;
+            }
+        } else {
+            if (c2 == 0) {
+                if (line == 0) return null;
+                line -= 1;
+                c2 = g.cols;
+            }
+            c2 -= 1;
+        }
+        const cp = absCell(g, line, c2).cp;
+        if (cp == open) depth += 1;
+        if (cp == close) {
+            depth -= 1;
+            if (depth == 0) return .{ .line = line, .col = c2 };
+        }
+    }
+}
+
 fn wordBounds(g: *vt.Grid, off: usize, pos: Pos) struct { start: Pos, end: Pos } {
     const hlen: usize = if (g.history) |h| h.len else 0;
     const top_id: usize = hlen - @min(off, hlen);
@@ -338,6 +398,23 @@ fn wordBounds(g: *vt.Grid, off: usize, pos: Pos) struct { start: Pos, end: Pos }
     var x1 = pos.col;
     while (x1 + 1 < g.cols and isWordCell(g.viewCell(x1 + 1, y, off))) x1 += 1;
     return .{ .start = .{ .line = pos.line, .col = x0 }, .end = .{ .line = pos.line, .col = x1 } };
+}
+
+/// Word under the cursor as UTF-8 (owned by `alloc`), for copy-mode `*`/`#`.
+fn wordQueryAt(g: *vt.Grid, off: usize, pos: Pos, alloc: std.mem.Allocator) ?[]u8 {
+    const hlen: usize = if (g.history) |h| h.len else 0;
+    const top_id: usize = hlen - @min(off, hlen);
+    const y = pos.line -| top_id;
+    if (!isWordCell(g.viewCell(pos.col, y, off))) return null;
+    const wb = wordBounds(g, off, pos);
+    var q = std.ArrayList(u8).empty;
+    errdefer q.deinit(alloc);
+    var x = wb.start.col;
+    while (x <= wb.end.col) : (x += 1) {
+        const cell = absCell(g, wb.start.line, x);
+        if (cell.cp != 0) appendUtf8(&q, alloc, cell.cp) catch {};
+    }
+    return q.toOwnedSlice(alloc) catch null;
 }
 
 fn appendUtf8(out: *std.ArrayList(u8), alloc: std.mem.Allocator, cp: u21) !void {
@@ -401,6 +478,7 @@ pub const Server = struct {
     next_pane: u32 = 1,
     served: bool = false,
     shell: []const u8,
+    version: []const u8 = "dev", // build version, shown by `server info`
     base_index: u16 = 1,
     extra_env: []const pty.EnvEntry = &.{},
     exit: bool = false,
@@ -1227,6 +1305,25 @@ pub const Server = struct {
                 cp.wordwise = false;
                 s.yankCopy(sess);
             },
+            .copy_search_word, .copy_search_word_back => {
+                const cp = if (sess.copy) |*cp| cp else return;
+                const pane = s.findPane(cp.pane) orelse { sess.copy = null; return; };
+                const q = wordQueryAt(pane.grid, cp.offset, cp.cursor, s.alloc) orelse return;
+                defer s.alloc.free(q);
+                if (sess.last_search) |b| s.alloc.free(b);
+                sess.last_search = s.alloc.dupe(u8, q) catch null;
+                const back = act == .copy_search_word_back;
+                sess.last_search_dir = if (back) 1 else 0;
+                _ = s.applySearch(sess, q, !back);
+            },
+            .copy_match_bracket => {
+                const cp = if (sess.copy) |*cp| cp else return;
+                const pane = s.findPane(cp.pane) orelse { sess.copy = null; return; };
+                if (bracketMatch(pane.grid, cp.cursor)) |p| {
+                    cp.cursor = p;
+                    cp.want_col = p.col;
+                }
+            },
             .copy_line_start, .copy_line_first_nonblank, .copy_line_end, .copy_word_next, .copy_word_prev, .copy_word_end, .copy_top, .copy_middle, .copy_bottom => {
                 const cp = if (sess.copy) |*cp| cp else return;
                 const pane = s.findPane(cp.pane) orelse { sess.copy = null; return; };
@@ -1691,6 +1788,14 @@ pub const Server = struct {
             defer out.deinit(s.alloc);
             try encodeMouse(&out, s.alloc, g, .{ .kind = ev.kind, .button = ev.button, .mods = ev.mods, .x = @intCast(vp.col), .y = @intCast(vp.row) });
             if (out.items.len > 0) pty.writeAllRaw(pane.fd, out.items) catch {};
+            return;
+        }
+        // Alternate scroll: the app asked for wheel-as-arrows on the alt screen.
+        if (!shift and g.alt and g.alt_scroll and !pane.dead and pane.fd >= 0 and
+            (ev.kind == protocol.MouseKind.wheel_up or ev.kind == protocol.MouseKind.wheel_down))
+        {
+            const seq: []const u8 = if (ev.kind == protocol.MouseKind.wheel_up) "\x1b[A" else "\x1b[B";
+            pty.writeAllRaw(pane.fd, seq) catch {};
             return;
         }
         if (ev.kind == protocol.MouseKind.release) {
@@ -2451,6 +2556,14 @@ pub const Server = struct {
                         s.sendText(cl.fd, .result, "ok");
                         cl.close_after = true;
                     },
+                    .server_info => {
+                        var wins: usize = 0;
+                        for (s.sessions.items) |sess| wins += sess.windows.items.len;
+                        var tmp: [256]u8 = undefined;
+                        const msg = std.fmt.bufPrint(&tmp, "climux {s}\npid: {d}\nsessions: {d}\nwindows: {d}\npanes: {d}\n", .{ s.version, pty.myPid(), s.sessions.items.len, wins, s.panes.items.len }) catch "";
+                        s.sendText(cl.fd, .result, msg);
+                        cl.close_after = true;
+                    },
                     .none => {
                         s.sendText(cl.fd, .err, "no command");
                         cl.close_after = true;
@@ -2814,6 +2927,7 @@ pub const Server = struct {
     }
 
     fn paneCwd(s: *Server, pane: *Pane) []const u8 {
+        if (pane.grid.cwd.len > 0) return pane.grid.cwd; // shell-reported, always fresh
         const now = time(null);
         if (pane.cwd_cache_ts != 0 and now - pane.cwd_cache_ts < 2) return pane.cwd_cache;
         if (pty.readCwd(s.alloc, pane.pid)) |cwd| {
@@ -3161,7 +3275,14 @@ pub const Server = struct {
                         const win = p.window;
                         const is_active_win = (sess.windows.items.len > 0 and sess.windows.items[@min(sess.active_win, sess.windows.items.len - 1)] == win);
                         if (!is_active_win and win.monitor_activity) win.activity = true;
-                        if (!is_active_win and win.monitor_bell and std.mem.indexOfScalar(u8, data, 0x07) != null) win.bell = true;
+                        if (std.mem.indexOfScalar(u8, data, 0x07) != null) {
+                            const active_pane = s.activePane(sess);
+                            if (!is_active_win) {
+                                if (win.monitor_bell) win.bell = true;
+                            } else if (active_pane == p) {
+                                for (s.clients.items) |cl| if (attachedTo(cl, sess)) s.sendFrame(cl.fd, .bell, "");
+                            }
+                        }
                         win.last_output = time(null);
                         s.resp_scratch.clearRetainingCapacity();
                         const total_before: u64 = if (p.grid.history) |h| h.total else 0;
@@ -4733,6 +4854,68 @@ test "integration: unknown action byte is rejected, not a panic" {
     defer alloc.free(err.payload);
 }
 
+test "integration: active pane bell reaches the client" {
+    const alloc = std.testing.allocator;
+    var path_buf: [128]u8 = undefined;
+    const path = std.fmt.bufPrint(&path_buf, "/tmp/climux-it-bell-{d}.sock", .{pty.myPid()}) catch unreachable;
+    const pid = try spawnTestServer(path);
+    defer killServerChild(pid);
+    const fd = try connectRetry(path);
+    defer pty.closeFd(fd);
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(alloc);
+    try sendHello(alloc, fd, "bell", 80, 24);
+    const snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    freeSnapshot(alloc, snap);
+    try sendTag(alloc, fd, .input, "printf '\\a'\n");
+    const bell = (try waitFrameTag(alloc, fd, &buf, .bell, 40)) orelse return error.BellTimeout;
+    alloc.free(bell.payload);
+}
+
+test "integration: alternate scroll forwards wheel as arrows" {
+    const alloc = std.testing.allocator;
+    var path_buf: [128]u8 = undefined;
+    const path = std.fmt.bufPrint(&path_buf, "/tmp/climux-it-altscroll-{d}.sock", .{pty.myPid()}) catch unreachable;
+    const pid = try spawnTestServer(path);
+    defer killServerChild(pid);
+    const fd = try connectRetry(path);
+    defer pty.closeFd(fd);
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(alloc);
+    try sendHello(alloc, fd, "altscroll", 80, 24);
+    const snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    freeSnapshot(alloc, snap);
+    try sendTag(alloc, fd, .input, "printf '\\033[?1049h\\033[?1007h'; echo ALTREADY\n");
+    try expectPaneOutput(alloc, fd, &buf, "ALTREADY");
+    try sendTag(alloc, fd, .input, "cat -v\n");
+    drainFrames(alloc, fd, &buf);
+    try sendMouse(alloc, fd, .{ .kind = protocol.MouseKind.wheel_up, .button = 3, .mods = 0, .x = 1, .y = 1 });
+    try expectPaneOutput(alloc, fd, &buf, "^[[A");
+}
+
+test "integration: server info reports version and counts" {
+    const alloc = std.testing.allocator;
+    var path_buf: [128]u8 = undefined;
+    const path = std.fmt.bufPrint(&path_buf, "/tmp/climux-it-info-{d}.sock", .{pty.myPid()}) catch unreachable;
+    const pid = try spawnTestServer(path);
+    defer killServerChild(pid);
+    const fd = try connectRetry(path);
+    defer pty.closeFd(fd);
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(alloc);
+    try sendHello(alloc, fd, "info", 80, 24);
+    const snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    freeSnapshot(alloc, snap);
+    const payload = try protocol.helloPayload(alloc, .{ .mode = .command, .cmd = .server_info, .cols = 0, .rows = 0, .name = "" });
+    defer alloc.free(payload);
+    try sendTag(alloc, fd, .hello, payload);
+    const res = (try waitFrameTag(alloc, fd, &buf, .result, 40)) orelse return error.ResultTimeout;
+    defer alloc.free(res.payload);
+    try std.testing.expect(std.mem.indexOf(u8, res.payload, "climux ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, res.payload, "sessions: 1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, res.payload, "panes: 1") != null);
+}
+
 test "integration: wheel does not enter copy mode on alt screen" {
     const alloc = std.testing.allocator;
     var path_buf: [128]u8 = undefined;
@@ -4950,6 +5133,34 @@ test "searchPane wraps forward and backward" {
     const rev = searchPane(g, "needle", .{ .line = 0, .col = 0 }, false).?;
     try std.testing.expectEqual(@as(usize, 1), rev.line);
     try std.testing.expectEqual(@as(usize, 0), rev.col);
+}
+
+test "wordQueryAt extracts the word under the cursor" {
+    const a = std.testing.allocator;
+    const g = try vt.Grid.init(a, 20, 2);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("foo bar_baz", &resp);
+    const q = wordQueryAt(g, 0, .{ .line = 0, .col = 5 }, a).?;
+    defer a.free(q);
+    try std.testing.expectEqualStrings("bar_baz", q);
+    try std.testing.expect(wordQueryAt(g, 0, .{ .line = 0, .col = 3 }, a) == null); // space
+}
+
+test "bracketMatch finds the matching bracket" {
+    const a = std.testing.allocator;
+    const g = try vt.Grid.init(a, 20, 3);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("a (b [c] d) e\r\n{f\r\ng}", &resp);
+    // "a (b [c] d) e"
+    try std.testing.expectEqual(Pos{ .line = 0, .col = 10 }, bracketMatch(g, .{ .line = 0, .col = 2 }).?); // ( -> )
+    try std.testing.expectEqual(Pos{ .line = 0, .col = 7 }, bracketMatch(g, .{ .line = 0, .col = 5 }).?); // [ -> ]
+    try std.testing.expectEqual(Pos{ .line = 0, .col = 2 }, bracketMatch(g, .{ .line = 0, .col = 10 }).?); // ) -> (
+    try std.testing.expectEqual(Pos{ .line = 2, .col = 1 }, bracketMatch(g, .{ .line = 1, .col = 0 }).?); // { -> } across lines
+    try std.testing.expect(bracketMatch(g, .{ .line = 0, .col = 0 }) == null); // no bracket
 }
 
 test "searchPane single match wraps to itself" {
