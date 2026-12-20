@@ -171,8 +171,10 @@ fn resizeAtInner(node: *Node, rect: Rect, x: u16, y: u16, loose: bool) bool {
                     // Prefer a deeper split that also contains the point.
                     if (x < border_x) {
                         if (resizeAtInner(s.left, .{ .x = rect.x, .y = rect.y, .w = lw, .h = rect.h }, x, y, true)) return true;
+                        if (s.left.kind != .leaf) return false;
                     } else if (x > border_x) {
                         if (resizeAtInner(s.right, .{ .x = rect.x + lw + 1, .y = rect.y, .w = rect.w - lw - 1, .h = rect.h }, x, y, true)) return true;
+                        if (s.right.kind != .leaf) return false;
                     }
                     return setSplitRatio(node, rect.w - 1, if (x > rect.x) @min(x - rect.x, rect.w - 1) else 1);
                 }
@@ -190,8 +192,10 @@ fn resizeAtInner(node: *Node, rect: Rect, x: u16, y: u16, loose: bool) bool {
                 if (loose and in_x and y >= rect.y and y < rect.y + rect.h) {
                     if (y < border_y) {
                         if (resizeAtInner(s.left, .{ .x = rect.x, .y = rect.y, .w = rect.w, .h = lh }, x, y, true)) return true;
+                        if (s.left.kind != .leaf) return false;
                     } else if (y > border_y) {
                         if (resizeAtInner(s.right, .{ .x = rect.x, .y = rect.y + lh + 1, .w = rect.w, .h = rect.h - lh - 1 }, x, y, true)) return true;
+                        if (s.right.kind != .leaf) return false;
                     }
                     return setSplitRatio(node, rect.h - 1, if (y > rect.y) @min(y - rect.y, rect.h - 1) else 1);
                 }
@@ -463,6 +467,21 @@ test "resizeAtLoose clamps to min pane size" {
         try std.testing.expect(p.rect.w >= 1);
         try std.testing.expect(p.rect.h >= 1);
     }
+}
+
+test "resizeAtLoose does not steal nested border" {
+    const a = std.testing.allocator;
+    // 3 columns: A | B | C. Drag inner (B|C) border past min; root must not move.
+    const root = try Node.leaf(a, 1);
+    defer freeTree(a, root);
+    _ = try splitLeaf(root, 1, true, 2, false, a);
+    _ = try splitLeaf(root, 2, true, 3, false, a);
+    const rect = Rect{ .x = 0, .y = 0, .w = 30, .h = 5 };
+    var i: usize = 0;
+    while (i < 40) : (i += 1) _ = resizeAtLoose(root, rect, 16, 2);
+    const root_ratio = root.kind.split.ratio;
+    _ = resizeAtLoose(root, rect, 15, 2);
+    try std.testing.expectEqual(root_ratio, root.kind.split.ratio);
 }
 
 test "compute ratio 900 on 1000-wide rect does not overflow" {

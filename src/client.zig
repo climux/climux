@@ -1536,6 +1536,7 @@ const Client = struct {
     win_names: std.ArrayList([]u8) = .empty,
     win_flags: std.ArrayList(u8) = .empty,
     prefix: bool = false,
+    prefix_repeat: bool = false,
     prefix_byte: u8 = 0x01,
     prefix_seq: u8 = 0, // 0 none,1 esc,2 csi,3 ss3
     prefix_param: u8 = 0,
@@ -2491,9 +2492,11 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
             .{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 },
             .{ .fd = pipefds[0], .events = std.posix.POLL.IN, .revents = 0 },
         };
-        const timeout_ms: i32 = if (cl.status_interval == 0) -1 else @as(i32, @min(cl.status_interval, @as(u16, 3600))) * 1000;
+        var timeout_ms: i32 = if (cl.status_interval == 0) -1 else @as(i32, @min(cl.status_interval, @as(u16, 3600))) * 1000;
+        if (cl.prefix and cl.prefix_repeat) timeout_ms = if (timeout_ms < 0) 500 else @min(timeout_ms, 500);
         const prc = std.posix.poll(&pfds, timeout_ms) catch continue;
         if (prc == 0) {
+            if (cl.prefix and cl.prefix_repeat) { cl.prefix = false; cl.prefix_repeat = false; }
             if (cl.got_snapshot) cl.drawAll() catch {};
             continue;
         }
@@ -3122,8 +3125,11 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                                     'D' => if (shift) .resize_left else .focus_left,
                                     else => null,
                                 };
-                                if (act) |a| try actions.append(alloc, @intFromEnum(a));
-                            } else { cl.prefix_seq = 0; cl.prefix_param = 0; }
+                                if (act) |a| {
+                                    try actions.append(alloc, @intFromEnum(a));
+                                    if (shift) { cl.prefix_repeat = true; } else { cl.prefix = false; cl.prefix_repeat = false; cl.drawAll() catch {}; }
+                                } else { cl.prefix = false; cl.prefix_repeat = false; cl.drawAll() catch {}; }
+                            } else { cl.prefix_seq = 0; cl.prefix_param = 0; cl.prefix = false; cl.prefix_repeat = false; cl.drawAll() catch {}; }
                         },
                         3 => { // SS3
                             cl.prefix_seq = 0; cl.prefix_param = 0;
@@ -3135,6 +3141,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                                 else => null,
                             };
                             if (act) |a| try actions.append(alloc, @intFromEnum(a));
+                            cl.prefix = false; cl.prefix_repeat = false; cl.drawAll() catch {};
                         },
                         else => { cl.prefix_seq = 0; cl.prefix_param = 0; },
                     }
@@ -3142,7 +3149,9 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                 }
                 if (cl.prefix) {
                     cl.prefix = false;
+                    cl.prefix_repeat = false;
                     cl.drawAll() catch {};
+                    var keep_prefix = false;
                     if (byte == 0x0c) { // Ctrl-L refresh
                         cl.drawAll() catch {};
                         continue;
@@ -3182,10 +3191,14 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                                     cl.copy_mode = true;
                                     cl.copy_input = .{};
                                 }
+                                keep_prefix = switch (act) {
+                                    .resize_left, .resize_down, .resize_up, .resize_right => true,
+                                    else => false,
+                                };
                             },
                         }
                     } else switch (byte) {
-                        0x1b => { cl.prefix_seq = 1; },
+                        0x1b => { cl.prefix_seq = 1; cl.prefix = true; cl.prefix_repeat = false; cl.drawAll() catch {}; },
                         'd' => {
                             if (fwd.items.len > 0) try sendFrame(alloc, fd, .input, fwd.items);
                             try sendFrame(alloc, fd, .detach, "");
@@ -3198,10 +3211,10 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                         'j' => try actions.append(alloc, @intFromEnum(protocol.Action.focus_down)),
                         'k' => try actions.append(alloc, @intFromEnum(protocol.Action.focus_up)),
                         'l' => try actions.append(alloc, @intFromEnum(protocol.Action.focus_right)),
-                        'H' => try actions.append(alloc, @intFromEnum(protocol.Action.resize_left)),
-                        'J' => try actions.append(alloc, @intFromEnum(protocol.Action.resize_down)),
-                        'K' => try actions.append(alloc, @intFromEnum(protocol.Action.resize_up)),
-                        'L' => try actions.append(alloc, @intFromEnum(protocol.Action.resize_right)),
+                        'H' => { try actions.append(alloc, @intFromEnum(protocol.Action.resize_left)); keep_prefix = true; },
+                        'J' => { try actions.append(alloc, @intFromEnum(protocol.Action.resize_down)); keep_prefix = true; },
+                        'K' => { try actions.append(alloc, @intFromEnum(protocol.Action.resize_up)); keep_prefix = true; },
+                        'L' => { try actions.append(alloc, @intFromEnum(protocol.Action.resize_right)); keep_prefix = true; },
                         'c' => try actions.append(alloc, @intFromEnum(protocol.Action.new_window)),
                         'n' => try actions.append(alloc, @intFromEnum(protocol.Action.next_window)),
                         '\t' => try actions.append(alloc, @intFromEnum(protocol.Action.next_window)),
@@ -3275,6 +3288,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                         },
                         else => try fwd.append(alloc, byte),
                     }
+                    if (keep_prefix) { cl.prefix = true; cl.prefix_repeat = true; cl.drawAll() catch {}; }
                 } else if (cl.root_binds[byte]) |ba| {
                     switch (ba) {
                         .detach => {
@@ -3316,6 +3330,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
             }
             if (cl.prefix_seq == 1) { // lone ESC after prefix: forward it
                 cl.prefix_seq = 0;
+                cl.prefix = false; cl.prefix_repeat = false;
                 try fwd.append(alloc, 0x1b);
             }
             if (fwd.items.len > 0) sendFrame(alloc, fd, .input, fwd.items) catch {};
