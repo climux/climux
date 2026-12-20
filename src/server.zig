@@ -875,6 +875,7 @@ pub const Server = struct {
                     .cursor_style = g.cursor_style,
                     .cursor_blink = g.cursor_blink,
                     .palette = g.palette,
+                    .kitty_flags = g.kitty_kbd_flags,
                     .dead = pane.dead,
                 });
             }

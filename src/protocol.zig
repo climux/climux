@@ -293,6 +293,7 @@ pub const PaneSnap = struct {
     cursor_style: u8 = 0, // DECSCUSR
     cursor_blink: bool = true, // ?12
     palette: [256]u32 = [_]u32{0} ** 256, // OSC 4 overrides (0 = terminal default)
+    kitty_flags: u16 = 0, // kitty keyboard protocol flags the app asked for
     dead: bool = false,
 };
 
@@ -394,6 +395,7 @@ pub fn snapshotPayloadInto(alloc: std.mem.Allocator, b: *std.ArrayList(u8), s: S
             try b.append(alloc, @intCast(pi));
             try w32(b, alloc, pc);
         }
+        try w16(b, alloc, p.kitty_flags);
     }
     const cwd = s.cwd[0..@min(s.cwd.len, std.math.maxInt(u16))];
     try w16(b, alloc, @intCast(cwd.len)); try b.appendSlice(alloc, cwd);
@@ -521,6 +523,7 @@ pub fn parseSnapshot(alloc: std.mem.Allocator, p: []const u8) !Snapshot {
                 panes[i].palette[pi] = pv;
             }
         }
+        if (r.i + 2 <= r.p.len) panes[i].kitty_flags = try r.rd16();
     }
     var cwd: []const u8 = "";
     if (r.i + 2 <= r.p.len) {

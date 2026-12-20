@@ -283,6 +283,7 @@ const PaneState = struct {
     cursor_style: u8 = 0, // DECSCUSR
     cursor_blink: bool = true, // ?12
     palette: [256]u32 = [_]u32{0} ** 256, // OSC 4 overrides (0 = terminal default)
+    kitty_flags: u16 = 0, // kitty keyboard protocol flags
     dead: bool = false,
 };
 
@@ -374,6 +375,26 @@ fn resolvePalette(pal: *const [256]u32, col: u32) u32 {
     if (col == vt.default_color or vt.isRgb(col)) return col;
     const o = pal[col & 0xff];
     return if (o != 0) o else col;
+}
+
+/// Encode a key for the kitty keyboard protocol when the app enabled
+/// "disambiguate escape codes" (flag 1). True when `b` was encoded.
+fn kittyKey(out: *std.ArrayList(u8), alloc: std.mem.Allocator, flags: u16, b: u8, next: ?u8) bool {
+    if (flags & 1 == 0) return false;
+    var tmp: [16]u8 = undefined;
+    if (b == 0x1b) { // Alt+key, but never the start of a function-key sequence
+        const n = next orelse return false;
+        if (n == '[' or n == 'O' or n == 0x1b) return false;
+        const s = std.fmt.bufPrint(&tmp, "\x1b[{d};3u", .{n}) catch return false;
+        out.appendSlice(alloc, s) catch return false;
+        return true;
+    }
+    if (b >= 0x01 and b <= 0x1a and b != '\t' and b != '\r' and b != '\n' and b != 0x08) { // Ctrl+letter
+        const s = std.fmt.bufPrint(&tmp, "\x1b[{d};5u", .{@as(u16, b) + 96}) catch return false;
+        out.appendSlice(alloc, s) catch return false;
+        return true;
+    }
+    return false;
 }
 
 /// DECSCUSR cursor shape adjusted by ?12 (0 = terminal default).
@@ -927,6 +948,22 @@ test "count prefix accumulates for copy motions" {
     try std.testing.expectEqual(@as(u32, 999), ci.takeCount()); // capped
     try std.testing.expect(countRepeatable(.copy_down));
     try std.testing.expect(!countRepeatable(.copy_yank));
+}
+
+test "kittyKey encodes Ctrl and Alt keys only when enabled" {
+    const a = std.testing.allocator;
+    var out = std.ArrayList(u8).empty;
+    defer out.deinit(a);
+    try std.testing.expect(!kittyKey(&out, a, 0, 0x01, null)); // flag off
+    try std.testing.expect(kittyKey(&out, a, 1, 0x01, null)); // Ctrl-a
+    try std.testing.expectEqualStrings("\x1b[97;5u", out.items);
+    out.clearRetainingCapacity();
+    try std.testing.expect(kittyKey(&out, a, 1, 0x1b, 'x')); // Alt-x
+    try std.testing.expectEqualStrings("\x1b[120;3u", out.items);
+    out.clearRetainingCapacity();
+    try std.testing.expect(!kittyKey(&out, a, 1, 0x1b, '[')); // arrow sequence stays raw
+    try std.testing.expect(!kittyKey(&out, a, 1, '\r', null)); // Enter stays raw
+    try std.testing.expect(!kittyKey(&out, a, 1, 'a', null)); // plain key stays raw
 }
 
 test "resolvePalette maps overridden indexes only" {
@@ -3204,7 +3241,7 @@ fn statusPad(avail: usize, label_len: usize, show: usize) usize {
             if (reused) |rp| { if (rp.title.len > 0) self.alloc.free(rp.title); }
             const tdup = try self.alloc.dupe(u8, sp.title);
             errdefer self.alloc.free(tdup);
-            try self.panes.append(self.alloc, .{ .id = sp.id, .x = sp.x, .y = sp.y, .w = sp.w, .h = sp.h, .active = sp.active, .grid = g, .copy_offset = sp.copy_offset, .copy_view = sp.copy_view, .mouse_mode = sp.mouse_mode, .bracketed_paste = sp.bracketed_paste, .title = tdup, .border_style = sp.border_style, .reverse_video = sp.reverse_video, .cursor_style = sp.cursor_style, .cursor_blink = sp.cursor_blink, .palette = sp.palette, .dead = sp.dead });
+            try self.panes.append(self.alloc, .{ .id = sp.id, .x = sp.x, .y = sp.y, .w = sp.w, .h = sp.h, .active = sp.active, .grid = g, .copy_offset = sp.copy_offset, .copy_view = sp.copy_view, .mouse_mode = sp.mouse_mode, .bracketed_paste = sp.bracketed_paste, .title = tdup, .border_style = sp.border_style, .reverse_video = sp.reverse_video, .cursor_style = sp.cursor_style, .cursor_blink = sp.cursor_blink, .palette = sp.palette, .kitty_flags = sp.kitty_flags, .dead = sp.dead });
         }
         for (old_panes.items) |p| { if (p.title.len > 0) self.alloc.free(p.title); p.grid.deinit(); }
         old_panes.deinit(self.alloc);
@@ -4475,7 +4512,10 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                     cl.prefix = true;
                     cl.drawAll() catch {};
                 } else {
-                    try fwd.append(alloc, byte);
+                    const kflags = if (cl.activePane()) |ap| ap.kitty_flags else 0;
+                    if (kittyKey(&fwd, alloc, kflags, byte, if (ki + 1 < kept) keptbuf[ki + 1] else null)) {
+                        if (byte == 0x1b and ki + 1 < kept) ki += 1; // Alt+key consumed both bytes
+                    } else try fwd.append(alloc, byte);
                 }
             }
             if (cl.menu != null) {
