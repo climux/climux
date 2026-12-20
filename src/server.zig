@@ -106,6 +106,7 @@ const Session = struct {
     border_style: u8 = 1,
     last_search: ?[]u8 = null,
     last_search_dir: u8 = 0,
+    last_search_case: bool = false,
 };
 const Client = struct {
     fd: i32,
@@ -137,30 +138,31 @@ fn lowerCp(cp: u21) u21 {
     return if (cp >= 'A' and cp <= 'Z') cp + 32 else cp;
 }
 
-fn matchAt(g: *vt.Grid, abs_line: usize, col: usize, q: []const u21) bool {
+fn matchAt(g: *vt.Grid, abs_line: usize, col: usize, q: []const u21, case_sensitive: bool) bool {
     if (q.len == 0 or col + q.len > g.cols) return false;
     for (q, 0..) |qc, j| {
         const cell = absCell(g, abs_line, col + j);
-        const cp = lowerCp(if (cell.cp == 0) ' ' else cell.cp);
+        const raw: u21 = if (cell.cp == 0) ' ' else cell.cp;
+        const cp = if (case_sensitive) raw else lowerCp(raw);
         if (cp != qc) return false;
     }
     return true;
 }
 
-fn decodeQuery(query: []const u8, out: *[256]u21) usize {
+fn decodeQuery(query: []const u8, out: *[256]u21, case_sensitive: bool) usize {
     var qlen: usize = 0;
     var it: std.unicode.Utf8Iterator = .{ .bytes = query, .i = 0 };
     while (it.nextCodepoint()) |cp| {
         if (qlen >= out.len) break;
-        out[qlen] = lowerCp(cp);
+        out[qlen] = if (case_sensitive) cp else lowerCp(cp);
         qlen += 1;
     }
     return qlen;
 }
 
-fn countMatches(g: *vt.Grid, query: []const u8) u16 {
+fn countMatches(g: *vt.Grid, query: []const u8, case_sensitive: bool) u16 {
     var qbuf: [256]u21 = undefined;
-    const qlen = decodeQuery(query, &qbuf);
+    const qlen = decodeQuery(query, &qbuf, case_sensitive);
     if (qlen == 0) return 0;
     const q = qbuf[0..qlen];
     const total = totalLines(g);
@@ -170,7 +172,7 @@ fn countMatches(g: *vt.Grid, query: []const u8) u16 {
     while (line < total) : (line += 1) {
         var col: usize = 0;
         while (col + qlen <= g.cols) : (col += 1) {
-            if (matchAt(g, line, col, q)) {
+            if (matchAt(g, line, col, q, case_sensitive)) {
                 n +|= 1;
                 if (n >= 999) return n;
                 col += qlen; // skip past match (display count only)
@@ -181,9 +183,9 @@ fn countMatches(g: *vt.Grid, query: []const u8) u16 {
     return n;
 }
 
-fn searchPane(g: *vt.Grid, query: []const u8, start: Pos, forward: bool) ?Pos {
+fn searchPane(g: *vt.Grid, query: []const u8, start: Pos, forward: bool, case_sensitive: bool) ?Pos {
     var qbuf: [256]u21 = undefined;
-    const qlen = decodeQuery(query, &qbuf);
+    const qlen = decodeQuery(query, &qbuf, case_sensitive);
     if (qlen == 0) return null;
     const q = qbuf[0..qlen];
     const total = totalLines(g);
@@ -199,7 +201,7 @@ fn searchPane(g: *vt.Grid, query: []const u8, start: Pos, forward: bool) ?Pos {
     while (i < cells) : (i += 1) {
         const idx = if (forward) (start_idx + 1 + i) % cells else (start_idx + cells - 1 - i) % cells;
         const pos = Pos{ .line = idx / width, .col = idx % width };
-        if (matchAt(g, pos.line, pos.col, q)) return pos;
+        if (matchAt(g, pos.line, pos.col, q, case_sensitive)) return pos;
     }
     return null;
 }
@@ -318,6 +320,9 @@ fn baseName(path: []const u8) []const u8 {
     return end;
 }
 
+fn isBigWordCell(cell: vt.Cell) bool {
+    return cell.cp != 0 and cell.cp != ' ' and cell.cp != '\t';
+}
 fn isWordCell(cell: vt.Cell) bool {
     const cp = cell.cp;
     if (cp == 0 or cp <= ' ' or cp == 0x7f) return false;
@@ -847,6 +852,9 @@ pub const Server = struct {
                         break :blk if (cmd.len > 0) cmd else g.title;
                     },
                     .border_style = if (pane.border_style != 0) pane.border_style else sess.border_style,
+                    .reverse_video = g.reverse_video,
+                    .cursor_style = g.cursor_style,
+                    .cursor_blink = g.cursor_blink,
                     .dead = pane.dead,
                 });
             }
@@ -886,9 +894,13 @@ pub const Server = struct {
             if (sess.copy) |cp| {
                 if (s.findPane(cp.pane)) |p| {
                     search_active = true;
-                    search_matches = countMatches(p.grid, q);
+                    search_matches = countMatches(p.grid, q, sess.last_search_case);
                 }
             }
+        }
+        var nclients: u16 = 0;
+        for (s.clients.items) |cl| {
+            if (attachedTo(cl, sess)) nclients += 1;
         }
         try protocol.snapshotPayloadInto(s.alloc, &s.snap_scratch, .{
             .cols = sess.cols, .rows = sess.rows,
@@ -898,6 +910,7 @@ pub const Server = struct {
             .window_flags = wflags.items,
             .search_active = search_active,
             .search_matches = search_matches,
+            .clients = nclients,
         });
         for (s.clients.items) |cl| {
             if (attachedTo(cl, sess)) s.sendFrame(cl.fd, .snapshot, s.snap_scratch.items);
@@ -1044,7 +1057,7 @@ pub const Server = struct {
         s.alloc.destroy(sess);
     }
 
-    fn applySearch(s: *Server, sess: *Session, query: []const u8, forward: bool) bool {
+    fn applySearch(s: *Server, sess: *Session, query: []const u8, forward: bool, case_sensitive: bool) bool {
         const pane = if (sess.copy) |cp| s.findPane(cp.pane) else s.activePane(sess);
         const p = pane orelse return false;
         const g = p.grid;
@@ -1055,7 +1068,7 @@ pub const Server = struct {
         }
         if (sess.copy) |*cp| {
             const start = if (forward) cp.cursor else (cp.anchor orelse cp.cursor);
-            if (searchPane(g, query, start, forward)) |found| {
+            if (searchPane(g, query, start, forward, case_sensitive)) |found| {
                 var qlen: usize = 0;
                 var qwidth: usize = 0;
                 var it2: std.unicode.Utf8Iterator = .{ .bytes = query, .i = 0 };
@@ -1314,8 +1327,10 @@ pub const Server = struct {
                 sess.last_search = s.alloc.dupe(u8, q) catch null;
                 const back = act == .copy_search_word_back;
                 sess.last_search_dir = if (back) 1 else 0;
-                _ = s.applySearch(sess, q, !back);
+                sess.last_search_case = true; // * / # are case-sensitive
+                _ = s.applySearch(sess, q, !back, true);
             },
+            .copy_search_case_toggle => {}, // client-local toggle; never sent
             .copy_match_bracket => {
                 const cp = if (sess.copy) |*cp| cp else return;
                 const pane = s.findPane(cp.pane) orelse { sess.copy = null; return; };
@@ -1324,7 +1339,7 @@ pub const Server = struct {
                     cp.want_col = p.col;
                 }
             },
-            .copy_line_start, .copy_line_first_nonblank, .copy_line_end, .copy_word_next, .copy_word_prev, .copy_word_end, .copy_top, .copy_middle, .copy_bottom => {
+            .copy_line_start, .copy_line_first_nonblank, .copy_line_end, .copy_word_next, .copy_word_prev, .copy_word_end, .copy_big_word_next, .copy_big_word_prev, .copy_big_word_end, .copy_top, .copy_middle, .copy_bottom => {
                 const cp = if (sess.copy) |*cp| cp else return;
                 const pane = s.findPane(cp.pane) orelse { sess.copy = null; return; };
                 const g = pane.grid;
@@ -1349,9 +1364,11 @@ pub const Server = struct {
                         }
                         cp.want_col = cp.cursor.col;
                     },
-                    .copy_word_next, .copy_word_prev, .copy_word_end => {
+                    .copy_word_next, .copy_word_prev, .copy_word_end, .copy_big_word_next, .copy_big_word_prev, .copy_big_word_end => {
                         const total = totalLines(g);
-                        if (act == .copy_word_prev) {
+                        const big = act == .copy_big_word_next or act == .copy_big_word_prev or act == .copy_big_word_end;
+                        const isW = if (big) &isBigWordCell else &isWordCell;
+                        if (act == .copy_word_prev or act == .copy_big_word_prev) {
                             // move left to start of previous word
                             var line = cp.cursor.line;
                             var col = cp.cursor.col;
@@ -1363,27 +1380,27 @@ pub const Server = struct {
                                     col = g.cols - 1;
                                 } else col -= 1;
                                 const cell = absCell(g, line, col);
-                                const prev_space = col == 0 or !isWordCell(absCell(g, line, col - 1));
-                                if (isWordCell(cell) and prev_space) { cp.cursor.line = line; cp.cursor.col = col; break; }
+                                const prev_space = col == 0 or !isW(absCell(g, line, col - 1));
+                                if (isW(cell) and prev_space) { cp.cursor.line = line; cp.cursor.col = col; break; }
                                 if (line == 0 and col == 0) { cp.cursor.line = 0; cp.cursor.col = 0; break; }
                             }
                         } else {
                             // next/end: scan forward
                             var line = cp.cursor.line;
                             var col = cp.cursor.col;
-                            const want_end = act == .copy_word_end;
+                            const want_end = act == .copy_word_end or act == .copy_big_word_end;
                             var seen_space = false;
                             var steps: usize = 0;
                             while (steps < 100000) : (steps += 1) {
                                 col += 1;
                                 if (col >= g.cols) { col = 0; if (line + 1 < total) line += 1 else break; }
                                 const cell = absCell(g, line, col);
-                                const word = isWordCell(cell);
+                                const word = isW(cell);
                                 if (!word) { seen_space = true; continue; }
                                 if (want_end) {
-                                    const next_is_word = (col + 1 < g.cols) and isWordCell(absCell(g, line, col + 1));
+                                    const next_is_word = (col + 1 < g.cols) and isW(absCell(g, line, col + 1));
                                     if (!next_is_word) { cp.cursor.line = line; cp.cursor.col = col; break; }
-                                } else if (seen_space or !isWordCell(absCell(g, cp.cursor.line, cp.cursor.col))) {
+                                } else if (seen_space or !isW(absCell(g, cp.cursor.line, cp.cursor.col))) {
                                     cp.cursor.line = line; cp.cursor.col = col; break;
                                 }
                             }
@@ -1403,7 +1420,7 @@ pub const Server = struct {
             .copy_search_next, .copy_search_prev => {
                 const q = sess.last_search orelse return;
                 const forward = (act == .copy_search_next) == (sess.last_search_dir == 0);
-                _ = s.applySearch(sess, q, forward);
+                _ = s.applySearch(sess, q, forward, sess.last_search_case);
             },
             .copy_page_up, .copy_page_down, .copy_half_page_up, .copy_half_page_down, .copy_home, .copy_end => {
                 const cp = if (sess.copy) |*cp| cp else return;
@@ -1599,6 +1616,23 @@ pub const Server = struct {
                 win.zoomed = false;
                 win.tree = layout.buildPreset(s.alloc, preset, ids.items) catch return;
                 win.layout_preset = @intFromEnum(preset);
+                s.relayout(sess) catch {};
+            },
+            .mirror_h, .mirror_v => {
+                win.zoomed = false;
+                layout.mirror(win.tree, act == .mirror_v);
+                s.relayout(sess) catch {};
+            },
+            .layout_prev => {
+                var ids = std.ArrayList(u32).empty;
+                defer ids.deinit(s.alloc);
+                layout.collectIds(win.tree, &ids, s.alloc) catch return;
+                if (ids.items.len <= 1) return;
+                win.zoomed = false;
+                const presets = [_]layout.Preset{ .tiled, .even_h, .even_v, .main_h, .main_v };
+                const prev = (@as(usize, win.layout_preset) + presets.len - 1) % presets.len;
+                win.tree = layout.buildPreset(s.alloc, presets[prev], ids.items) catch return;
+                win.layout_preset = @intCast(prev);
                 s.relayout(sess) catch {};
             },
             .layout_next => {
@@ -2564,6 +2598,36 @@ pub const Server = struct {
                         s.sendText(cl.fd, .result, msg);
                         cl.close_after = true;
                     },
+                    .save_buffer, .load_buffer => {
+                        const t = s.resolveTarget(if (h.name.len > 0) h.name else "default") orelse { s.sendText(cl.fd, .err, "no such session"); cl.close_after = true; return; };
+                        if (h.dir.len == 0) { s.sendText(cl.fd, .err, "need a path"); cl.close_after = true; return; }
+                        const cpath = s.alloc.dupeZ(u8, h.dir) catch { s.sendText(cl.fd, .err, "out of memory"); cl.close_after = true; return; };
+                        defer s.alloc.free(cpath);
+                        const sess = t.sess;
+                        if (h.cmd == .save_buffer) {
+                            const buf = sess.paste_buf orelse { s.sendText(cl.fd, .err, "no buffer"); cl.close_after = true; return; };
+                            const fd2 = std.c.open(cpath.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
+                            if (fd2 < 0) { s.sendText(cl.fd, .err, "open failed"); cl.close_after = true; return; }
+                            _ = std.c.write(fd2, buf.ptr, buf.len);
+                            _ = std.c.close(fd2);
+                        } else {
+                            const fd2 = std.c.open(cpath.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+                            if (fd2 < 0) { s.sendText(cl.fd, .err, "open failed"); cl.close_after = true; return; }
+                            defer _ = std.c.close(fd2);
+                            var list = std.ArrayList(u8).empty;
+                            defer list.deinit(s.alloc);
+                            var rbuf: [8192]u8 = undefined;
+                            while (list.items.len < protocol.max_frame) {
+                                const got = pty.readFd(fd2, &rbuf) catch break;
+                                if (got == 0) break;
+                                list.appendSlice(s.alloc, rbuf[0..got]) catch break;
+                            }
+                            if (sess.paste_buf) |old| s.alloc.free(old);
+                            sess.paste_buf = list.toOwnedSlice(s.alloc) catch null;
+                        }
+                        s.sendText(cl.fd, .result, "ok");
+                        cl.close_after = true;
+                    },
                     .none => {
                         s.sendText(cl.fd, .err, "no command");
                         cl.close_after = true;
@@ -2894,7 +2958,8 @@ pub const Server = struct {
                         if (sess.last_search) |b| s.alloc.free(b);
                         sess.last_search = s.alloc.dupe(u8, query) catch null;
                         sess.last_search_dir = dir & 1;
-                        _ = s.applySearch(sess, query, forward);
+                        sess.last_search_case = dir & 2 != 0;
+                        _ = s.applySearch(sess, query, forward, sess.last_search_case);
                     }
                 }
             },
@@ -4463,6 +4528,42 @@ test "integration: copy_search_next repeats last search" {
     try std.testing.expectEqualStrings("one", clip.payload);
 }
 
+test "integration: big-word motions skip punctuation" {
+    const alloc = std.testing.allocator;
+    var path_buf: [128]u8 = undefined;
+    const path = std.fmt.bufPrint(&path_buf, "/tmp/climux-it-bigw-{d}.sock", .{pty.myPid()}) catch unreachable;
+    const pid = try spawnTestServer(path);
+    defer killServerChild(pid);
+    const fd = try connectRetry(path);
+    defer pty.closeFd(fd);
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(alloc);
+    try sendHello(alloc, fd, "bigw", 80, 24);
+    var snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    freeSnapshot(alloc, snap);
+    try sendTag(alloc, fd, .input, "printf 'foo.bar baz\\n'\n");
+    try expectPaneOutput(alloc, fd, &buf, "foo.bar baz");
+    drainFrames(alloc, fd, &buf);
+    try sendAction(alloc, fd, .copy_mode);
+    snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    freeSnapshot(alloc, snap);
+    try sendAction(alloc, fd, .copy_up); // the output line above the prompt
+    snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    freeSnapshot(alloc, snap);
+    try sendAction(alloc, fd, .copy_line_start);
+    snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    try std.testing.expectEqual(@as(u16, 0), snap.panes[0].copy_view.?.cursor_col);
+    freeSnapshot(alloc, snap);
+    try sendAction(alloc, fd, .copy_word_next);
+    snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    try std.testing.expectEqual(@as(u16, 4), snap.panes[0].copy_view.?.cursor_col); // "bar" after the dot
+    freeSnapshot(alloc, snap);
+    try sendAction(alloc, fd, .copy_big_word_next);
+    snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    try std.testing.expectEqual(@as(u16, 8), snap.panes[0].copy_view.?.cursor_col); // "baz" past the punctuation
+    freeSnapshot(alloc, snap);
+}
+
 test "integration: copy_search_next no-ops without prior search" {
     const alloc = std.testing.allocator;
     var path_buf: [128]u8 = undefined;
@@ -4911,6 +5012,49 @@ test "integration: alternate scroll forwards wheel as arrows" {
     try expectPaneOutput(alloc, fd, &buf, "^[[A");
 }
 
+test "integration: buffer load and save round-trip a file" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var path_buf: [128]u8 = undefined;
+    const path = std.fmt.bufPrint(&path_buf, "/tmp/climux-it-bufio-{d}.sock", .{pty.myPid()}) catch unreachable;
+    const pid = try spawnTestServer(path);
+    defer killServerChild(pid);
+    const fd = try connectRetry(path);
+    defer pty.closeFd(fd);
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(alloc);
+    try sendHello(alloc, fd, "bufio", 80, 24);
+    const snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    freeSnapshot(alloc, snap);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const plen = try tmp.dir.realPath(io, &pbuf);
+    try tmp.dir.writeFile(io, .{ .sub_path = "src.txt", .data = "hello buffer\n" });
+    const src = try std.fmt.allocPrint(alloc, "{s}/src.txt", .{pbuf[0..plen]});
+    defer alloc.free(src);
+    const dst = try std.fmt.allocPrint(alloc, "{s}/dst.txt", .{pbuf[0..plen]});
+    defer alloc.free(dst);
+
+    // Each command closes its connection, so use one connection per call.
+    for ([_]protocol.CmdKind{ .load_buffer, .save_buffer }) |cmd| {
+        const cfd = try connectRetry(path);
+        defer pty.closeFd(cfd);
+        var cbuf = std.ArrayList(u8).empty;
+        defer cbuf.deinit(alloc);
+        const payload = try protocol.helloPayload(alloc, .{ .mode = .command, .cmd = cmd, .cols = 80, .rows = 24, .name = "bufio", .dir = if (cmd == .load_buffer) src else dst });
+        defer alloc.free(payload);
+        try sendTag(alloc, cfd, .hello, payload);
+        const res = (try waitFrameTag(alloc, cfd, &cbuf, .result, 40)) orelse return error.ResultTimeout;
+        defer alloc.free(res.payload);
+        try std.testing.expectEqualStrings("ok", res.payload);
+    }
+    const back = try tmp.dir.readFileAlloc(io, "dst.txt", alloc, .limited(1 << 20));
+    defer alloc.free(back);
+    try std.testing.expectEqualStrings("hello buffer\n", back);
+}
+
 test "integration: server info reports version and counts" {
     const alloc = std.testing.allocator;
     var path_buf: [128]u8 = undefined;
@@ -5144,11 +5288,11 @@ test "searchPane wraps forward and backward" {
     defer resp.deinit(a);
     try g.feed("first\r\nneedle\r\nlast", &resp);
 
-    const fwd = searchPane(g, "needle", .{ .line = 2, .col = 0 }, true).?;
+    const fwd = searchPane(g, "needle", .{ .line = 2, .col = 0 }, true, false).?;
     try std.testing.expectEqual(@as(usize, 1), fwd.line);
     try std.testing.expectEqual(@as(usize, 0), fwd.col);
 
-    const rev = searchPane(g, "needle", .{ .line = 0, .col = 0 }, false).?;
+    const rev = searchPane(g, "needle", .{ .line = 0, .col = 0 }, false, false).?;
     try std.testing.expectEqual(@as(usize, 1), rev.line);
     try std.testing.expectEqual(@as(usize, 0), rev.col);
 }
@@ -5181,6 +5325,18 @@ test "bracketMatch finds the matching bracket" {
     try std.testing.expect(bracketMatch(g, .{ .line = 0, .col = 0 }) == null); // no bracket
 }
 
+test "searchPane honors case sensitivity" {
+    const a = std.testing.allocator;
+    const g = try vt.Grid.init(a, 10, 2);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("Abc", &resp);
+    try std.testing.expect(searchPane(g, "abc", .{ .line = 0, .col = 0 }, true, false) != null);
+    try std.testing.expect(searchPane(g, "abc", .{ .line = 0, .col = 0 }, true, true) == null);
+    try std.testing.expect(searchPane(g, "Abc", .{ .line = 0, .col = 0 }, true, true) != null);
+}
+
 test "searchPane single match wraps to itself" {
     const a = std.testing.allocator;
     const g = try vt.Grid.init(a, 10, 2);
@@ -5189,14 +5345,14 @@ test "searchPane single match wraps to itself" {
     defer resp.deinit(a);
     try g.feed("abc\r\nzzz", &resp);
 
-    const hit = searchPane(g, "abc", .{ .line = 0, .col = 0 }, true).?;
+    const hit = searchPane(g, "abc", .{ .line = 0, .col = 0 }, true, false).?;
     try std.testing.expectEqual(@as(usize, 0), hit.line);
     try std.testing.expectEqual(@as(usize, 0), hit.col);
 }
 
 test "decodeQuery lowercases UTF-8 query" {
     var buf: [256]u21 = undefined;
-    const n = decodeQuery("AbC", &buf);
+    const n = decodeQuery("AbC", &buf, false);
     try std.testing.expectEqual(@as(usize, 3), n);
     try std.testing.expectEqual(@as(u21, 'a'), buf[0]);
     try std.testing.expectEqual(@as(u21, 'b'), buf[1]);
@@ -5212,9 +5368,9 @@ test "matchAt aligns wide-char lead only" {
     try g.feed("A\u{4E00}B", &resp);
 
     const q = [_]u21{0x4E00};
-    try std.testing.expect(matchAt(g, 0, 1, &q));
-    try std.testing.expect(!matchAt(g, 0, 2, &q)); // continuation half
-    try std.testing.expect(!matchAt(g, 0, 0, &q));
+    try std.testing.expect(matchAt(g, 0, 1, &q, false));
+    try std.testing.expect(!matchAt(g, 0, 2, &q, false)); // continuation half
+    try std.testing.expect(!matchAt(g, 0, 0, &q, false));
 }
 
 test "selectionRect clamps and honors linewise" {
@@ -5262,8 +5418,8 @@ test "countMatches counts across history and grid case-insensitively" {
     var resp = std.ArrayList(u8).empty;
     defer resp.deinit(a);
     try g.feed("a\r\nA\r\na", &resp);
-    try std.testing.expectEqual(@as(u16, 3), countMatches(g, "a"));
-    try std.testing.expectEqual(@as(u16, 0), countMatches(g, "zz"));
+    try std.testing.expectEqual(@as(u16, 3), countMatches(g, "a", false));
+    try std.testing.expectEqual(@as(u16, 0), countMatches(g, "zz", false));
 }
 
 test "restore skips duplicate pane ids from corrupt state" {

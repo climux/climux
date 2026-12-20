@@ -348,6 +348,9 @@ pub const Grid = struct {
     sync_update: bool = false, // ?2026 (buffered by caller; we track for DECRQM)
     sync_seen: bool = false, // set when 2026 turned on; caller clears after snapshot
     alt_scroll: bool = false, // ?1007 alternate scroll (wheel -> arrows on the alt screen)
+    reverse_video: bool = false, // ?5 DECSCNM: invert the screen at draw
+    mouse_pixels: bool = false, // ?1016 SGR-pixels mouse requested
+    deccolm: bool = false, // ?3 132-column mode (tracked, not applied)
     irm: bool = false, // IRM mode 4
     lnm: bool = false, // LNM mode 20
     last_cp: u21 = ' ', // for REP (CSI b)
@@ -972,7 +975,7 @@ pub const Grid = struct {
         g.scroll_top = 0; g.scroll_bottom = g.rows - 1;
         g.pending_wrap = false;
         g.autowrap = true; g.origin_mode = false; g.cursor_visible = true;
-        g.bracketed_paste = false; g.focus_events = false; g.sync_update = false; g.alt_scroll = false; g.irm = false; g.lnm = false; g.last_cp = ' ';
+        g.bracketed_paste = false; g.focus_events = false; g.sync_update = false; g.alt_scroll = false; g.reverse_video = false; g.mouse_pixels = false; g.deccolm = false; g.irm = false; g.lnm = false; g.last_cp = ' ';
         g.mouse_mode = 0;
         g.cursor_style = 0; g.cursor_blink = true;
         g.saved_cx = 0; g.saved_cy = 0;
@@ -1300,8 +1303,11 @@ pub const Grid = struct {
                                 if (on) g.sync_seen = true;
                             },
                             12 => g.cursor_blink = on,
+                            5 => g.reverse_video = on,
+                            3 => g.deccolm = on,
                             1007 => g.alt_scroll = on,
-                            3, 4, 5, 40, 45, 69, 80, 1016, 1034, 1042, 2006, 2027, 2031 => {}, // recognized (DEC parity), no-op behavior
+                            1016 => g.mouse_pixels = on,
+                            4, 40, 45, 69, 80, 1034, 1042, 2006, 2027, 2031 => {}, // recognized (DEC parity), no-op behavior
                             // Mouse tracking: button/drag/motion and the
                             // encodings are each mutually exclusive.
                             9, 1000, 1002, 1003, 1005, 1006, 1015 => {
@@ -1415,9 +1421,9 @@ pub const Grid = struct {
                 const mode: i32 = if (n > 0) params[0] else 0;
                 const set: bool = switch (mode) {
                     1 => false, // DECCKM
-                    3 => false, // DECCOLM (80/132 columns, not implemented)
+                    3 => g.deccolm, // DECCOLM (80/132 columns; tracked only)
                     4 => g.irm,
-                    5 => false, // DECSCNM reverse video (not implemented)
+                    5 => g.reverse_video, // DECSCNM
                     40 => false, // allow 80/132 mode (not implemented)
                     6 => g.origin_mode,
                     7 => g.autowrap,
@@ -1444,7 +1450,7 @@ pub const Grid = struct {
                     1005 => (g.mouse_mode & mouse_utf8) != 0,
                     1006 => (g.mouse_mode & mouse_sgr) != 0,
                     1015 => (g.mouse_mode & mouse_urxvt) != 0,
-                    1016 => false, // SGR-pixels mouse mode (not implemented)
+                    1016 => g.mouse_pixels,
                     else => {
                         const s = std.fmt.bufPrint(&tmp, "\x1b[?{d};0$y", .{mode}) catch "";
                         try resp.appendSlice(alloc, s);
@@ -3718,6 +3724,48 @@ test "OSC 7 tracks the pane cwd with percent decoding" {
     try std.testing.expectEqualStrings("/x", g.cwd);
     try g.feed("\x1b]7;not-a-uri\x07", &resp); // ignored
     try std.testing.expectEqualStrings("/x", g.cwd);
+}
+
+test "DECCOLM is tracked and reported" {
+    const g = try Grid.init(std.testing.allocator, 4, 2);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(std.testing.allocator);
+    try g.feed("\x1b[?3h", &resp);
+    try std.testing.expect(g.deccolm);
+    resp.clearRetainingCapacity();
+    try g.feed("\x1b[?3$p", &resp);
+    try std.testing.expect(std.mem.indexOf(u8, resp.items, "\x1b[?3;1$y") != null);
+    try g.feed("\x1b[?3l", &resp);
+    try std.testing.expect(!g.deccolm);
+}
+
+test "SGR-pixels mouse mode is tracked and reported" {
+    const g = try Grid.init(std.testing.allocator, 4, 2);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(std.testing.allocator);
+    try g.feed("\x1b[?1016h", &resp);
+    try std.testing.expect(g.mouse_pixels);
+    resp.clearRetainingCapacity();
+    try g.feed("\x1b[?1016$p", &resp);
+    try std.testing.expect(std.mem.indexOf(u8, resp.items, "\x1b[?1016;1$y") != null);
+    try g.feed("\x1b[?1016l", &resp);
+    try std.testing.expect(!g.mouse_pixels);
+}
+
+test "DECSCNM is tracked and reported" {
+    const g = try Grid.init(std.testing.allocator, 4, 2);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(std.testing.allocator);
+    try g.feed("\x1b[?5h", &resp);
+    try std.testing.expect(g.reverse_video);
+    resp.clearRetainingCapacity();
+    try g.feed("\x1b[?5$p", &resp);
+    try std.testing.expect(std.mem.indexOf(u8, resp.items, "\x1b[?5;1$y") != null);
+    try g.feed("\x1b[?5l", &resp);
+    try std.testing.expect(!g.reverse_video);
 }
 
 test "alternate scroll mode is tracked and reported" {

@@ -681,6 +681,19 @@ pub fn parseLayoutString(s: []const u8, alloc: std.mem.Allocator) !*Node {
     if (p.pos != p.buf.len) { freeTree(alloc, n); return error.BadLayout; }
     return n;
 }
+/// Mirror the tree: swap children of every split on the given axis
+/// (`vertical` = side-by-side splits when true), recursing into both sides.
+pub fn mirror(node: *Node, vertical_axis: bool) void {
+    switch (node.kind) {
+        .leaf => {},
+        .split => |*s| {
+            if (s.vertical == vertical_axis) std.mem.swap(*Node, &s.left, &s.right);
+            mirror(s.left, vertical_axis);
+            mirror(s.right, vertical_axis);
+        },
+    }
+}
+
 pub fn buildPreset(alloc: std.mem.Allocator, preset: Preset, ids: []const u32) error{OutOfMemory}!*Node {
     return switch (preset) {
         .tiled => buildTiled(alloc, ids),
@@ -766,4 +779,18 @@ test "parse and decode reject pathologically deep layouts" {
     for (0..max_depth + 5) |_| try bytes.appendSlice(a, &.{ 0x01, 0x00, 0x00, 0x00 });
     try bytes.appendSlice(a, &.{ 0x00, 1, 0, 0, 0 });
     try std.testing.expectError(error.BadLayout, decode(bytes.items, a));
+}
+
+test "mirror swaps children on the requested axis" {
+    const a = std.testing.allocator;
+    const n = try Node.leaf(a, 1);
+    defer freeTree(a, n);
+    _ = try splitLeaf(n, 1, true, 2, false, a); // vertical: 1 | 2
+    _ = try splitLeaf(n, 2, false, 3, false, a); // right: 2 over 3
+    mirror(n, true); // mirror left/right
+    try std.testing.expect(n.kind.split.left.kind == .split);
+    try std.testing.expectEqual(@as(u32, 2), n.kind.split.left.kind.split.left.kind.leaf);
+    try std.testing.expectEqual(@as(u32, 1), n.kind.split.right.kind.leaf);
+    mirror(n, false); // mirror top/bottom inside the right subtree
+    try std.testing.expectEqual(@as(u32, 3), n.kind.split.left.kind.split.left.kind.leaf);
 }

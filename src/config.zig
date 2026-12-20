@@ -1131,6 +1131,22 @@ fn listBinds(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Envir
     return 0;
 }
 
+const BindArgs = struct { prefix: []const u8, rest: []const []const u8 };
+fn parseBindArgs(args: []const []const u8) BindArgs {
+    var prefix: []const u8 = "bind_";
+    var rest = args;
+    while (rest.len > 0) {
+        if (std.mem.eql(u8, rest[0], "-n")) { prefix = "bindn_"; rest = rest[1..]; continue; }
+        if (std.mem.eql(u8, rest[0], "-T") and rest.len > 1) {
+            prefix = if (std.mem.eql(u8, rest[1], "root")) "bindn_" else if (std.mem.startsWith(u8, rest[1], "copy")) "bindc_" else "bind_";
+            rest = rest[2..];
+            continue;
+        }
+        break;
+    }
+    return .{ .prefix = prefix, .rest = rest };
+}
+
 fn runCommandTo(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, args: []const []const u8, out: std.Io.File) !u8 {
     if (args.len == 0) return usageErr("");
     const verb = args[0];
@@ -1158,6 +1174,20 @@ fn runCommandTo(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.En
         if (args.len != 2) return usageErr("get <key>");
         return show(alloc, io, env, out, args[1]);
     }
+    if (std.mem.eql(u8, verb, "which")) {
+        if (args.len != 2) return usageErr("which <key>");
+        try out.writeStreamingAll(io, args[1]);
+        try out.writeStreamingAll(io, "=");
+        const rc = try show(alloc, io, env, out, args[1]);
+        if (rc != 0) return rc;
+        if (try configPath(alloc, env)) |path| {
+            defer alloc.free(path);
+            try out.writeStreamingAll(io, "# from ");
+            try out.writeStreamingAll(io, path);
+            try out.writeStreamingAll(io, "\n");
+        } else try out.writeStreamingAll(io, "# no config path\n");
+        return 0;
+    }
     if (std.mem.eql(u8, verb, "list")) {
         if (args.len != 1) return usageErr("list");
         return show(alloc, io, env, out, null);
@@ -1178,11 +1208,11 @@ fn runCommandTo(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.En
         return 0;
     }
     if (std.mem.eql(u8, verb, "bind")) {
-        var rest = args[1..];
-        var prefix: []const u8 = "bind_";
-        if (rest.len > 0 and std.mem.eql(u8, rest[0], "-n")) { prefix = "bindn_"; rest = rest[1..]; } // root (no-prefix) bind
+        const ba = parseBindArgs(args[1..]);
+        const prefix = ba.prefix;
+        const rest = ba.rest;
         if (rest.len == 0) return listBinds(alloc, io, env, out); // no action: list current bindings
-        if (rest.len != 2) return usageErr("bind [-n] <key> <action>");
+        if (rest.len != 2) return usageErr("bind [-n|-T TABLE] <key> <action>");
         if (rest[0].len != 1) {
             std.debug.print("climux: config: bind expects a single key\n", .{});
             return 1;
@@ -1197,10 +1227,10 @@ fn runCommandTo(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.En
         return editKey(alloc, io, env, keybuf[0 .. prefix.len + 1], rest[1]);
     }
     if (std.mem.eql(u8, verb, "unbind")) {
-        var rest = args[1..];
-        var prefix: []const u8 = "bind_";
-        if (rest.len > 0 and std.mem.eql(u8, rest[0], "-n")) { prefix = "bindn_"; rest = rest[1..]; }
-        if (rest.len != 1) return usageErr("unbind [-n] <key>");
+        const ba = parseBindArgs(args[1..]);
+        const prefix = ba.prefix;
+        const rest = ba.rest;
+        if (rest.len != 1) return usageErr("unbind [-n|-T TABLE] <key>");
         if (rest[0].len != 1) {
             std.debug.print("climux: config: unbind expects a single key\n", .{});
             return 1;
@@ -1529,6 +1559,9 @@ test "runCommand: set/unset edit settings; get/list reflect values" {
     try std.testing.expect(std.mem.indexOf(u8, listed_eq, "bind_==kill_pane\n") != null);
     const parsed_eq = parseOutputAlloc(a, listed_eq);
     try std.testing.expect(parsed_eq.binds['='] != null);
+    try std.testing.expectEqual(@as(u8, 0), try runCommand(a, io, &env, &.{ "bind", "-T", "copy-mode", "v", "copy_up" }));
+    const listed_bt = try captureRun(a, io, &env, &tmp, &.{"list"});
+    try std.testing.expect(std.mem.indexOf(u8, listed_bt, "bindc_v=copy_up\n") != null);
 
     try env.put("CLIMUX_CONFIG", try std.fmt.allocPrint(a, "{s}/absent", .{pbuf[0..plen]}));
     try std.testing.expectEqual(@as(u8, 0), try runCommand(a, io, &env, &.{ "unset", "shell" }));
@@ -1554,6 +1587,8 @@ test "runCommand: get/list read settings values" {
     try std.testing.expectEqualStrings("C-z\n", prefix);
     const listed = try captureRun(a, io, &env, &tmp, &.{ "list" });
     try std.testing.expect(std.mem.startsWith(u8, listed, "prefix=C-z\nshell=/bin/bash\n"));
+    const which = try captureRun(a, io, &env, &tmp, &.{ "which", "prefix" });
+    try std.testing.expect(std.mem.startsWith(u8, which, "prefix=C-z\n# from "));
 }
 
 test "runCommand: invalid values, unknown keys and argument errors leave the file unchanged" {

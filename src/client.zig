@@ -279,6 +279,9 @@ const PaneState = struct {
     bracketed_paste: bool = false,
     title: []const u8 = "",
     border_style: u8 = 1,
+    reverse_video: bool = false, // DECSCNM
+    cursor_style: u8 = 0, // DECSCUSR
+    cursor_blink: bool = true, // ?12
     dead: bool = false,
 };
 
@@ -365,6 +368,23 @@ fn sgrFor(out: *std.ArrayList(u8), alloc: std.mem.Allocator, cell: vt.Cell, last
     try out.appendSlice(alloc, codes[0..cl]);
 }
 
+/// DECSCUSR cursor shape adjusted by ?12 (0 = terminal default).
+fn cursorShape(style: u8, blink: bool) u8 {
+    if (style == 0) return if (blink) 0 else 2; // default blinking, or steady block
+    if (!blink and style % 2 == 1) return style + 1; // blinking -> steady variant
+    return style;
+}
+
+fn containsIgnoreCase(hay: []const u8, needle: []const u8) bool {
+    if (needle.len == 0) return true;
+    if (needle.len > hay.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= hay.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(hay[i .. i + needle.len], needle)) return true;
+    }
+    return false;
+}
+
 fn drawPaneRows(out: *std.ArrayList(u8), alloc: std.mem.Allocator, p: PaneState, yoff: u16) !void {
     if (p.w == 0 or p.h == 0) return;
     var last: ?vt.Cell = null;
@@ -393,6 +413,12 @@ fn drawPaneRows(out: *std.ArrayList(u8), alloc: std.mem.Allocator, p: PaneState,
                     if (in_sel) cell.attrs |= vt.attr_reverse;
                 }
             }
+            if (p.reverse_video) { // DECSCNM: swap colors (a cell's own reverse SGR then cancels out)
+                const f = cell.fg;
+                cell.fg = cell.bg;
+                cell.bg = f;
+            }
+            if (cell.link != 0) cell.attrs |= vt.attr_underline; // hyperlinks are underlined
             if (cell.link != last_link) {
                 if (cell.link == 0) {
                     try out.appendSlice(alloc, "\x1b]8;;\x07");
@@ -569,8 +595,8 @@ const CopyInput = struct {
                 },
                 'q', 0x03, 0x07 => return .copy_exit, // q / Ctrl-C / Ctrl-G
                 'c' => return .copy_cancel,
-                'k', 0x10 => return .copy_up,    // k / Ctrl-P
-                'j', 0x0e => return .copy_down,  // j / Ctrl-N
+                'k', 0x10, 'K', 0x19 => return .copy_up, // k / Ctrl-P / Ctrl-Y
+                'j', 0x0e, 'J' => return .copy_down, // j / Ctrl-N
                 'b', 0x02 => return .copy_page_up,      // b / Ctrl-B
                 'f', ' ', 0x06 => return .copy_page_down, // f / Space / Ctrl-F
                 0x15 => return .copy_half_page_up, // Ctrl-U
@@ -593,12 +619,15 @@ const CopyInput = struct {
                 } else return .copy_line_start,
                 '^' => return .copy_line_first_nonblank,
                 '$', 0x05 => return .copy_line_end, // $ / Ctrl-E
-                'w', 'W' => return .copy_word_next,
-                'B' => return .copy_word_prev,
-                'e', 'E' => return .copy_word_end,
+                'w' => return .copy_word_next,
+                'W' => return .copy_big_word_next,
+                'B' => return .copy_big_word_prev,
+                'e' => return .copy_word_end,
+                'E' => return .copy_big_word_end,
                 'H' => return .copy_top,
                 'M' => return .copy_middle,
                 'L' => return .copy_bottom,
+                'A' => return .copy_search_case_toggle,
                 'n' => return .copy_search_next,
                 'N' => return .copy_search_prev,
                 'y', '\r' => return .copy_yank,
@@ -671,6 +700,7 @@ fn countRepeatable(act: protocol.Action) bool {
     return switch (act) {
         .copy_up, .copy_down, .copy_left, .copy_right,
         .copy_word_next, .copy_word_prev, .copy_word_end,
+        .copy_big_word_next, .copy_big_word_prev, .copy_big_word_end,
         .copy_page_up, .copy_page_down, .copy_half_page_up, .copy_half_page_down,
         .copy_line_start, .copy_line_end, .copy_line_first_nonblank => true,
         else => false,
@@ -709,10 +739,10 @@ test "CopyInput maps copy-mode keys and escape forms" {
     try std.testing.expectEqual(protocol.Action.copy_left, copyAction("\x7f").?);
     try std.testing.expectEqual(protocol.Action.copy_right, copyAction("l").?);
     try std.testing.expectEqual(protocol.Action.copy_word_next, copyAction("w").?);
-    try std.testing.expectEqual(protocol.Action.copy_word_next, copyAction("W").?);
-    try std.testing.expectEqual(protocol.Action.copy_word_prev, copyAction("B").?);
+    try std.testing.expectEqual(protocol.Action.copy_big_word_next, copyAction("W").?);
+    try std.testing.expectEqual(protocol.Action.copy_big_word_prev, copyAction("B").?);
     try std.testing.expectEqual(protocol.Action.copy_word_end, copyAction("e").?);
-    try std.testing.expectEqual(protocol.Action.copy_word_end, copyAction("E").?);
+    try std.testing.expectEqual(protocol.Action.copy_big_word_end, copyAction("E").?);
     try std.testing.expectEqual(protocol.Action.copy_toggle, copyAction("v").?);
     try std.testing.expectEqual(protocol.Action.copy_toggle_line, copyAction("V").?);
     try std.testing.expectEqual(protocol.Action.copy_toggle_rect, copyAction("r").?);
@@ -738,6 +768,10 @@ test "CopyInput maps copy-mode keys and escape forms" {
     try std.testing.expectEqual(protocol.Action.copy_page_down, copyAction("\x1b[6~").?);
     try std.testing.expectEqual(protocol.Action.copy_home, copyAction("\x1b[1~").?);
     try std.testing.expectEqual(protocol.Action.copy_end, copyAction("\x1b[4~").?);
+    try std.testing.expect(copyAction("J") == .copy_down);
+    try std.testing.expect(copyAction("A") == .copy_search_case_toggle);
+    try std.testing.expect(copyAction("\x19") == .copy_up); // Ctrl-Y
+    try std.testing.expect(copyAction("K") == .copy_up);
     try std.testing.expect(copyAction("\x1b[9~") == null); // unknown CSI
     try std.testing.expect(copyAction("z") == null); // unbound key
     // Lone ESC resolves to cancel (clear selection / exit) at the end of a read.
@@ -757,6 +791,27 @@ test "copy and menu CSI parameters saturate" {
     for ("\x1b[4294967296") |ch| _ = mi.feed(ch);
 }
 
+test "containsIgnoreCase finds substrings" {
+    try std.testing.expect(containsIgnoreCase("Hello World", "wor"));
+    try std.testing.expect(containsIgnoreCase("abc", ""));
+    try std.testing.expect(!containsIgnoreCase("abc", "d"));
+    try std.testing.expect(!containsIgnoreCase("ab", "abc"));
+}
+
+test "completeCommand completes unique and shared prefixes" {
+    const a = std.testing.allocator;
+    var out = std.ArrayList(u8).empty;
+    defer out.deinit(a);
+    try std.testing.expect(completeCommand(&out, a, "deta")); // unique
+    try std.testing.expectEqualStrings("detach ", out.items);
+    out.clearRetainingCapacity();
+    try std.testing.expect(completeCommand(&out, a, "kill-")); // several: common prefix only
+    try std.testing.expectEqualStrings("kill-", out.items);
+    out.clearRetainingCapacity();
+    try std.testing.expect(!completeCommand(&out, a, "zzz"));
+    try std.testing.expectEqual(@as(usize, 0), out.items.len);
+}
+
 test "count prefix accumulates for copy motions" {
     var ci = CopyInput{};
     _ = ci.feed('1');
@@ -773,6 +828,43 @@ test "count prefix accumulates for copy motions" {
     try std.testing.expectEqual(@as(u32, 999), ci.takeCount()); // capped
     try std.testing.expect(countRepeatable(.copy_down));
     try std.testing.expect(!countRepeatable(.copy_yank));
+}
+
+test "cursorShape honors DECSCUSR and ?12" {
+    try std.testing.expectEqual(@as(u8, 0), cursorShape(0, true));
+    try std.testing.expectEqual(@as(u8, 2), cursorShape(0, false));
+    try std.testing.expectEqual(@as(u8, 1), cursorShape(1, true));
+    try std.testing.expectEqual(@as(u8, 2), cursorShape(1, false));
+    try std.testing.expectEqual(@as(u8, 3), cursorShape(3, true));
+    try std.testing.expectEqual(@as(u8, 4), cursorShape(3, false));
+    try std.testing.expectEqual(@as(u8, 6), cursorShape(6, false));
+}
+
+test "drawPaneRows underlines hyperlink cells" {
+    const a = std.testing.allocator;
+    const g = try vt.Grid.init(a, 3, 1);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("\x1b]8;;http://x\x07A", &resp);
+    var out = std.ArrayList(u8).empty;
+    defer out.deinit(a);
+    try drawPaneRows(&out, a, .{ .id = 1, .x = 0, .y = 0, .w = 3, .h = 1, .active = true, .grid = g }, 0);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "\x1b]8;;http://x\x07") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, ";4") != null); // underline SGR
+}
+
+test "drawPaneRows applies DECSCNM by swapping colors" {
+    const a = std.testing.allocator;
+    const g = try vt.Grid.init(a, 1, 1);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("\x1b[31;44mA", &resp);
+    var out = std.ArrayList(u8).empty;
+    defer out.deinit(a);
+    try drawPaneRows(&out, a, .{ .id = 1, .x = 0, .y = 0, .w = 1, .h = 1, .active = true, .grid = g, .reverse_video = true }, 0);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "\x1b[0;34;41m") != null); // fg<->bg
 }
 
 test "clipboardSeq encodes OSC 52 with base64" {
@@ -1036,6 +1128,7 @@ fn execCommandLine(alloc: std.mem.Allocator, cl: *Client, io: std.Io, fd: i32, s
     }
     if (std.mem.eql(u8, t[0], "rotate-window") or std.mem.eql(u8, t[0], "rotate") or std.mem.eql(u8, t[0], "rotatew")) { const one = [_]u8{@intFromEnum(protocol.Action.rotate_panes)}; sendFrame(alloc, fd, .action, &one) catch {}; return .none; }
     if (std.mem.eql(u8, t[0], "next-layout") or std.mem.eql(u8, t[0], "layout-next")) { const one = [_]u8{@intFromEnum(protocol.Action.layout_next)}; sendFrame(alloc, fd, .action, &one) catch {}; return .none; }
+    if (std.mem.eql(u8, t[0], "prev-layout") or std.mem.eql(u8, t[0], "layout-prev")) { const one = [_]u8{@intFromEnum(protocol.Action.layout_prev)}; sendFrame(alloc, fd, .action, &one) catch {}; return .none; }
     if (std.mem.eql(u8, t[0], "select-layout") or std.mem.eql(u8, t[0], "layout")) {
         if (t.len >= 2 and (std.mem.eql(u8, t[1], "-n") or std.mem.eql(u8, t[1], "next"))) {
             const one = [_]u8{@intFromEnum(protocol.Action.layout_next)};
@@ -1625,6 +1718,28 @@ test "parseMouseAt saturates huge SGR numbers" {
     try std.testing.expect(r != null);
 }
 
+test "session menu filters by typed query" {
+    const a = std.testing.allocator;
+    var cl = Client{ .alloc = a };
+    defer {
+        for (cl.menu_owned_labels.items) |s| a.free(s);
+        cl.menu_owned_labels.deinit(a);
+        cl.menu_owned_items.deinit(a);
+        cl.menu_filter.deinit(a);
+    }
+    for ([_][]const u8{ "main", "work", "dev" }) |name| {
+        try cl.menu_owned_labels.append(a, try a.dupe(u8, name));
+    }
+    cl.menu = .{ .items = &.{}, .selected = 0, .x = 0, .y = 0 };
+    try cl.menu_filter.appendSlice(a, "ma");
+    cl.filterSessionMenu();
+    try std.testing.expectEqual(@as(usize, 1), cl.menu.?.items.len);
+    try std.testing.expectEqualStrings("main", cl.menu.?.items[0].label);
+    cl.menu_filter.clearRetainingCapacity();
+    cl.filterSessionMenu();
+    try std.testing.expectEqual(@as(usize, 3), cl.menu.?.items.len);
+}
+
 test "menuLayout clamps anchor and size" {
     const m = Menu{ .items = &menu_items, .x = 0, .y = 0 };
     const r0 = menuLayout(m, 80, 24);
@@ -1735,6 +1850,39 @@ const help_lines = [_][]const u8{
     "      (any key to close)     ",
 };
 
+const prompt_commands = [_][]const u8{
+    "break-pane", "clear-history", "copy-mode", "detach", "display-panes",
+    "join-pane", "kill-pane", "kill-session", "kill-window", "last-pane",
+    "last-window", "layout", "layout-next", "layout-prev", "move-window", "new-window",
+    "next-window", "paste-buffer", "previous-window", "refresh",
+    "rename-session", "rename-window", "resize-pane", "respawn-pane",
+    "respawn-window", "rotate-window", "select-layout", "select-pane",
+    "select-window", "source-file", "split-pane", "split-window",
+    "swap-pane", "swap-window", "synchronize-panes", "zoom-pane",
+};
+
+fn commonPrefix(a: []const u8, b: []const u8) []const u8 {
+    var n: usize = 0;
+    while (n < a.len and n < b.len and a[n] == b[n]) n += 1;
+    return a[0..n];
+}
+
+/// Complete `word` against the prompt command names into `out`.
+/// True when at least one command matches; a unique match gets a trailing space.
+fn completeCommand(out: *std.ArrayList(u8), alloc: std.mem.Allocator, word: []const u8) bool {
+    var common: []const u8 = "";
+    var matches: usize = 0;
+    for (prompt_commands) |cmd| {
+        if (!std.mem.startsWith(u8, cmd, word)) continue;
+        matches += 1;
+        common = if (matches == 1) cmd else commonPrefix(common, cmd);
+    }
+    if (matches == 0) return false;
+    out.appendSlice(alloc, common) catch return false;
+    if (matches == 1) out.append(alloc, ' ') catch {};
+    return true;
+}
+
 const Client = struct {
     alloc: std.mem.Allocator,
     panes: std.ArrayList(PaneState) = .empty,
@@ -1745,6 +1893,7 @@ const Client = struct {
     rows: u16 = 0, // effective (excl. status row)
     win: u16 = 0,
     win_count: u16 = 0,
+    clients: u16 = 0, // attached clients, from the snapshot
     win_names: std.ArrayList([]u8) = .empty,
     win_flags: std.ArrayList(u8) = .empty,
     prefix: bool = false,
@@ -1775,6 +1924,8 @@ const Client = struct {
     menu_window: u16 = 0,
     menu_owned_items: std.ArrayList(MenuItem) = .empty,
     menu_owned_labels: std.ArrayList([]u8) = .empty,
+    menu_filter: std.ArrayList(u8) = .empty, // session picker type-to-filter query
+    last_tab_click: ?u16 = null, // double-click detection for window tabs
     search_mode: bool = false,
     search_esc: u8 = 0, // 1=ESC, 2=ESC[ while recalling search history
     search_history: std.ArrayList([]u8) = .empty,
@@ -1783,9 +1934,12 @@ const Client = struct {
     search_active: bool = false,
     search_matches: u16 = 0,
     search_reverse: bool = false,
+    search_case: bool = false, // case-sensitive search (copy mode 'A')
     pane_pick_mode: bool = false,
     pane_pick_val: u32 = 0,
     pane_pick_len: u8 = 0,
+    pane_pick_buf: [32]u8 = undefined, // title filter
+    pane_pick_qlen: u8 = 0,
     help_mode: bool = false,
     help_off: usize = 0, // first help line shown
     confirm_mode: bool = false,
@@ -1816,9 +1970,24 @@ const Client = struct {
         for (self.menu_owned_labels.items) |s| self.alloc.free(s);
         self.menu_owned_labels.clearRetainingCapacity();
         self.menu_owned_items.clearRetainingCapacity();
+        self.menu_filter.clearRetainingCapacity();
         self.menu = null;
         self.menu_input = .{};
         self.menu_kind = .none;
+    }
+
+    /// Rebuild the visible items from the labels using the filter query.
+    fn filterSessionMenu(self: *Client) void {
+        self.menu_owned_items.clearRetainingCapacity();
+        const q = self.menu_filter.items;
+        for (self.menu_owned_labels.items) |name| {
+            if (q.len > 0 and std.mem.indexOf(u8, name, q) == null) continue;
+            self.menu_owned_items.append(self.alloc, .{ .label = name }) catch {};
+        }
+        if (self.menu) |*m| {
+            m.items = self.menu_owned_items.items;
+            m.selected = 0;
+        }
     }
 
     fn openWindowTabMenu(self: *Client, win_idx: u16, anchor_x: u16, anchor_y: u16) !void {
@@ -1854,18 +2023,16 @@ const Client = struct {
             try self.menu_owned_labels.append(self.alloc, dup);
         }
         if (self.menu_owned_labels.items.len == 0) return;
-        for (self.menu_owned_labels.items) |name| {
-            try self.menu_owned_items.append(self.alloc, .{ .label = name });
-        }
+        self.menu = .{ .items = &.{}, .selected = 0, .x = anchor_x, .y = anchor_y };
+        self.menu_filter.clearRetainingCapacity();
+        self.filterSessionMenu();
         // select current session if present
-        var sel: usize = 0;
-        for (self.menu_owned_labels.items, 0..) |name, i| {
-            if (std.mem.eql(u8, name, self.name)) {
-                sel = i;
+        for (self.menu.?.items, 0..) |mi, i| {
+            if (std.mem.eql(u8, mi.label, self.name)) {
+                self.menu.?.selected = i;
                 break;
             }
         }
-        self.menu = .{ .items = self.menu_owned_items.items, .selected = sel, .x = anchor_x, .y = anchor_y };
         self.menu_input = .{};
         self.menu_kind = .sessions;
     }
@@ -1896,6 +2063,7 @@ const Client = struct {
             if (i + 1 < self.status_left.len and self.status_left[i] == '#') {
                 const tok = self.status_left[i + 1];
                 if (tok == 'S') { w += utf8Cols(self.name); i += 2; continue; }
+                if (tok == 'C') { var cb0: [8]u8 = undefined; const cs0: []const u8 = std.fmt.bufPrint(&cb0, "{d}", .{self.clients}) catch "0"; w += cs0.len; i += 2; continue; }
                 if (tok == 'W') { const wname: []const u8 = if (self.win < self.win_names.items.len) self.win_names.items[self.win] else ""; w += utf8Cols(wname); i += 2; continue; }
                 if (tok == 'I') { var ibuf: [8]u8 = undefined; const txt: []const u8 = std.fmt.bufPrint(&ibuf, "{d}", .{self.win + self.base_index}) catch "0"; w += txt.len; i += 2; continue; }
                 if (tok == 'P') { var pbuf: [8]u8 = undefined; const pid: u32 = if (self.activePane()) |ap| ap.id else 0; const txt: []const u8 = std.fmt.bufPrint(&pbuf, "{d}", .{pid}) catch "0"; w += txt.len; i += 2; continue; }
@@ -1976,7 +2144,9 @@ const Client = struct {
             try out.appendSlice(alloc, "\x1b[2 q\x1b[?25h"); // steady block in copy mode
         } else if (p.copy_offset == 0) {
             try placeCursorAt(out, alloc, p, p.grid.cx, p.grid.cy, yoff);
-            try out.appendSlice(alloc, "\x1b[0 q\x1b[?25h"); // default cursor shape
+            var cbuf: [24]u8 = undefined;
+            const cs = std.fmt.bufPrint(&cbuf, "\x1b[{d} q\x1b[?25h", .{cursorShape(p.cursor_style, p.cursor_blink)}) catch "\x1b[0 q\x1b[?25h";
+            try out.appendSlice(alloc, cs);
         }
     }
     fn covered(self: *Client, x: u16, y: u16) bool {
@@ -2090,6 +2260,10 @@ fn statusPad(avail: usize, label_len: usize, show: usize) usize {
             self.command_query.appendSlice(alloc, h) catch {};
         }
         return true;
+    }
+
+    fn searchDirBits(self: *Client) u8 {
+        return (if (self.search_reverse) @as(u8, 1) else 0) | (if (self.search_case) @as(u8, 2) else 0);
     }
 
     fn pushSearchHistory(self: *Client, alloc: std.mem.Allocator) void {
@@ -2298,6 +2472,13 @@ fn statusPad(avail: usize, label_len: usize, show: usize) usize {
                         col_used += self.name.len;
                         i += 2;
                         continue;
+                    } else if (tok == 'C') {
+                        var cb1: [8]u8 = undefined;
+                        const cs1: []const u8 = std.fmt.bufPrint(&cb1, "{d}", .{self.clients}) catch "0";
+                        try out.appendSlice(self.alloc, cs1);
+                        col_used += cs1.len;
+                        i += 2;
+                        continue;
                     } else if (tok == 'W') {
                         const wname: []const u8 = if (self.win < self.win_names.items.len) self.win_names.items[self.win] else "";
                         try out.appendSlice(self.alloc, wname);
@@ -2445,6 +2626,14 @@ fn statusPad(avail: usize, label_len: usize, show: usize) usize {
                     if (tok == 'S') {
                         const n = @min(self.name.len, rbuf.len - rlen);
                         @memcpy(rbuf[rlen..][0..n], self.name[0..n]);
+                        rlen += n;
+                        i += 2;
+                        continue;
+                    } else if (tok == 'C') {
+                        var cb2: [8]u8 = undefined;
+                        const cs2: []const u8 = std.fmt.bufPrint(&cb2, "{d}", .{self.clients}) catch "0";
+                        const n = @min(cs2.len, rbuf.len - rlen);
+                        @memcpy(rbuf[rlen..][0..n], cs2[0..n]);
                         rlen += n;
                         i += 2;
                         continue;
@@ -2608,10 +2797,12 @@ fn statusPad(avail: usize, label_len: usize, show: usize) usize {
         } else if (self.pane_pick_mode) {
             const msg = "\x1b[0;1m";
             var pbuf: [64]u8 = undefined;
-            const prompt = if (self.pane_pick_len > 0)
+            const prompt = if (self.pane_pick_qlen > 0)
+                (std.fmt.bufPrint(&pbuf, "display-panes: {s}", .{self.pane_pick_buf[0..self.pane_pick_qlen]}) catch "display-panes")
+            else if (self.pane_pick_len > 0)
                 (std.fmt.bufPrint(&pbuf, "display-panes: {d}", .{self.pane_pick_val}) catch "display-panes")
             else
-                "display-panes (type pane id, Enter, Esc cancels, Ctrl-u clears)";
+                "display-panes (type pane id or title, Enter, Esc cancels, Ctrl-u clears)";
             const sr = std.fmt.bufPrint(&tmp, "\x1b[{d};1H{s}", .{ srow, msg }) catch "";
             try out.appendSlice(self.alloc, sr);
             try out.appendSlice(self.alloc, prompt);
@@ -2749,7 +2940,7 @@ fn statusPad(avail: usize, label_len: usize, show: usize) usize {
             if (reused) |rp| { if (rp.title.len > 0) self.alloc.free(rp.title); }
             const tdup = try self.alloc.dupe(u8, sp.title);
             errdefer self.alloc.free(tdup);
-            try self.panes.append(self.alloc, .{ .id = sp.id, .x = sp.x, .y = sp.y, .w = sp.w, .h = sp.h, .active = sp.active, .grid = g, .copy_offset = sp.copy_offset, .copy_view = sp.copy_view, .mouse_mode = sp.mouse_mode, .bracketed_paste = sp.bracketed_paste, .title = tdup, .border_style = sp.border_style, .dead = sp.dead });
+            try self.panes.append(self.alloc, .{ .id = sp.id, .x = sp.x, .y = sp.y, .w = sp.w, .h = sp.h, .active = sp.active, .grid = g, .copy_offset = sp.copy_offset, .copy_view = sp.copy_view, .mouse_mode = sp.mouse_mode, .bracketed_paste = sp.bracketed_paste, .title = tdup, .border_style = sp.border_style, .reverse_video = sp.reverse_video, .cursor_style = sp.cursor_style, .cursor_blink = sp.cursor_blink, .dead = sp.dead });
         }
         for (old_panes.items) |p| { if (p.title.len > 0) self.alloc.free(p.title); p.grid.deinit(); }
         old_panes.deinit(self.alloc);
@@ -2767,6 +2958,7 @@ fn statusPad(avail: usize, label_len: usize, show: usize) usize {
         }
         self.search_active = snap.search_active;
         self.search_matches = snap.search_matches;
+        self.clients = snap.clients;
         var in_copy = false;
         for (self.panes.items) |p| {
             if (p.copy_view != null or p.copy_offset > 0) { in_copy = true; break; }
@@ -2789,7 +2981,7 @@ fn flushPaste(cl: *Client, alloc: std.mem.Allocator, fd: i32) void {
     const payload = cl.paste_buf.items;
     if (cl.search_mode) {
         for (payload) |b| { if (b >= 0x20 and b != 0x7f) cl.search_query.append(alloc, b) catch {}; }
-        if (cl.search_query.items.len > 0) sendSearch(alloc, fd, if (cl.search_reverse) 1 else 0, cl.search_query.items) catch {};
+        if (cl.search_query.items.len > 0) sendSearch(alloc, fd, cl.searchDirBits(), cl.search_query.items) catch {};
         cl.drawAll() catch {};
     } else if (cl.rename_mode) {
         for (payload) |b| { if (b >= 0x20 and b != 0x7f) cl.rename_query.append(alloc, b) catch {}; }
@@ -2897,6 +3089,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
         cl.clearMenu();
         cl.menu_owned_items.deinit(alloc);
         cl.menu_owned_labels.deinit(alloc);
+        cl.menu_filter.deinit(alloc);
         cl.search_query.deinit(alloc);
         for (cl.search_history.items) |h| alloc.free(h);
         cl.search_history.deinit(alloc);
@@ -3075,15 +3268,32 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                         }
                         const on_status = m.ev.y == (if (cl.status_top) @as(u16, 0) else cl.rows);
                         const hit_tab = if (on_status) cl.hitWindowTab(m.ev.x, m.ev.y) else null;
+                        if (m.ev.kind == mouse_press and hit_tab == null) cl.last_tab_click = null;
                         if (m.ev.kind == mouse_press and on_status and m.ev.x >= 1 and m.ev.x <= name_end) {
                             cl.openSessionMenu(sock_path, m.ev.x, m.ev.y) catch {};
                             cl.drawAll() catch {};
                         } else if ((m.ev.kind == mouse_press or m.ev.kind == mouse_drag) and m.ev.button == 0 and hit_tab != null) {
-                            // left click/drag on window tab => activate
-                            var p: [3]u8 = undefined;
-                            p[0] = @intFromEnum(protocol.Action.select_window);
-                            std.mem.writeInt(u16, p[1..3], hit_tab.?, .little);
-                            sendFrame(alloc, fd, .action, &p) catch {};
+                            // left click/drag on window tab => activate; a second click renames
+                            var renamed = false;
+                            if (m.ev.kind == mouse_press) {
+                                if (cl.last_tab_click != null and cl.last_tab_click.? == hit_tab.?) {
+                                    cl.last_tab_click = null;
+                                    cl.rename_mode = true;
+                                    cl.rename_win = hit_tab.?;
+                                    cl.rename_query.clearRetainingCapacity();
+                                    if (hit_tab.? < cl.win_names.items.len) cl.rename_query.appendSlice(alloc, cl.win_names.items[hit_tab.?]) catch {};
+                                    cl.drawAll() catch {};
+                                    renamed = true;
+                                } else {
+                                    cl.last_tab_click = hit_tab.?;
+                                }
+                            }
+                            if (!renamed) {
+                                var p: [3]u8 = undefined;
+                                p[0] = @intFromEnum(protocol.Action.select_window);
+                                std.mem.writeInt(u16, p[1..3], hit_tab.?, .little);
+                                sendFrame(alloc, fd, .action, &p) catch {};
+                            }
                         } else if (m.ev.kind == mouse_press and m.ev.button == 1 and hit_tab != null) {
                             // middle click on window tab => close
                             var p: [3]u8 = undefined;
@@ -3278,6 +3488,17 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                                 cl.drawAll() catch {};
                             }
                         },
+                        '\t' => { // complete the first word
+                            if (std.mem.indexOfScalar(u8, cl.command_query.items, ' ') == null) {
+                                var done = std.ArrayList(u8).empty;
+                                defer done.deinit(alloc);
+                                if (completeCommand(&done, alloc, cl.command_query.items)) {
+                                    cl.command_query.clearRetainingCapacity();
+                                    cl.command_query.appendSlice(alloc, done.items) catch {};
+                                }
+                                cl.drawAll() catch {};
+                            }
+                        },
                         0x10 => { // Ctrl-P older command
                             if (cl.recallCommand(alloc, true)) cl.drawAll() catch {};
                         },
@@ -3331,7 +3552,12 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                 if (cl.pane_pick_mode) {
                     if (byte == 0x1b or byte == 0x03 or byte == 0x07 or byte == 'q' or (byte == 0x04 and cl.pane_pick_len == 0)) {
                         cl.pane_pick_mode = false;
-                        cl.pane_pick_val = 0; cl.pane_pick_len = 0;
+                        cl.pane_pick_val = 0; cl.pane_pick_len = 0; cl.pane_pick_qlen = 0;
+                        cl.drawAll() catch {};
+                        continue;
+                    }
+                    if ((byte == 0x7f or byte == 0x08) and cl.pane_pick_qlen > 0) {
+                        cl.pane_pick_qlen -= 1;
                         cl.drawAll() catch {};
                         continue;
                     }
@@ -3341,9 +3567,10 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                         cl.drawAll() catch {};
                         continue;
                     }
-                    if (byte == 0x15 and cl.pane_pick_len > 0) { // Ctrl-U clear
+                    if (byte == 0x15 and (cl.pane_pick_len > 0 or cl.pane_pick_qlen > 0)) { // Ctrl-U clear
                         cl.pane_pick_val = 0;
                         cl.pane_pick_len = 0;
+                        cl.pane_pick_qlen = 0;
                         cl.drawAll() catch {};
                         continue;
                     }
@@ -3375,17 +3602,35 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                         cl.drawAll() catch {};
                         continue;
                     }
-                    if ((byte == '\r' or byte == '\n') and cl.pane_pick_len > 0) {
-                        for (cl.panes.items) |p| {
-                            if (p.id == cl.pane_pick_val) {
-                                var pb = [_]u8{ @intFromEnum(protocol.Action.select_pane), 0, 0, 0, 0 };
-                                std.mem.writeInt(u32, pb[1..5], p.id, .little);
-                                sendFrame(alloc, fd, .action, &pb) catch {};
-                                break;
+                    if ((byte == '\r' or byte == '\n') and (cl.pane_pick_len > 0 or cl.pane_pick_qlen > 0)) {
+                        var chosen: ?u32 = if (cl.pane_pick_len > 0) cl.pane_pick_val else null;
+                        if (cl.pane_pick_qlen > 0) {
+                            const q = cl.pane_pick_buf[0..cl.pane_pick_qlen];
+                            for (cl.panes.items) |p| {
+                                if (containsIgnoreCase(p.title, q)) {
+                                    chosen = p.id;
+                                    break;
+                                }
+                            }
+                        }
+                        if (chosen) |cid| {
+                            for (cl.panes.items) |p| {
+                                if (p.id == cid) {
+                                    var pb = [_]u8{ @intFromEnum(protocol.Action.select_pane), 0, 0, 0, 0 };
+                                    std.mem.writeInt(u32, pb[1..5], p.id, .little);
+                                    sendFrame(alloc, fd, .action, &pb) catch {};
+                                    break;
+                                }
                             }
                         }
                         cl.pane_pick_mode = false;
-                        cl.pane_pick_val = 0; cl.pane_pick_len = 0;
+                        cl.pane_pick_val = 0; cl.pane_pick_len = 0; cl.pane_pick_qlen = 0;
+                        cl.drawAll() catch {};
+                        continue;
+                    }
+                    if (byte >= 0x20 and byte < 0x7f and cl.pane_pick_qlen < cl.pane_pick_buf.len) {
+                        cl.pane_pick_buf[cl.pane_pick_qlen] = byte;
+                        cl.pane_pick_qlen += 1;
                         cl.drawAll() catch {};
                         continue;
                     }
@@ -3402,7 +3647,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                         cl.search_esc = 0;
                         if (byte == 'A' or byte == 'B') {
                             if (cl.recallSearch(alloc, byte == 'A')) {
-                                if (cl.search_query.items.len > 0) sendSearch(alloc, fd, if (cl.search_reverse) 1 else 0, cl.search_query.items) catch {} else { cl.search_active = false; cl.search_matches = 0; }
+                                if (cl.search_query.items.len > 0) sendSearch(alloc, fd, cl.searchDirBits(), cl.search_query.items) catch {} else { cl.search_active = false; cl.search_matches = 0; }
                                 cl.drawAll() catch {};
                             }
                         } else {
@@ -3426,7 +3671,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                         '\r', '\n' => {
                             if (cl.search_query.items.len > 0) {
                                 cl.pushSearchHistory(alloc);
-                                sendSearch(alloc, fd, if (cl.search_reverse) 1 else 0, cl.search_query.items) catch {};
+                                sendSearch(alloc, fd, cl.searchDirBits(), cl.search_query.items) catch {};
                                 cl.copy_mode = true;
                                 cl.copy_input = .{};
                             }
@@ -3445,7 +3690,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                             if (cl.search_query.items.len > 0) {
                                 while (cl.search_query.items.len > 0 and cl.search_query.items[cl.search_query.items.len - 1] == ' ') _ = cl.search_query.pop();
                                 while (cl.search_query.items.len > 0 and cl.search_query.items[cl.search_query.items.len - 1] != ' ') _ = cl.search_query.pop();
-                                if (cl.search_query.items.len > 0) sendSearch(alloc, fd, if (cl.search_reverse) 1 else 0, cl.search_query.items) catch {} else { cl.search_active = false; cl.search_matches = 0; }
+                                if (cl.search_query.items.len > 0) sendSearch(alloc, fd, cl.searchDirBits(), cl.search_query.items) catch {} else { cl.search_active = false; cl.search_matches = 0; }
                                 cl.drawAll() catch {};
                             }
                         },
@@ -3461,14 +3706,14 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                                 var i: usize = cl.search_query.items.len - 1;
                                 while (i > 0 and (cl.search_query.items[i] & 0xC0) == 0x80) i -= 1;
                                 cl.search_query.shrinkRetainingCapacity(i);
-                                if (cl.search_query.items.len > 0) sendSearch(alloc, fd, if (cl.search_reverse) 1 else 0, cl.search_query.items) catch {} else { cl.search_active = false; cl.search_matches = 0; }
+                                if (cl.search_query.items.len > 0) sendSearch(alloc, fd, cl.searchDirBits(), cl.search_query.items) catch {} else { cl.search_active = false; cl.search_matches = 0; }
                                 cl.drawAll() catch {};
                             }
                         },
                         else => {
                             if (byte >= 0x20 and byte < 0x7f) {
                                 cl.search_query.append(alloc, byte) catch {};
-                                sendSearch(alloc, fd, if (cl.search_reverse) 1 else 0, cl.search_query.items) catch {};
+                                sendSearch(alloc, fd, cl.searchDirBits(), cl.search_query.items) catch {};
                                 cl.drawAll() catch {};
                             }
                         },
@@ -3476,6 +3721,24 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                     continue;
                 }
                 if (cl.menu != null) {
+                    if (cl.menu_kind == .sessions) { // type to filter
+                        if (byte == 0x7f or byte == 0x08) {
+                            if (cl.menu_filter.items.len > 0) {
+                                var fi: usize = cl.menu_filter.items.len - 1;
+                                while (fi > 0 and (cl.menu_filter.items[fi] & 0xC0) == 0x80) fi -= 1;
+                                cl.menu_filter.shrinkRetainingCapacity(fi);
+                                cl.filterSessionMenu();
+                                cl.drawAll() catch {};
+                            }
+                            continue;
+                        }
+                        if (byte >= 0x20 and byte < 0x7f) {
+                            cl.menu_filter.append(alloc, byte) catch {};
+                            cl.filterSessionMenu();
+                            cl.drawAll() catch {};
+                            continue;
+                        }
+                    }
                     if (cl.menu_input.feed(byte)) |cmd| {
                         switch (cmd) {
                             .up => {
@@ -3502,8 +3765,8 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                                 if (cl.menu) |*menu| {
                                     const idx = menu.selected;
                                     if (cl.menu_kind == .sessions) {
-                                        if (idx < cl.menu_owned_labels.items.len) {
-                                            const target = cl.menu_owned_labels.items[idx];
+                                        if (idx < menu.items.len) {
+                                            const target = menu.items[idx].label;
                                             if (!std.mem.eql(u8, target, cl.name)) {
                                                 switch_to.* = try alloc.dupe(u8, target);
                                             }
@@ -3592,6 +3855,11 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                     }
                     // Copy-mode keys never reach the pane; they become actions.
                     if (cl.copy_input.feed(byte)) |act| {
+                        if (act == .copy_search_case_toggle) { // client-local: no server round trip
+                            cl.search_case = !cl.search_case;
+                            cl.drawAll() catch {};
+                            continue;
+                        }
                         const rep: u32 = if (countRepeatable(act)) cl.copy_input.takeCount() else blk: {
                             _ = cl.copy_input.takeCount();
                             break :blk 1;

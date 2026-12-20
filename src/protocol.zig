@@ -105,6 +105,13 @@ pub const Action = enum(u8) {
     copy_match_bracket = 89, // jump to the matching bracket under the cursor
     copy_search_word = 90, // search forward for the word under the cursor
     copy_search_word_back = 91, // search backward for the word under the cursor
+    mirror_h = 92, // mirror the layout left/right
+    mirror_v = 93, // mirror the layout top/bottom
+    copy_big_word_next = 94, // W
+    copy_big_word_prev = 95, // B
+    copy_big_word_end = 96, // E
+    copy_search_case_toggle = 97, // A: client-local, toggles case-sensitive search
+    layout_prev = 98, // cycle layout presets backward
 };
 
 pub const HelloMode = enum(u8) { attach = 0, command = 1 };
@@ -136,6 +143,8 @@ pub const CmdKind = enum(u8) {
     show_buffer = 27,
     list_buffers = 28,
     server_info = 29, // reply: version, pid, session/window/pane counts
+    save_buffer = 30, // dir = path: write the paste buffer to a file
+    load_buffer = 31, // dir = path: read a file into the paste buffer
 };
 
 /// Semantic mouse event carried by Tag.mouse:
@@ -279,6 +288,9 @@ pub const PaneSnap = struct {
     links: []const []u8 = &.{},
     title: []const u8 = "",
     border_style: u8 = 1, // 0=none 1=single 2=double 3=heavy
+    reverse_video: bool = false, // DECSCNM: draw the pane inverted
+    cursor_style: u8 = 0, // DECSCUSR
+    cursor_blink: bool = true, // ?12
     dead: bool = false,
 };
 
@@ -312,6 +324,7 @@ pub const Snapshot = struct {
     links: []const []u8 = &.{}, // OSC 8 hyperlink table (global, unused when per-pane links present)
     search_active: bool = false,
     search_matches: u16 = 0,
+    clients: u16 = 0, // attached clients for this session
 };
 
 fn w16(b: *std.ArrayList(u8), a: std.mem.Allocator, v: u16) !void {
@@ -364,6 +377,9 @@ pub fn snapshotPayloadInto(alloc: std.mem.Allocator, b: *std.ArrayList(u8), s: S
         const title = p.title[0..@min(p.title.len, std.math.maxInt(u16))]; // length is u16 on the wire
         try w16(b, alloc, @intCast(title.len)); try b.appendSlice(alloc, title);
         try b.append(alloc, p.border_style);
+        try b.append(alloc, @intFromBool(p.reverse_video));
+        try b.append(alloc, p.cursor_style);
+        try b.append(alloc, @intFromBool(p.cursor_blink));
     }
     try w16(b, alloc, @intCast(s.cwd.len)); try b.appendSlice(alloc, s.cwd);
     for (0..@as(usize, s.win_count)) |i| {
@@ -380,6 +396,7 @@ pub fn snapshotPayloadInto(alloc: std.mem.Allocator, b: *std.ArrayList(u8), s: S
     }
     try b.append(alloc, @intFromBool(s.search_active));
     try w16(b, alloc, s.search_matches);
+    try w16(b, alloc, s.clients);
 }
 
 pub fn snapshotPayload(alloc: std.mem.Allocator, s: Snapshot) ![]u8 {
@@ -476,6 +493,9 @@ pub fn parseSnapshot(alloc: std.mem.Allocator, p: []const u8) !Snapshot {
             panes[i].title = try r.take(tlen);
         }
         if (r.i + 1 <= r.p.len) panes[i].border_style = try r.rd8();
+        if (r.i + 1 <= r.p.len) panes[i].reverse_video = (try r.rd8()) != 0;
+        if (r.i + 1 <= r.p.len) panes[i].cursor_style = try r.rd8();
+        if (r.i + 1 <= r.p.len) panes[i].cursor_blink = (try r.rd8()) != 0;
     }
     var cwd: []const u8 = "";
     if (r.i + 2 <= r.p.len) {
@@ -523,11 +543,13 @@ pub fn parseSnapshot(alloc: std.mem.Allocator, p: []const u8) !Snapshot {
     }
     var search_active = false;
     var search_matches: u16 = 0;
+    var clients: u16 = 0;
     if (r.i < r.p.len) {
         search_active = (try r.rd8()) != 0;
         if (r.i + 2 <= r.p.len) search_matches = try r.rd16();
     }
-    return .{ .cols = cols, .rows = rows, .active_win = aw, .win_count = wc, .name = name, .panes = panes, .cwd = cwd, .window_names = window_names, .window_flags = window_flags, .links = links, .search_active = search_active, .search_matches = search_matches };
+    if (r.i + 2 <= r.p.len) clients = try r.rd16();
+    return .{ .cols = cols, .rows = rows, .active_win = aw, .win_count = wc, .name = name, .panes = panes, .cwd = cwd, .window_names = window_names, .window_flags = window_flags, .links = links, .search_active = search_active, .search_matches = search_matches, .clients = clients };
 }
 
 test "frame round-trip" {
@@ -631,6 +653,9 @@ test "snapshot round-trip" {
             .cur_fg = 1, .cur_bg = 2, .cur_attrs = 3, .scroll_top = 0, .scroll_bottom = 0, .saved_cx = 1, .saved_cy = 0, .alt = true, .pending_wrap = true, .saved_main = &saved,
             .copy_view = .{ .cursor_row = 3, .cursor_col = 1, .sel_row_start = 1, .sel_row_end = 4, .sel_col_start = 0, .sel_col_end = 2 },
             .mouse_mode = 0b101,
+            .reverse_video = true,
+            .cursor_style = 3,
+            .cursor_blink = false,
         },
         .{
             .id = 8, .x = 0, .y = 0, .w = 2, .h = 1, .active = false, .curx = 0, .cury = 0, .grid_cols = 2, .grid_rows = 1, .cells = &cells, .copy_offset = 5,
@@ -638,7 +663,7 @@ test "snapshot round-trip" {
     };
     const wnames = [_][]const u8{"main"};
     const wflags = [_]u8{0};
-    const snap = Snapshot{ .cols = 80, .rows = 24, .active_win = 0, .win_count = 1, .name = "s", .panes = &panes, .cwd = "/tmp/x", .window_names = &wnames, .window_flags = &wflags };
+    const snap = Snapshot{ .cols = 80, .rows = 24, .active_win = 0, .win_count = 1, .name = "s", .panes = &panes, .cwd = "/tmp/x", .window_names = &wnames, .window_flags = &wflags, .clients = 3 };
     const payload = try snapshotPayload(a, snap);
     defer a.free(payload);
     const back = try parseSnapshot(a, payload);
@@ -658,6 +683,11 @@ test "snapshot round-trip" {
     try std.testing.expectEqual(@as(u32, 1), back.panes[0].cur_fg);
     try std.testing.expectEqual(@as(u8, 3), back.panes[0].cur_attrs);
     try std.testing.expect(back.panes[0].alt and back.panes[0].pending_wrap);
+    try std.testing.expect(back.panes[0].reverse_video);
+    try std.testing.expectEqual(@as(u8, 3), back.panes[0].cursor_style);
+    try std.testing.expect(!back.panes[0].cursor_blink);
+    try std.testing.expect(back.panes[1].cursor_blink); // default preserved
+    try std.testing.expect(!back.panes[1].reverse_video); // default preserved
     try std.testing.expectEqual(@as(u21, 'm'), back.panes[0].saved_main.?[0].cp);
     try std.testing.expectEqual(@as(u32, 7), back.panes[0].id);
     try std.testing.expectEqual(@as(u21, 'x'), back.panes[0].cells[0].cp);
@@ -679,6 +709,7 @@ test "snapshot round-trip" {
     try std.testing.expectEqualStrings("/tmp/x", back.cwd);
     try std.testing.expectEqual(@as(usize, 1), back.window_names.len);
     try std.testing.expectEqualStrings("main", back.window_names[0]);
+    try std.testing.expectEqual(@as(u16, 3), back.clients);
 }
 
 test "parseSnapshot clamps out-of-range cell codepoints" {
@@ -691,8 +722,8 @@ test "parseSnapshot clamps out-of-range cell codepoints" {
     const snap = Snapshot{ .cols = 1, .rows = 1, .active_win = 0, .win_count = 1, .name = "s", .panes = &panes, .cwd = "" };
     const payload = try snapshotPayload(a, snap);
     defer a.free(payload);
-    // 1x1 pane: trailing = copy_view flag + links + title + border (6) + cwd + win flags + links + search (8)
-    const cell0 = payload.len - 14 - 19;
+    // header (12) + name "s" (1) + fixed pane fields (45) = first cell
+    const cell0 = 58;
     std.mem.writeInt(u32, payload[cell0..][0..4], 0xFFFFFFFF, .little); // first cell's cp
     const back = try parseSnapshot(a, payload);
     defer {

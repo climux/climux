@@ -243,6 +243,64 @@ fn runVersion(ctx: *cli.Context) !u8 {
     return 0;
 }
 
+fn runListCommands(ctx: *cli.Context) !u8 {
+    const a = getApp(ctx);
+    try printCommandTree(a.init.io, &root, 0);
+    return 0;
+}
+fn printCommandTree(io: std.Io, cmd: *const cli.Command, depth: usize) !void {
+    var ind: [64]u8 = undefined;
+    const indent = ind[0..@min(depth * 2, ind.len)];
+    @memset(indent, ' ');
+    var line: [512]u8 = undefined;
+    const s = std.fmt.bufPrint(&line, "{s}{s}  {s}\n", .{ indent, cmd.name, cmd.about }) catch return;
+    try std.Io.File.stdout().writeStreamingAll(io, s);
+    for (cmd.commands) |sub| try printCommandTree(io, sub, depth + 1);
+}
+
+fn runCompletion(ctx: *cli.Context) !u8 {
+    const a = getApp(ctx);
+    if (ctx.positionals.len != 1) {
+        std.debug.print("usage: climux completion bash|zsh\n", .{});
+        return 1;
+    }
+    var out = std.ArrayList(u8).empty;
+    defer out.deinit(a.alloc);
+    const shell = ctx.positionals[0];
+    if (std.mem.eql(u8, shell, "bash")) {
+        try out.appendSlice(a.alloc, "_climux() {\n    local cur\n    cur=\"${COMP_WORDS[COMP_CWORD]}\"\n    if [ \"$COMP_CWORD\" -eq 1 ]; then\n        COMPREPLY=( $(compgen -W \"");
+        for (root.commands) |cmd| {
+            try out.appendSlice(a.alloc, cmd.name);
+            try out.append(a.alloc, ' ');
+        }
+        try out.appendSlice(a.alloc, "\" -- \"$cur\") )\n        return\n    fi\n    case \"${COMP_WORDS[1]}\" in\n");
+        for (root.commands) |cmd| {
+            if (cmd.commands.len == 0) continue;
+            try out.appendSlice(a.alloc, "        ");
+            try out.appendSlice(a.alloc, cmd.name);
+            try out.appendSlice(a.alloc, ") COMPREPLY=( $(compgen -W \"");
+            for (cmd.commands) |sub| {
+                try out.appendSlice(a.alloc, sub.name);
+                try out.append(a.alloc, ' ');
+            }
+            try out.appendSlice(a.alloc, "\" -- \"$cur\") );;\n");
+        }
+        try out.appendSlice(a.alloc, "    esac\n}\ncomplete -F _climux climux\n");
+    } else if (std.mem.eql(u8, shell, "zsh")) {
+        try out.appendSlice(a.alloc, "#compdef climux\n_climux() {\n    local -a cmds\n    cmds=(");
+        for (root.commands) |cmd| {
+            try out.appendSlice(a.alloc, cmd.name);
+            try out.append(a.alloc, ' ');
+        }
+        try out.appendSlice(a.alloc, ")\n    compadd -a cmds\n}\ncompdef _climux climux\n");
+    } else {
+        std.debug.print("usage: climux completion bash|zsh\n", .{});
+        return 1;
+    }
+    try std.Io.File.stdout().writeStreamingAll(a.init.io, out.items);
+    return 0;
+}
+
 fn runShell(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
     if (ctx.positionals.len == 0) {
@@ -661,8 +719,12 @@ fn runLayoutSelect(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
     const name = if (ctx.positionals.len > 0) ctx.positionals[0] else "tiled";
     const t = if (ctx.positionals.len > 1) ctx.positionals[1] else a.default_target;
-    if (std.mem.eql(u8, name, "next")) {
-        const payload = [_]u8{@intFromEnum(protocol.Action.layout_next)};
+    if (std.mem.eql(u8, name, "next") or std.mem.eql(u8, name, "prev")) {
+        const payload = [_]u8{@intFromEnum(if (std.mem.eql(u8, name, "prev")) protocol.Action.layout_prev else protocol.Action.layout_next)};
+        return try client.runAction(a.alloc, a.sock_path, t, &payload);
+    }
+    if (std.mem.eql(u8, name, "flip-h") or std.mem.eql(u8, name, "flip-v")) {
+        const payload = [_]u8{@intFromEnum(if (std.mem.eql(u8, name, "flip-v")) protocol.Action.mirror_v else protocol.Action.mirror_h)};
         return try client.runAction(a.alloc, a.sock_path, t, &payload);
     }
     var buf = std.ArrayList(u8).empty;
@@ -885,6 +947,18 @@ fn runBufferList(ctx: *cli.Context) !u8 {
     const t = if (ctx.positionals.len > 0) ctx.positionals[0] else a.default_target;
     return try client.runCommand(a.alloc, a.sock_path, .list_buffers, t);
 }
+fn runBufferSave(ctx: *cli.Context) !u8 {
+    const a = getApp(ctx);
+    if (ctx.positionals.len == 0) { std.debug.print("climux: buffer save needs PATH [TARGET]\n", .{}); return 1; }
+    const t = if (ctx.positionals.len > 1) ctx.positionals[1] else a.default_target;
+    return try client.runCommandWithDir(a.alloc, a.sock_path, .save_buffer, t, ctx.positionals[0]);
+}
+fn runBufferLoad(ctx: *cli.Context) !u8 {
+    const a = getApp(ctx);
+    if (ctx.positionals.len == 0) { std.debug.print("climux: buffer load needs PATH [TARGET]\n", .{}); return 1; }
+    const t = if (ctx.positionals.len > 1) ctx.positionals[1] else a.default_target;
+    return try client.runCommandWithDir(a.alloc, a.sock_path, .load_buffer, t, ctx.positionals[0]);
+}
 fn runBufferShow(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
     const t = if (ctx.positionals.len > 0) ctx.positionals[0] else a.default_target;
@@ -971,9 +1045,11 @@ const client_cmd = cli.Command{ .name = "client", .about = "Manage clients", .ru
 
 const buffer_list_cmd = cli.Command{ .name = "list", .about = "List paste buffers: buffer list [TARGET]", .run = runBufferList };
 const buffer_show_cmd = cli.Command{ .name = "show", .about = "Show paste buffer: buffer show [TARGET]", .run = runBufferShow };
+const buffer_save_cmd = cli.Command{ .name = "save", .about = "Save paste buffer: buffer save PATH [TARGET]", .run = runBufferSave };
+const buffer_load_cmd = cli.Command{ .name = "load", .about = "Load paste buffer: buffer load PATH [TARGET]", .run = runBufferLoad };
 fn runBuffer(ctx: *cli.Context) !u8 { _ = ctx; std.debug.print("climux: unknown command 'buffer'\n", .{}); try buffer_cmd.printHelp(); return 1; }
 fn unknownBuffer(cmd: *const cli.Command, name: []const u8) anyerror!u8 { std.debug.print("climux: unknown command 'buffer {s}'\n", .{name}); try cmd.printHelp(); return 1; }
-const buffer_cmd = cli.Command{ .name = "buffer", .about = "Manage paste buffers", .run = runBuffer, .on_unknown_command = unknownBuffer, .commands = &.{ &buffer_list_cmd, &buffer_show_cmd } };
+const buffer_cmd = cli.Command{ .name = "buffer", .about = "Manage paste buffers", .run = runBuffer, .on_unknown_command = unknownBuffer, .commands = &.{ &buffer_list_cmd, &buffer_show_cmd, &buffer_save_cmd, &buffer_load_cmd } };
 
 const layout_new = cli.Command{ .name = "new", .about = "Register layout: layout new NAME SHELL_SCRIPT_PATH", .run = runLayoutNew };
 const layout_use = cli.Command{ .name = "use", .about = "Apply layout: layout use NAME", .run = runLayoutUse };
@@ -987,6 +1063,8 @@ const layout_cmd = cli.Command{
 
 const version_cmd = cli.Command{ .name = "version", .about = "Print version", .run = runVersion };
 const run_shell_cmd = cli.Command{ .name = "run-shell", .about = "Run a shell command: run-shell CMD...", .run = runShell };
+const list_commands_cmd = cli.Command{ .name = "list-commands", .about = "Print all commands", .run = runListCommands };
+const completion_cmd = cli.Command{ .name = "completion", .about = "Print a shell completion script: completion bash|zsh", .run = runCompletion };
 
 const session_has = cli.Command{ .name = "has", .about = "Exit 0 if session exists", .run = runSessionHas };
 const session_rename = cli.Command{ .name = "rename", .about = "Rename session: session rename OLD NEW", .run = runSessionRename };
@@ -1061,5 +1139,5 @@ const root = cli.Command{
     .about = "Terminal multiplexer",
     .run = runDefault,
     .on_unknown_command = unknownRoot,
-    .commands = &.{ &session_cmd, &attach_cmd, &window_cmd, &pane_cmd, &client_cmd, &buffer_cmd, &server_cmd, &layout_cmd, &version_cmd, &run_shell_cmd },
+    .commands = &.{ &session_cmd, &attach_cmd, &window_cmd, &pane_cmd, &client_cmd, &buffer_cmd, &server_cmd, &layout_cmd, &version_cmd, &run_shell_cmd, &list_commands_cmd, &completion_cmd },
 };
