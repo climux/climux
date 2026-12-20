@@ -1657,10 +1657,14 @@ const Client = struct {
             const wname: []const u8 = if (wi < self.win_names.items.len and self.win_names.items[wi].len > 0) self.win_names.items[wi] else "";
             const flag: u8 = if (wi < self.win_flags.items.len) self.win_flags.items[wi] else 0;
             const mark: []const u8 = if (flag & protocol.WindowFlags.bell != 0) "!" else if (flag & protocol.WindowFlags.activity != 0) "#" else "";
+            const zmark: []const u8 = if (flag & protocol.WindowFlags.zoomed != 0) "Z" else "";
+            const smark: []const u8 = if (flag & protocol.WindowFlags.sync != 0) "S" else "";
+            const rmark: []const u8 = if (flag & protocol.WindowFlags.remain_failed != 0) "X" else if (flag & protocol.WindowFlags.remain != 0) "R" else "";
+            const wnum = wi + self.base_index;
             const t = if (wname.len > 0)
-                (std.fmt.bufPrint(&tbuf, " {s}{s} ", .{ wname, mark }) catch " ? ")
+                (std.fmt.bufPrint(&tbuf, " {d}:{s}{s}{s}{s}{s} ", .{ wnum, wname, mark, zmark, smark, rmark }) catch " ? ")
             else
-                (std.fmt.bufPrint(&tbuf, " {d}{s} ", .{ wi + 1, mark }) catch " ? ");
+                (std.fmt.bufPrint(&tbuf, " {d}{s}{s}{s}{s} ", .{ wnum, mark, zmark, smark, rmark }) catch " ? ");
             const w: u16 = @intCast(@min(t.len, @as(usize, std.math.maxInt(u16))));
             if (x >= tab_x and x < tab_x + w) return wi;
             tab_x +|= w;
@@ -2616,7 +2620,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                     } else {
                         // Click on session name in status row opens session picker.
                         const name_end: u16 = @intCast(@min(cl.name.len + 1, @as(usize, std.math.maxInt(u16))));
-                        // Compute "+" tab position (after session name + window tabs).
+                        // Compute "+" tab position (must match drawStatus layout).
                         var plus_x: u16 = @intCast(@min(cl.name.len + 3, @as(usize, std.math.maxInt(u16))));
                         var wi: u16 = 0;
                         while (wi < cl.win_count) : (wi += 1) {
@@ -2624,10 +2628,14 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                             const wname: []const u8 = if (wi < cl.win_names.items.len and cl.win_names.items[wi].len > 0) cl.win_names.items[wi] else "";
                             const flag: u8 = if (wi < cl.win_flags.items.len) cl.win_flags.items[wi] else 0;
                             const mark: []const u8 = if (flag & protocol.WindowFlags.bell != 0) "!" else if (flag & protocol.WindowFlags.activity != 0) "#" else "";
+                            const zmark: []const u8 = if (flag & protocol.WindowFlags.zoomed != 0) "Z" else "";
+                            const smark: []const u8 = if (flag & protocol.WindowFlags.sync != 0) "S" else "";
+                            const rmark: []const u8 = if (flag & protocol.WindowFlags.remain_failed != 0) "X" else if (flag & protocol.WindowFlags.remain != 0) "R" else "";
+                            const wnum = wi + cl.base_index;
                             const t = if (wname.len > 0)
-                                (std.fmt.bufPrint(&tbuf, " {s}{s} ", .{ wname, mark }) catch " ? ")
+                                (std.fmt.bufPrint(&tbuf, " {d}:{s}{s}{s}{s}{s} ", .{ wnum, wname, mark, zmark, smark, rmark }) catch " ? ")
                             else
-                                (std.fmt.bufPrint(&tbuf, " {d}{s} ", .{ wi + 1, mark }) catch " ? ");
+                                (std.fmt.bufPrint(&tbuf, " {d}{s}{s}{s}{s} ", .{ wnum, mark, zmark, smark, rmark }) catch " ? ");
                             plus_x +|= @intCast(@min(t.len, @as(usize, std.math.maxInt(u16))));
                         }
                         const on_status = m.ev.y == (if (cl.status_top) @as(u16, 0) else cl.rows);
@@ -2662,7 +2670,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                         } else if (m.ev.kind == mouse_press and m.ev.button == 1 and on_status) {
                             const one = [_]u8{@intFromEnum(protocol.Action.new_window)};
                             sendFrame(alloc, fd, .action, &one) catch {};
-                        } else if (m.ev.kind == mouse_press and on_status and m.ev.x >= plus_x and m.ev.x < plus_x +| 3) {
+                        } else if (m.ev.kind == mouse_press and m.ev.button == 0 and on_status and m.ev.x >= plus_x and m.ev.x < plus_x +| 4) {
                             const one = [_]u8{@intFromEnum(protocol.Action.new_window)};
                             sendFrame(alloc, fd, .action, &one) catch {};
                         } else if (on_status and (m.ev.kind == mouse_wheel_up or m.ev.kind == mouse_wheel_down)) {
