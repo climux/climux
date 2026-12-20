@@ -450,6 +450,28 @@ test "drawPaneRows: CUP origin, SGR dedupe, padding" {
     try std.testing.expect(std.mem.indexOf(u8, out.items, "ZZ\x1b[0m  \x1b[3;3H") != null);
 }
 
+test "drawAll: narrow status row does not underflow on a mode label" {
+    const a = std.testing.allocator;
+    var cl = Client{ .alloc = a };
+    defer {
+        for (cl.panes.items) |p| { if (p.title.len > 0) a.free(p.title); p.grid.deinit(); }
+        cl.panes.deinit(a);
+        cl.draw_buf.deinit(a);
+        a.free(cl.name);
+        a.free(cl.cwd);
+    }
+    cl.cols = 20;
+    cl.rows = 5;
+    cl.name = try a.dupe(u8, "default");
+    cl.cwd = try a.dupe(u8, "/tmp");
+    const g = try vt.Grid.init(a, 6, 2);
+    try cl.panes.append(a, .{
+        .id = 1, .x = 0, .y = 0, .w = 6, .h = 2, .active = true, .grid = g,
+        .copy_view = .{ .cursor_row = 0, .cursor_col = 0, .sel_row_start = 0, .sel_row_end = 0, .sel_col_start = 0, .sel_col_end = 0 },
+    });
+    try cl.drawAll(); // used to underflow avail - mode_label.len
+}
+
 /// Copy-mode key decoder: vi keys plus the common CSI/SS3 forms. Pure, so it is
 /// unit-tested without a terminal. A trailing lone ESC is resolved by `flush`
 /// at the end of each stdin read (a sequence split across reads is misread as
@@ -530,7 +552,7 @@ const CopyInput = struct {
                         else => null,
                     };
                 }
-                if (b >= '0' and b <= '9') self.param = self.param * 10 + @as(u32, b - '0');
+                if (b >= '0' and b <= '9') self.param = self.param *| 10 +| @as(u32, b - '0');
                 return null;
             },
             .ss3 => {
@@ -627,6 +649,13 @@ test "CopyInput maps copy-mode keys and escape forms" {
     try std.testing.expectEqual(protocol.Action.copy_cancel, ci2.feed('x').?);
 }
 
+test "copy and menu CSI parameters saturate" {
+    var ci = CopyInput{};
+    for ("\x1b[4294967296") |ch| _ = ci.feed(ch);
+    var mi = MenuInput{};
+    for ("\x1b[4294967296") |ch| _ = mi.feed(ch);
+}
+
 test "clipboardSeq encodes OSC 52 with base64" {
     const a = std.testing.allocator;
     const seq = try clipboardSeq(a, "hi");
@@ -663,7 +692,7 @@ fn parseMouseAt(b: []const u8) ?struct { ev: MouseEvent, len: usize } {
         while (i < b.len) : (i += 1) {
             const ch = b[i];
             if (ch >= '0' and ch <= '9') {
-                vals[vi] = vals[vi] * 10 + (ch - '0');
+                vals[vi] = vals[vi] *| 10 +| (ch - '0');
             } else if (ch == ';') {
                 if (vi == 2) return null;
                 vi += 1;
@@ -1415,7 +1444,7 @@ const MenuInput = struct {
                         else => null,
                     };
                 }
-                if (b >= '0' and b <= '9') self.param = self.param * 10 + (b - '0');
+                if (b >= '0' and b <= '9') self.param = self.param *| 10 +| (b - '0');
                 return null;
             },
             .ss3 => {
@@ -1446,6 +1475,11 @@ fn resolveMenuItem(m: *const Menu, idx: usize) ?MenuResolve {
     const item = m.items[idx];
     if (item.action) |a| return .{ .action = a };
     return .{ .detach = {} };
+}
+
+test "parseMouseAt saturates huge SGR numbers" {
+    const r = parseMouseAt("\x1b[<4294967296;4294967296;4294967296M");
+    try std.testing.expect(r != null);
 }
 
 test "menuLayout clamps anchor and size" {
@@ -1667,12 +1701,18 @@ const Client = struct {
 
     fn utf8Cols(s: []const u8) usize {
         var w: usize = 0;
-        var i: usize = 0;
-        while (i < s.len) {
-            const b = s[i];
-            const len: usize = if (b < 0x80) 1 else if (b < 0xE0) 2 else if (b < 0xF0) 3 else 4;
-            i += @min(len, s.len - i);
-            w += 1; // 1 col per codepoint (ASCII-safe; CJK width not tracked)
+        var it: std.unicode.Utf8Iterator = .{ .bytes = s, .i = 0 };
+        while (it.nextCodepoint()) |cp| {
+            w += if (cp >= 0x1100 and (cp <= 0x115F or // Hangul Jamo
+                (cp >= 0x2E80 and cp <= 0xA4CF and cp != 0x303F) or // CJK/Radicals/Yi
+                (cp >= 0xAC00 and cp <= 0xD7A3) or // Hangul Syllables
+                (cp >= 0xF900 and cp <= 0xFAFF) or // CJK Compat Ideographs
+                (cp >= 0xFE10 and cp <= 0xFE19) or // Vertical forms
+                (cp >= 0xFE30 and cp <= 0xFE6F) or // CJK Compat Forms
+                (cp >= 0xFF00 and cp <= 0xFF60) or // Fullwidth Forms
+                (cp >= 0xFFE0 and cp <= 0xFFE6) or
+                (cp >= 0x20000 and cp <= 0x2FFFD) or
+                (cp >= 0x30000 and cp <= 0x3FFFD))) 2 else 1;
         }
         return w;
     }
@@ -1851,8 +1891,10 @@ const Client = struct {
                     (std.fmt.bufPrint(&tbuf, " {d}:{s}{s}{s}{s} ", .{ p.id, indicator, z, cm, title }) catch continue)
                 else
                     (std.fmt.bufPrint(&tbuf, " {d}{s}{s}{s} ", .{ p.id, indicator, z, cm }) catch continue);
+                var maxb: usize = @min(label.len, @as(usize, p.w));
+                while (maxb > 0 and maxb < label.len and (label[maxb] & 0xC0) == 0x80) maxb -= 1;
                 var ti2: usize = 0;
-                while (ti2 < label.len and ti2 < p.w) : (ti2 += 1) {
+                while (ti2 < maxb) : (ti2 += 1) {
                     const sx = std.fmt.bufPrint(&tmp, "\x1b[{d};{d}H", .{ by + 1, p.x + 1 + @as(u16, @intCast(ti2)) }) catch break;
                     try out.appendSlice(self.alloc, sx);
                     try out.appendSlice(self.alloc, if (p.active) "\x1b[0;1;32m" else "\x1b[0;90m");
@@ -1863,13 +1905,15 @@ const Client = struct {
         for (self.panes.items) |p| {
             if (!p.dead or p.w < 10 or p.h < 1) continue;
             var dbuf: [96]u8 = undefined;
-            const msg: []const u8 = if (p.title.len > 0)
-                (std.fmt.bufPrint(&dbuf, " pane dead ({s}) - respawn: prefix+R ", .{p.title[0..@min(p.title.len, 24)]}) catch " pane dead - respawn: prefix+R ")
-            else
-                " pane dead - respawn: prefix+R ";
-            const mw: u16 = @intCast(@min(msg.len, @as(usize, p.w)));
-            const mx: u16 = p.x + (p.w -| mw) / 2;
-            const my: u16 = p.y + p.h / 2;
+            const msg: []const u8 = if (p.title.len > 0) blk: {
+                var tlen: usize = @min(p.title.len, 24);
+                while (tlen > 0 and tlen < p.title.len and (p.title[tlen] & 0xC0) == 0x80) tlen -= 1;
+                break :blk (std.fmt.bufPrint(&dbuf, " pane dead ({s}) - respawn: prefix+R ", .{p.title[0..tlen]}) catch " pane dead - respawn: prefix+R ");
+            } else " pane dead - respawn: prefix+R ";
+            var mw: usize = @min(msg.len, @as(usize, p.w));
+            while (mw > 0 and mw < msg.len and (msg[mw] & 0xC0) == 0x80) mw -= 1;
+            const mx: u16 = p.x + (p.w -| @as(u16, @intCast(mw))) / 2;
+            const my: u16 = p.y + @min(p.h / 2, p.h -| 1);
             const ps = std.fmt.bufPrint(&tmp, "\x1b[{d};{d}H", .{ my + 1 + yoff, mx + 1 }) catch continue;
             try out.appendSlice(self.alloc, ps);
             try out.appendSlice(self.alloc, "\x1b[0;7;31m");
@@ -2200,21 +2244,25 @@ const Client = struct {
         const right = rbuf[0..rlen];
         if (right.len > 0 and col_used + 1 < self.cols) {
             const avail: usize = @as(usize, self.cols) - col_used;
-            const max_show: usize = if (avail > mode_label.len + 1) avail - mode_label.len - 1 else 0;
             // trim by UTF-8 codepoint count (ASCII-safe; avoids mid-codepoint cut)
             var show_cols: usize = 0;
             var start: usize = right.len;
-            while (start > 0 and show_cols < max_show) {
-                var j: usize = start - 1;
-                while (j > 0 and (right[j] & 0xC0) == 0x80) j -= 1;
-                start = j;
-                show_cols += 1;
+            if (avail > mode_label.len) {
+                const max_show: usize = avail - mode_label.len - 1;
+                while (start > 0 and show_cols < max_show) {
+                    var j: usize = start - 1;
+                    while (j > 0 and (right[j] & 0xC0) == 0x80) j -= 1;
+                    start = j;
+                    show_cols += 1;
+                }
             }
             const show_slice = right[start..];
-            const pad = avail - mode_label.len - show_cols;
+            const pad = avail -| mode_label.len -| show_cols;
             for (0..pad) |_| try out.append(self.alloc, ' ');
-            try out.appendSlice(self.alloc, mode_draw);
-            try out.appendSlice(self.alloc, show_slice);
+            if (avail > mode_label.len) {
+                try out.appendSlice(self.alloc, mode_draw);
+                try out.appendSlice(self.alloc, show_slice);
+            }
         } else if (col_used < self.cols) {
             const avail: usize = @as(usize, self.cols) - col_used;
             if (mode_label.len > 0 and avail > mode_label.len) {
@@ -2231,8 +2279,10 @@ const Client = struct {
             const prefix_ch: u8 = if (self.search_reverse) '?' else '/';
             const sr = std.fmt.bufPrint(&tmp, "\x1b[{d};1H{s}{c}", .{ srow, msg, prefix_ch }) catch "";
             try out.appendSlice(self.alloc, sr);
-            try out.appendSlice(self.alloc, self.search_query.items);
-            var used: usize = 1 + self.search_query.items.len;
+            var qend: usize = @min(self.search_query.items.len, self.cols -| 1);
+            while (qend > 0 and qend < self.search_query.items.len and (self.search_query.items[qend] & 0xC0) == 0x80) qend -= 1;
+            try out.appendSlice(self.alloc, self.search_query.items[0..qend]);
+            var used: usize = 1 + utf8Cols(self.search_query.items[0..qend]);
             if (self.search_active) {
                 var mbuf: [32]u8 = undefined;
                 const ms = if (self.search_matches == 0) "  [no matches]" else std.fmt.bufPrint(&mbuf, "  [{d} matches]", .{self.search_matches}) catch "  [matches]";
@@ -2249,20 +2299,26 @@ const Client = struct {
             const sr = std.fmt.bufPrint(&tmp, "\x1b[{d};1H{s}", .{ srow, msg }) catch "";
             try out.appendSlice(self.alloc, sr);
             const avail: usize = self.cols;
-            const prompt_show = prompt[0..@min(prompt.len, avail)];
+            var prompt_end: usize = @min(prompt.len, avail);
+            while (prompt_end > 0 and prompt_end < prompt.len and (prompt[prompt_end] & 0xC0) == 0x80) prompt_end -= 1;
+            const prompt_show = prompt[0..prompt_end];
             try out.appendSlice(self.alloc, prompt_show);
-            const left = avail -| prompt_show.len;
-            const qshow = self.rename_query.items[0..@min(self.rename_query.items.len, left)];
+            const left = avail -| utf8Cols(prompt_show);
+            var qend: usize = @min(self.rename_query.items.len, left);
+            while (qend > 0 and qend < self.rename_query.items.len and (self.rename_query.items[qend] & 0xC0) == 0x80) qend -= 1;
+            const qshow = self.rename_query.items[0..qend];
             try out.appendSlice(self.alloc, qshow);
-            const used: usize = prompt_show.len + qshow.len;
+            const used: usize = utf8Cols(prompt_show) + utf8Cols(qshow);
             if (used < self.cols) for (used..self.cols) |_| try out.append(self.alloc, ' ');
             try out.appendSlice(self.alloc, "\x1b[0m");
         } else if (self.command_mode) {
             const msg = "\x1b[0;1m";
             const sr = std.fmt.bufPrint(&tmp, "\x1b[{d};1H{s}:", .{ srow, msg }) catch "";
             try out.appendSlice(self.alloc, sr);
-            try out.appendSlice(self.alloc, self.command_query.items);
-            const used: usize = 1 + self.command_query.items.len;
+            var qend: usize = @min(self.command_query.items.len, self.cols -| 1);
+            while (qend > 0 and qend < self.command_query.items.len and (self.command_query.items[qend] & 0xC0) == 0x80) qend -= 1;
+            try out.appendSlice(self.alloc, self.command_query.items[0..qend]);
+            const used: usize = 1 + utf8Cols(self.command_query.items[0..qend]);
             if (used < self.cols) for (used..self.cols) |_| try out.append(self.alloc, ' ');
             try out.appendSlice(self.alloc, "\x1b[0m");
         } else if (self.confirm_mode) {
@@ -2290,17 +2346,22 @@ const Client = struct {
             const rect = menuLayout(m.*, self.cols, self.rows);
             try drawMenu(&out, self.alloc, m, rect);
         } else if (self.search_mode) {
-            const cur_col: u16 = @intCast(@min(2 + self.search_query.items.len, @as(usize, self.cols)));
+            var qend: usize = @min(self.search_query.items.len, self.cols -| 1);
+            while (qend > 0 and qend < self.search_query.items.len and (self.search_query.items[qend] & 0xC0) == 0x80) qend -= 1;
+            const cur_col: u16 = @intCast(@min(2 + utf8Cols(self.search_query.items[0..qend]), @as(usize, self.cols)));
             const cs = std.fmt.bufPrint(&tmp, "\x1b[{d};{d}H\x1b[?25h", .{ srow, cur_col }) catch "";
             try out.appendSlice(self.alloc, cs);
         } else if (self.rename_mode) {
-            const prompt_len: usize = @min("rename (empty=auto): ".len, @as(usize, self.cols));
-            const qlen: usize = @min(self.rename_query.items.len, @as(usize, self.cols) -| prompt_len);
-            const cur_col: u16 = @intCast(@min(1 + prompt_len + qlen, @as(usize, self.cols)));
+            const prompt_len: usize = @min(utf8Cols("rename (empty=auto): "), @as(usize, self.cols));
+            var qend: usize = @min(self.rename_query.items.len, @as(usize, self.cols) -| prompt_len);
+            while (qend > 0 and qend < self.rename_query.items.len and (self.rename_query.items[qend] & 0xC0) == 0x80) qend -= 1;
+            const cur_col: u16 = @intCast(@min(1 + prompt_len + utf8Cols(self.rename_query.items[0..qend]), @as(usize, self.cols)));
             const cs = std.fmt.bufPrint(&tmp, "\x1b[{d};{d}H\x1b[?25h", .{ srow, cur_col }) catch "";
             try out.appendSlice(self.alloc, cs);
         } else if (self.command_mode) {
-            const cur_col: u16 = @intCast(@min(2 + self.command_query.items.len, @as(usize, self.cols)));
+            var qend: usize = @min(self.command_query.items.len, self.cols -| 1);
+            while (qend > 0 and qend < self.command_query.items.len and (self.command_query.items[qend] & 0xC0) == 0x80) qend -= 1;
+            const cur_col: u16 = @intCast(@min(2 + utf8Cols(self.command_query.items[0..qend]), @as(usize, self.cols)));
             const cs = std.fmt.bufPrint(&tmp, "\x1b[{d};{d}H\x1b[?25h", .{ srow, cur_col }) catch "";
             try out.appendSlice(self.alloc, cs);
         } else if (self.confirm_mode) {

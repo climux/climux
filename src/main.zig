@@ -433,14 +433,12 @@ fn runPaneSend(ctx: *cli.Context) !u8 {
     var t: []const u8 = a.default_target;
     var text = std.ArrayList(u8).empty;
     defer text.deinit(a.alloc);
-    var got_target = false;
     var i: usize = 0;
     const pos = ctx.positionals;
     while (i < pos.len) : (i += 1) {
         const p = pos[i];
-        if (std.mem.eql(u8, p, "-t") and i + 1 < pos.len) { i += 1; t = pos[i]; got_target = true; continue; }
+        if (std.mem.eql(u8, p, "-t") and i + 1 < pos.len) { i += 1; t = pos[i]; continue; }
         if (std.mem.eql(u8, p, "-l")) continue; // literal (default)
-        if (!got_target and (pos.len - i > 1 or std.mem.eql(u8, a.default_target, "default"))) { t = p; got_target = true; continue; }
         if (text.items.len > 0) try text.append(a.alloc, ' ');
         try text.appendSlice(a.alloc, p);
     }

@@ -540,7 +540,8 @@ const DecodeReader = struct {
     }
 };
 
-fn decodeNode(r: *DecodeReader, alloc: std.mem.Allocator) !*Node {
+fn decodeNode(r: *DecodeReader, alloc: std.mem.Allocator, depth: usize) !*Node {
+    if (depth > max_depth) return error.BadLayout;
     const kind = r.u8v() orelse return error.BadLayout;
     switch (kind) {
         0x00 => {
@@ -551,9 +552,9 @@ fn decodeNode(r: *DecodeReader, alloc: std.mem.Allocator) !*Node {
             const v = r.u8v() orelse return error.BadLayout;
             if (v > 1) return error.BadLayout;
             const ratio = r.u16v() orelse return error.BadLayout;
-            const left = try decodeNode(r, alloc);
+            const left = try decodeNode(r, alloc, depth + 1);
             errdefer freeTree(alloc, left);
-            const right = try decodeNode(r, alloc);
+            const right = try decodeNode(r, alloc, depth + 1);
             errdefer freeTree(alloc, right);
             const n = try alloc.create(Node);
             n.* = .{ .kind = .{ .split = .{ .vertical = v == 1, .ratio = ratio, .left = left, .right = right } } };
@@ -653,16 +654,18 @@ const LParse = struct {
         return std.fmt.parseInt(u32, self.buf[start..self.pos], 10) catch null;
     }
 };
-fn parseLayoutNode(p: *LParse, alloc: std.mem.Allocator) error{ BadLayout, OutOfMemory }!*Node {
+const max_depth: usize = 64;
+fn parseLayoutNode(p: *LParse, alloc: std.mem.Allocator, depth: usize) error{ BadLayout, OutOfMemory }!*Node {
+    if (depth > max_depth) return error.BadLayout;
     const c = p.peek() orelse return error.BadLayout;
     if (c == 'V' or c == 'H') {
         _ = p.take();
         const ratio32 = p.num() orelse return error.BadLayout;
         if ((p.take() orelse 0) != '(') return error.BadLayout;
-        const left = try parseLayoutNode(p, alloc);
+        const left = try parseLayoutNode(p, alloc, depth + 1);
         errdefer freeTree(alloc, left);
         if ((p.take() orelse 0) != ',') return error.BadLayout;
-        const right = try parseLayoutNode(p, alloc);
+        const right = try parseLayoutNode(p, alloc, depth + 1);
         errdefer freeTree(alloc, right);
         if ((p.take() orelse 0) != ')') return error.BadLayout;
         const n = try alloc.create(Node);
@@ -674,7 +677,7 @@ fn parseLayoutNode(p: *LParse, alloc: std.mem.Allocator) error{ BadLayout, OutOf
 }
 pub fn parseLayoutString(s: []const u8, alloc: std.mem.Allocator) !*Node {
     var p = LParse{ .buf = s };
-    const n = try parseLayoutNode(&p, alloc);
+    const n = try parseLayoutNode(&p, alloc, 0);
     if (p.pos != p.buf.len) { freeTree(alloc, n); return error.BadLayout; }
     return n;
 }
@@ -707,7 +710,7 @@ pub fn rewriteIds(node: *Node, ids: []const u32, idx: *usize) void {
 /// Decode a pre-order encoded tree. Caller owns the returned nodes (allocated from `alloc`).
 pub fn decode(bytes: []const u8, alloc: std.mem.Allocator) !*Node {
     var r = DecodeReader{ .buf = bytes };
-    const n = try decodeNode(&r, alloc);
+    const n = try decodeNode(&r, alloc, 0);
     if (r.pos != r.buf.len) {
         freeTree(alloc, n);
         return error.BadLayout;
@@ -746,4 +749,21 @@ test "encode/decode round-trips nested split tree with ratio" {
     try std.testing.expectEqual(@as(u16, 700), r.kind.split.ratio);
     try std.testing.expectEqual(@as(u32, 2), r.kind.split.left.kind.leaf);
     try std.testing.expectEqual(@as(u32, 3), r.kind.split.right.kind.leaf);
+}
+
+test "parse and decode reject pathologically deep layouts" {
+    const a = std.testing.allocator;
+
+    var s = std.ArrayList(u8).empty;
+    defer s.deinit(a);
+    for (0..max_depth + 5) |_| try s.appendSlice(a, "H1(");
+    try s.append(a, '1');
+    for (0..max_depth + 5) |_| try s.append(a, ')');
+    try std.testing.expectError(error.BadLayout, parseLayoutString(s.items, a));
+
+    var bytes = std.ArrayList(u8).empty;
+    defer bytes.deinit(a);
+    for (0..max_depth + 5) |_| try bytes.appendSlice(a, &.{ 0x01, 0x00, 0x00, 0x00 });
+    try bytes.appendSlice(a, &.{ 0x00, 1, 0, 0, 0 });
+    try std.testing.expectError(error.BadLayout, decode(bytes.items, a));
 }

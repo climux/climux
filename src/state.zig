@@ -242,6 +242,7 @@ pub fn decode(alloc: std.mem.Allocator, bytes: []const u8) ?Snapshot {
                 var ok = true;
                 for (0..cell_count) |ci| {
                     const cp = r.u32v() orelse { ok = false; break; };
+                    if (cp > 0x10FFFF) { ok = false; break; } // restore narrows cp to u21
                     const fg = r.u32v() orelse { ok = false; break; };
                     const bg = r.u32v() orelse { ok = false; break; };
                     const ul = r.u32v() orelse { ok = false; break; };
@@ -435,6 +436,14 @@ test "state decode rejects missing/truncated/wrong-magic/wrong-version" {
     }
     // one byte short at the end
     try std.testing.expect(decode(a, bytes[0 .. bytes.len - 1]) == null);
+    // a cell codepoint outside unicode must be rejected, not narrowed later
+    const bad_cells = [_]Cell{.{ .cp = 0x110000, .fg = 0, .bg = 0, .attrs = 0 }};
+    const bad_panes = [_]Pane{.{ .id = 1, .grid_cols = 80, .grid_rows = 24, .cwd = "/x", .hist_cols = 1, .hist_cells = &bad_cells }};
+    const bad_windows = [_]Window{.{ .zoomed = false, .active_pane = 1, .tree = &tree, .panes = &bad_panes }};
+    const bad_sessions = [_]Session{.{ .name = "s", .cols = 80, .rows = 24, .active_win = 0, .windows = &bad_windows }};
+    const bad_bytes = try encode(a, .{ .sessions = &bad_sessions });
+    defer a.free(bad_bytes);
+    try std.testing.expect(decode(a, bad_bytes) == null);
     // trailing junk
     const junk = try a.alloc(u8, bytes.len + 1);
     defer a.free(junk);

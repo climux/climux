@@ -795,8 +795,9 @@ fn validValue(key: []const u8, v: []const u8) bool {
     if (std.mem.eql(u8, key, "pane-border-status")) return parsePaneBorderStatus(v) != null;
     if (std.mem.eql(u8, key, "status-position")) return parseStatusPosition(v) != null;
     if (std.mem.eql(u8, key, "status-left") or std.mem.eql(u8, key, "status-right")) {
+        // The status row intentionally supports spaces and #-tokens; only raw control bytes are unsafe.
         for (v) |b| if (b < 0x20 or b == 0x7f) return false;
-        return shellSafe(v);
+        return true;
     }
     if (std.mem.eql(u8, key, "status-interval")) {
         const n = std.fmt.parseInt(u16, v, 10) catch return false;
@@ -826,6 +827,8 @@ fn invalidValue(key: []const u8, v: []const u8) void {
         std.debug.print("climux: config: invalid 'theme' value '{s}' (expected dark|light)\n", .{v});
     } else if (std.mem.eql(u8, key, "status-position")) {
         std.debug.print("climux: config: invalid 'status-position' value '{s}' (expected top|bottom)\n", .{v});
+    } else if (std.mem.eql(u8, key, "status-left") or std.mem.eql(u8, key, "status-right")) {
+        std.debug.print("climux: config: invalid '{s}' value (control characters are not allowed)\n", .{key});
     } else if (std.mem.startsWith(u8, key, "bind_") or std.mem.startsWith(u8, key, "bind-")) {
         std.debug.print("climux: config: invalid bind action '{s}' for '{s}' (or 'none')\n", .{ v, key });
     } else if (isEnvKey(key)) {
@@ -1165,6 +1168,13 @@ test "mouse config: parse and validate" {
     try std.testing.expect(validValue("mouse", "on"));
     try std.testing.expect(validValue("mouse", "off"));
     try std.testing.expect(validValue("mouse", "1"));
+}
+
+test "status-left/right accept tokens and spaces" {
+    try std.testing.expect(validValue("status-left", "#S "));
+    try std.testing.expect(validValue("status-right", "#{cwd}"));
+    try std.testing.expect(validValue("status-left", ""));
+    try std.testing.expect(!validValue("status-left", "a\x1bb"));
 }
 
 test "bind: parsed from file" {

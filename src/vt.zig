@@ -752,9 +752,10 @@ pub const Grid = struct {
     fn scrollDown(g: *Grid, top: usize, bottom: usize, n: usize) void {
         if (bottom >= g.rows or top > bottom) return;
         const k = @min(n, bottom - top + 1);
+        if (k == 0) return;
         const w = g.cols;
-        var y = bottom + 1 - k;
-        while (y > top) : (y -= 1) {
+        var y = bottom;
+        while (y >= top + k) : (y -= 1) { // top + k >= 1, so the decrement cannot underflow
             @memcpy(g.cells[y * w .. (y + 1) * w], g.cells[(y - k) * w .. (y - k + 1) * w]);
             g.row_wrap[y] = g.row_wrap[y - k];
         }
@@ -1087,12 +1088,14 @@ pub const Grid = struct {
                 g.pending_wrap = false;
             },
             'I' => {
-                var count: usize = @intCast(@max(0, p0));
-                while (count > 0) : (count -= 1) g.nextTab();
+                const count = @min(@as(usize, @intCast(@max(0, p0))), @as(usize, g.cols)); // each tab move stops at the last column
+                var i: usize = 0;
+                while (i < count) : (i += 1) g.nextTab();
             },
             'Z' => {
-                var count: usize = @intCast(@max(0, p0));
-                while (count > 0) : (count -= 1) g.prevTab();
+                const count = @min(@as(usize, @intCast(@max(0, p0))), @as(usize, g.cols));
+                var i: usize = 0;
+                while (i < count) : (i += 1) g.prevTab();
             },
             'g' => {
                 const m = paramOr(params, 0, 0);
@@ -1919,6 +1922,32 @@ test "wrap and scroll at bottom, utf8" {
     try g.feed("g", &resp); // wraps, scrolls
     try std.testing.expectEqualStrings("d\xc3\xa9f", trimmed(g, 0, &buf));
     try std.testing.expectEqualStrings("g", trimmed(g, 1, &buf));
+}
+
+test "scrollDown clamps count and handles zero" {
+    const g = try Grid.init(std.testing.allocator, 3, 4);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(std.testing.allocator);
+    try g.feed("111\r\n222\r\n333\r\n444", &resp);
+    try g.feed("\x1b[3T", &resp); // count 3 on 4 rows used to underflow y - k
+    try std.testing.expectEqual(@as(u21, ' '), g.cells[0].cp);
+    try std.testing.expectEqual(@as(u21, '1'), g.cells[3 * 3].cp);
+    try g.feed("\x1b[99T", &resp); // more than the screen: blanks, no underflow
+    try std.testing.expectEqual(@as(u21, ' '), g.cells[3 * 3].cp);
+    try g.feed("\x1b[3;1H\x1b[99L", &resp); // IL more than the region below the cursor
+    try std.testing.expectEqual(@as(u21, ' '), g.cells[2 * 3].cp);
+}
+
+test "CHT/CBT huge repeat count is clamped" {
+    const g = try Grid.init(std.testing.allocator, 80, 4);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(std.testing.allocator);
+    try g.feed("\x1b[999999999I", &resp); // used to loop a billion times
+    try std.testing.expectEqual(@as(usize, 79), g.cx);
+    try g.feed("\x1b[999999999Z", &resp);
+    try std.testing.expectEqual(@as(usize, 0), g.cx);
 }
 
 test "selectionText extracts inclusive rect, rows joined by newline" {

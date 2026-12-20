@@ -212,8 +212,10 @@ fn totalLines(g: *vt.Grid) usize {
 /// Copy cursor initialized from the pane grid cursor (line ids absolute).
 fn initialCopyCursor(g: *vt.Grid) Pos {
     const hlen: usize = if (g.history) |h| h.len else 0;
+    const total = hlen + g.rows;
+    if (total == 0 or g.cols == 0) return .{ .line = 0, .col = 0 };
     return .{
-        .line = @min(hlen + g.cy, totalLines(g) - 1),
+        .line = @min(hlen + g.cy, total - 1),
         .col = @min(g.cx, g.cols - 1),
     };
 }
@@ -223,12 +225,18 @@ fn initialCopyCursor(g: *vt.Grid) Pos {
 fn moveCopyCursor(cp: *Copy, g: *vt.Grid, up: bool) void {
     const hlen: usize = if (g.history) |h| h.len else 0;
     const total = hlen + g.rows;
+    if (total == 0 or g.cols == 0 or g.rows == 0) {
+        cp.cursor = .{ .line = 0, .col = 0 };
+        cp.want_col = 0;
+        cp.offset = 0;
+        return;
+    }
     if (up) {
         if (cp.cursor.line > 0) cp.cursor.line -= 1;
     } else {
         if (cp.cursor.line < total - 1) cp.cursor.line += 1;
     }
-    cp.cursor.col = @min(cp.want_col, if (g.cols > 0) g.cols - 1 else 0);
+    cp.cursor.col = @min(cp.want_col, g.cols - 1);
     const top_id = hlen - @min(cp.offset, hlen);
     if (cp.cursor.line < top_id) {
         cp.offset = @min(cp.offset + (top_id - cp.cursor.line), hlen);
@@ -240,6 +248,7 @@ fn moveCopyCursor(cp: *Copy, g: *vt.Grid, up: bool) void {
 /// Selection bounding box (anchor..cursor, inclusive) mapped to copy-viewport
 /// coords, clamped to the grid. Rows/cols are viewport indices.
 fn selectionRect(g: *vt.Grid, anchor: Pos, cursor: Pos, off: usize, linewise: bool) SelRect {
+    if (g.rows == 0 or g.cols == 0) return .{ .x0 = 0, .x1 = 0, .y0 = 0, .y1 = 0 };
     const hlen: usize = if (g.history) |h| h.len else 0;
     const top_id: usize = hlen - @min(off, hlen);
     var al = anchor.line;
@@ -261,13 +270,14 @@ fn selectionRect(g: *vt.Grid, anchor: Pos, cursor: Pos, off: usize, linewise: bo
     if (x1 < x0) x1 = x0;
     if (linewise) {
         x0 = 0;
-        x1 = if (g.cols > 0) g.cols - 1 else 0;
+        x1 = g.cols - 1;
     }
     return .{ .x0 = x0, .x1 = x1, .y0 = y0, .y1 = y1 };
 }
 
 /// Map an absolute position to copy-viewport coords.
 fn viewportPos(g: *vt.Grid, pos: Pos, off: usize) VPos {
+    if (g.rows == 0 or g.cols == 0) return .{ .row = 0, .col = 0 };
     const hlen: usize = if (g.history) |h| h.len else 0;
     const top_id: usize = hlen - @min(off, hlen);
     var y = pos.line -| top_id;
@@ -279,6 +289,10 @@ fn viewportPos(g: *vt.Grid, pos: Pos, off: usize) VPos {
 
 /// Absolute position of a copy-viewport cell.
 fn cellPos(g: *vt.Grid, off: usize, row: usize, col: usize) Pos {
+    if (g.rows == 0 or g.cols == 0) {
+        const hlen: usize = if (g.history) |h| h.len else 0;
+        return .{ .line = hlen - @min(off, hlen), .col = 0 };
+    }
     const hlen: usize = if (g.history) |h| h.len else 0;
     const top_id: usize = hlen - @min(off, hlen);
     return .{ .line = top_id + @min(row, g.rows - 1), .col = @min(col, g.cols - 1) };
@@ -1818,15 +1832,22 @@ pub const Server = struct {
     fn handleHello(s: *Server, cl: *Client, payload: []const u8) !void {
         const h = protocol.parseHello(payload) catch {
             s.sendText(cl.fd, .err, "bad hello");
+            cl.close_after = true;
             return;
         };
         s.served = true;
         cl.greeted = true;
-        if (h.name.len > 64) { s.sendText(cl.fd, .err, "name too long"); return; }
+        if (h.name.len > 64) { s.sendText(cl.fd, .err, "name too long"); cl.close_after = true; return; }
         const cols = clampSize(h.cols, 80);
         const rows = clampSize(h.rows, 24);
         switch (h.mode) {
             .attach => {
+                if (h.name.len == 0) { s.sendText(cl.fd, .err, "bad name"); cl.close_after = true; return; }
+                for (h.name) |ch| if (ch < 0x21 or ch == 0x7f) {
+                    s.sendText(cl.fd, .err, "bad name");
+                    cl.close_after = true;
+                    return;
+                };
                 const sess = s.findSession(h.name) orelse try s.newSession(h.name, cols, rows, if (h.dir.len > 0) h.dir else null);
                 if (h.detach_others) {
                     for (s.clients.items) |c2| {
@@ -2255,7 +2276,7 @@ pub const Server = struct {
                     .do_action => {
                         const t = s.resolveTarget(if (h.name.len > 0) h.name else "default") orelse { s.sendText(cl.fd, .err, "no such session"); cl.close_after = true; return; };
                         if (h.dir.len == 0) { s.sendText(cl.fd, .err, "missing action"); cl.close_after = true; return; }
-                        const act: protocol.Action = @enumFromInt(h.dir[0]);
+                        const act: protocol.Action = std.enums.fromInt(protocol.Action, h.dir[0]) orelse { s.sendText(cl.fd, .err, "unknown action"); cl.close_after = true; return; };
                         const adir = h.dir;
                         if (act == .resize_pane) {
                             if (adir.len >= 3) {
@@ -4652,6 +4673,64 @@ test "integration: paste_buffer no-op without buffer" {
     try sendAction(alloc, fd, .copy_mode);
     snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
     freeSnapshot(alloc, snap);
+}
+
+test "integration: invalid session name is rejected" {
+    const alloc = std.testing.allocator;
+    var path_buf: [128]u8 = undefined;
+    const path = std.fmt.bufPrint(&path_buf, "/tmp/climux-it-badname-{d}.sock", .{pty.myPid()}) catch unreachable;
+    const pid = try spawnTestServer(path);
+    defer killServerChild(pid);
+    const fd = try connectRetry(path);
+    defer pty.closeFd(fd);
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(alloc);
+    const payload = try protocol.helloPayload(alloc, .{ .mode = .attach, .cmd = .none, .cols = 80, .rows = 24, .name = "bad\x1bname" });
+    defer alloc.free(payload);
+    try sendTag(alloc, fd, .hello, payload);
+    const err = (try waitFrameTag(alloc, fd, &buf, .err, 40)) orelse return error.ErrTimeout;
+    defer alloc.free(err.payload);
+    try std.testing.expectError(error.Closed, readFrameTimeout(fd, &buf, alloc, 1000));
+}
+
+test "integration: bad hello is answered then closed" {
+    const alloc = std.testing.allocator;
+    var path_buf: [128]u8 = undefined;
+    const path = std.fmt.bufPrint(&path_buf, "/tmp/climux-it-badhello-{d}.sock", .{pty.myPid()}) catch unreachable;
+    const pid = try spawnTestServer(path);
+    defer killServerChild(pid);
+    const fd = try connectRetry(path);
+    defer pty.closeFd(fd);
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(alloc);
+    const payload = try protocol.helloPayload(alloc, .{ .mode = .attach, .cmd = .none, .cols = 80, .rows = 24, .name = "x" });
+    defer alloc.free(payload);
+    @constCast(payload)[0] = protocol.version + 1; // wrong protocol version
+    try sendTag(alloc, fd, .hello, payload);
+    const err = (try waitFrameTag(alloc, fd, &buf, .err, 40)) orelse return error.ErrTimeout;
+    defer alloc.free(err.payload);
+    try std.testing.expectError(error.Closed, readFrameTimeout(fd, &buf, alloc, 1000)); // server must close
+}
+
+test "integration: unknown action byte is rejected, not a panic" {
+    const alloc = std.testing.allocator;
+    var path_buf: [128]u8 = undefined;
+    const path = std.fmt.bufPrint(&path_buf, "/tmp/climux-it-badaction-{d}.sock", .{pty.myPid()}) catch unreachable;
+    const pid = try spawnTestServer(path);
+    defer killServerChild(pid);
+    const fd = try connectRetry(path);
+    defer pty.closeFd(fd);
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(alloc);
+    try sendHello(alloc, fd, "badact", 80, 24);
+    const snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    freeSnapshot(alloc, snap);
+    const bad = [_]u8{200};
+    const payload = try protocol.helloPayload(alloc, .{ .mode = .command, .cmd = .do_action, .cols = 80, .rows = 24, .name = "badact", .dir = &bad });
+    defer alloc.free(payload);
+    try sendTag(alloc, fd, .hello, payload);
+    const err = (try waitFrameTag(alloc, fd, &buf, .err, 40)) orelse return error.ErrTimeout;
+    defer alloc.free(err.payload);
 }
 
 test "integration: wheel does not enter copy mode on alt screen" {

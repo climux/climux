@@ -128,6 +128,13 @@ pub fn socketPath(alloc: std.mem.Allocator) ![]u8 {
 /// Resolve socket path. `socket_path` (-S) wins as a full path; `socket_name` (-L)
 /// selects `<runtime>/climux-<name>-<uid>.sock`; then CLIMUX_SOCKET; then default.
 pub fn socketPathNamed(alloc: std.mem.Allocator, socket_name: ?[]const u8, socket_path: ?[]const u8) ![]u8 {
+    const p = try socketPathNamedInner(alloc, socket_name, socket_path);
+    errdefer alloc.free(p);
+    if (p.len >= un_path_max) return error.SocketPathTooLong; // fail here, not after a doomed server spawn
+    return p;
+}
+
+fn socketPathNamedInner(alloc: std.mem.Allocator, socket_name: ?[]const u8, socket_path: ?[]const u8) ![]u8 {
     if (socket_path) |p| {
         if (p.len > 0) return alloc.dupe(u8, p);
     }
@@ -409,6 +416,14 @@ test "phase0 probe: poll listener+pty master, marker, winsize round-trip" {
     }
     try std.testing.expect(seen_listener);
     try std.testing.expect(seen_marker);
+}
+
+test "socketPathNamed rejects paths that do not fit sun_path" {
+    const a = std.testing.allocator;
+    try std.testing.expectError(error.SocketPathTooLong, socketPathNamed(a, null, "x" ** 200));
+    const p = try socketPathNamed(a, null, "/tmp/x.sock");
+    defer a.free(p);
+    try std.testing.expectEqualStrings("/tmp/x.sock", p);
 }
 
 test "validSocketName" {
