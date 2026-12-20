@@ -488,6 +488,12 @@ test "tab start keeps the active tab visible" {
     cl.win = 0;
     cl.cols = 1;
     try std.testing.expectEqual(@as(u16, 0), cl.tabStart(0)); // never hides the active tab
+    cl.win = 8;
+    cl.cols = 12;
+    cl.tab_scroll = -2;
+    try std.testing.expectEqual(@as(u16, 3), cl.tabStart(0)); // manual scroll shows earlier tabs
+    cl.tab_scroll = 5;
+    try std.testing.expectEqual(@as(u16, 5), cl.tabStart(0)); // clamped: active stays visible
 }
 
 test "#h shortens the hostname at the first dot" {
@@ -880,6 +886,31 @@ test "drawPaneRows applies DECSCNM by swapping colors" {
     defer out.deinit(a);
     try drawPaneRows(&out, a, .{ .id = 1, .x = 0, .y = 0, .w = 1, .h = 1, .active = true, .grid = g, .reverse_video = true }, 0);
     try std.testing.expect(std.mem.indexOf(u8, out.items, "\x1b[0;34;41m") != null); // fg<->bg
+}
+
+test "fuzz: mouse, copy, menu and paste parsers do not panic" {
+    const a = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x9e3779b9);
+    const rnd = prng.random();
+    const alphabet = "\x1b[<M m;~0123456789ABCDHFqjkfbdyYvVr%*# \\x20\\x7f\\x08\\x00\\xff";
+    var it: usize = 0;
+    while (it < 500) : (it += 1) {
+        var chunk: [32]u8 = undefined;
+        const n = rnd.intRangeAtMost(usize, 1, chunk.len);
+        for (chunk[0..n]) |*b| b.* = alphabet[rnd.intRangeLessThan(usize, 0, alphabet.len)];
+        _ = parseMouseAt(chunk[0..n]);
+        var ci = CopyInput{};
+        for (chunk[0..n]) |b| _ = ci.feed(b);
+        _ = ci.flush();
+        var mi = MenuInput{};
+        for (chunk[0..n]) |b| _ = mi.feed(b);
+        _ = mi.flush();
+        var cl = Client{ .alloc = a };
+        defer cl.paste_buf.deinit(a);
+        var out = std.ArrayList(u8).empty;
+        defer out.deinit(a);
+        filterPaste(&cl, a, -1, chunk[0..n], &out);
+    }
 }
 
 test "clipboardSeq encodes OSC 52 with base64" {
@@ -1624,6 +1655,12 @@ fn menuLayout(m: Menu, cols: u16, rows: u16) Rect {
     return .{ .x = x, .y = y, .w = w, .h = h };
 }
 
+/// First visible menu row, so the selected item stays inside the box.
+fn menuStart(m: *const Menu, max_rows: usize) usize {
+    if (max_rows == 0 or m.items.len <= max_rows or m.selected < max_rows) return 0;
+    return @min(m.selected - max_rows + 1, m.items.len - max_rows);
+}
+
 fn drawMenu(out: *std.ArrayList(u8), alloc: std.mem.Allocator, m: *const Menu, rect: Rect) !void {
     if (rect.w < 2 or rect.h < 2 or m.items.len == 0) return;
     var cup: [32]u8 = undefined;
@@ -1634,14 +1671,15 @@ fn drawMenu(out: *std.ArrayList(u8), alloc: std.mem.Allocator, m: *const Menu, r
     for (0..inner) |_| try out.appendSlice(alloc, "─");
     try out.appendSlice(alloc, "┐");
     const max_rows: usize = @min(@as(usize, rect.h) - 2, m.items.len);
+    const start = menuStart(m, max_rows);
     var i: usize = 0;
     while (i < max_rows) : (i += 1) {
         s = std.fmt.bufPrint(&cup, "\x1b[{d};{d}H", .{ rect.y + 1 + @as(u16, @intCast(i + 1)), rect.x + 1 }) catch continue;
         try out.appendSlice(alloc, s);
         try out.appendSlice(alloc, "\x1b[0m│");
-        const sel = i == m.selected;
+        const sel = start + i == m.selected;
         if (sel) try out.appendSlice(alloc, "\x1b[0;7m");
-        const label = m.items[i].label;
+        const label = m.items[start + i].label;
         const n: usize = @min(label.len, inner);
         try out.appendSlice(alloc, label[0..n]);
         for (n..inner) |_| try out.append(alloc, ' ');
@@ -1767,6 +1805,20 @@ test "session menu filters by typed query" {
     cl.menu_filter.clearRetainingCapacity();
     cl.filterSessionMenu();
     try std.testing.expectEqual(@as(usize, 3), cl.menu.?.items.len);
+}
+
+test "menuStart keeps the selected item visible" {
+    var items: [10]MenuItem = undefined;
+    for (&items, 0..) |*it2, i| it2.* = .{ .label = if (i == 0) "a" else "b" };
+    var m = Menu{ .items = &items, .selected = 0, .x = 0, .y = 0 };
+    try std.testing.expectEqual(@as(usize, 0), menuStart(&m, 5));
+    m.selected = 4;
+    try std.testing.expectEqual(@as(usize, 0), menuStart(&m, 5));
+    m.selected = 5;
+    try std.testing.expectEqual(@as(usize, 1), menuStart(&m, 5));
+    m.selected = 9;
+    try std.testing.expectEqual(@as(usize, 5), menuStart(&m, 5));
+    try std.testing.expectEqual(@as(usize, 0), menuStart(&m, 0));
 }
 
 test "menuLayout clamps anchor and size" {
@@ -1962,6 +2014,7 @@ const Client = struct {
     menu_filter: std.ArrayList(u8) = .empty, // session picker type-to-filter query
     last_tab_click: ?u16 = null, // double-click detection for window tabs
     drag_tab_from: ?u16 = null, // window tab being dragged to reorder
+    tab_scroll: i16 = 0, // manual shift of the tab strip (negative = earlier tabs)
     search_mode: bool = false,
     search_esc: u8 = 0, // 1=ESC, 2=ESC[ while recalling search history
     search_history: std.ArrayList([]u8) = .empty,
@@ -2130,7 +2183,9 @@ fn utf8Cols(s: []const u8) usize {
     fn hitWindowTab(self: *const Client, x: u16, y: u16) ?u16 {
         const srow: u16 = if (self.status_top) 0 else self.rows;
         if (y != srow) return null;
-        var tab_x: u16 = @intCast(@min(self.statusLeftWidth(), @as(usize, std.math.maxInt(u16))));
+        const base_x: u16 = @intCast(@min(self.statusLeftWidth(), @as(usize, std.math.maxInt(u16))));
+        var tab_x: u16 = base_x;
+        const start = self.tabStart(base_x);
         var wi: u16 = 0;
         while (wi < self.win_count) : (wi += 1) {
             var tbuf: [96]u8 = undefined;
@@ -2146,7 +2201,8 @@ fn utf8Cols(s: []const u8) usize {
             else
                 (std.fmt.bufPrint(&tbuf, " {d}{s}{s}{s}{s} ", .{ wnum, mark, zmark, smark, rmark }) catch " ? ");
             const w: u16 = @intCast(@min(t.len, @as(usize, std.math.maxInt(u16))));
-            if (x >= tab_x and x < tab_x + w) return wi;
+            if (wi < start) continue;
+            if (x >= tab_x and x < tab_x +| w) return wi;
             tab_x +|= w;
         }
         return null;
@@ -2160,7 +2216,7 @@ fn utf8Cols(s: []const u8) usize {
         const row: usize = y - (rect.y + 1);
         const max_rows: usize = @min(@as(usize, rect.h) - 2, self.menu.?.items.len);
         if (row >= max_rows) return null;
-        return row;
+        return menuStart(&self.menu.?, max_rows) + row;
     }
 
     fn activePane(self: *const Client) ?PaneState {
@@ -2252,7 +2308,7 @@ fn statusPad(avail: usize, label_len: usize, show: usize) usize {
 }
 
     /// One status-row window tab, formatted into `tbuf`.
-    fn tabText(self: *Client, widx: u16, tbuf: []u8) []const u8 {
+    fn tabText(self: *const Client, widx: u16, tbuf: []u8) []const u8 {
         const wname: []const u8 = if (widx < self.win_names.items.len and self.win_names.items[widx].len > 0) self.win_names.items[widx] else "";
         const flag: u8 = if (widx < self.win_flags.items.len) self.win_flags.items[widx] else 0;
         const mark: []const u8 = if (flag & protocol.WindowFlags.bell != 0) "!" else if (flag & protocol.WindowFlags.activity != 0) "#" else "";
@@ -2266,7 +2322,7 @@ fn statusPad(avail: usize, label_len: usize, show: usize) usize {
             (std.fmt.bufPrint(tbuf, " {d}{s}{s}{s}{s} ", .{ wnum, mark, zmark, smark, rmark }) catch " ? ");
     }
     /// First visible tab: walk back from the active tab while the tabs fit.
-    fn tabStart(self: *Client, col_used: usize) u16 {
+    fn tabStart(self: *const Client, col_used: usize) u16 {
         if (self.win >= self.win_count) return 0;
         var tbuf: [96]u8 = undefined;
         var total: usize = col_used + self.tabText(self.win, &tbuf).len;
@@ -2277,7 +2333,8 @@ fn statusPad(avail: usize, label_len: usize, show: usize) usize {
             total += w;
             start -= 1;
         }
-        return start;
+        const shifted = @as(i32, start) + self.tab_scroll;
+        return @intCast(std.math.clamp(shifted, 0, @as(i32, start)));
     }
 
     fn pushCommandHistory(self: *Client, alloc: std.mem.Allocator, line: []const u8) void {
@@ -2494,7 +2551,12 @@ fn statusPad(avail: usize, label_len: usize, show: usize) usize {
                 var n: usize = @min(ln.len, innerw);
                 while (n > 0 and n < ln.len and (ln[n] & 0xC0) == 0x80) n -= 1;
                 try out.appendSlice(self.alloc, ln[0..n]);
-                for (n..innerw) |_| try out.append(self.alloc, ' ');
+                const more = self.help_off + max_rows_h < hlines.len;
+                for (n..innerw) |px| {
+                    if (more and li + 1 == max_rows_h and px + 1 == innerw) {
+                        try out.appendSlice(self.alloc, "▼");
+                    } else try out.append(self.alloc, ' ');
+                }
                 try out.appendSlice(self.alloc, "│");
             }
             ps2 = std.fmt.bufPrint(&cup2, "\x1b[{d};{d}H", .{ by + 1 + @as(u16, @intCast(max_rows_h + 1)), bx + 1 }) catch "";
@@ -2784,11 +2846,20 @@ fn statusPad(avail: usize, label_len: usize, show: usize) usize {
                     show_cols += 1;
                 }
             }
+            // make room for a leading ellipsis when the head is hidden
+            if (start > 0 and show_cols > 0) {
+                var j = start + 1;
+                while (j < right.len and (right[j] & 0xC0) == 0x80) j += 1;
+                start = @min(j, right.len);
+                show_cols -= 1;
+            }
+            const ell: []const u8 = if (start > 0 and start < right.len) "…" else "";
             const show_slice = right[start..];
-            const pad = statusPad(avail, mode_label.len, show_cols);
+            const pad = statusPad(avail, mode_label.len, show_cols + ell.len);
             for (0..pad) |_| try out.append(self.alloc, ' ');
             if (avail > mode_label.len) {
                 try out.appendSlice(self.alloc, mode_draw);
+                try out.appendSlice(self.alloc, ell);
                 try out.appendSlice(self.alloc, show_slice);
             }
         } else if (col_used < self.cols) {
@@ -3321,6 +3392,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                         const name_end: u16 = @intCast(@min(cl.name.len + 1, @as(usize, std.math.maxInt(u16))));
                         // Compute "+" tab position (must match drawStatus layout).
                         var plus_x: u16 = @intCast(@min(cl.statusLeftWidth(), @as(usize, std.math.maxInt(u16))));
+                        const tab_first = cl.tabStart(plus_x);
                         var wi: u16 = 0;
                         while (wi < cl.win_count) : (wi += 1) {
                             var tbuf: [96]u8 = undefined;
@@ -3335,7 +3407,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                                 (std.fmt.bufPrint(&tbuf, " {d}:{s}{s}{s}{s}{s} ", .{ wnum, wname, mark, zmark, smark, rmark }) catch " ? ")
                             else
                                 (std.fmt.bufPrint(&tbuf, " {d}{s}{s}{s}{s} ", .{ wnum, mark, zmark, smark, rmark }) catch " ? ");
-                            plus_x +|= @intCast(@min(t.len, @as(usize, std.math.maxInt(u16))));
+                            if (wi >= tab_first) plus_x +|= @intCast(@min(t.len, @as(usize, std.math.maxInt(u16))));
                         }
                         const on_status = m.ev.y == (if (cl.status_top) @as(u16, 0) else cl.rows);
                         const hit_tab = if (on_status) cl.hitWindowTab(m.ev.x, m.ev.y) else null;
@@ -3399,6 +3471,9 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                         } else if (m.ev.kind == mouse_press and m.ev.button == 0 and on_status and m.ev.x >= plus_x and m.ev.x < plus_x +| 4) {
                             const one = [_]u8{@intFromEnum(protocol.Action.new_window)};
                             sendFrame(alloc, fd, .action, &one) catch {};
+                        } else if (on_status and (m.ev.kind == mouse_wheel_up or m.ev.kind == mouse_wheel_down) and m.ev.x >= plus_x -| 4 and m.ev.x < plus_x) {
+                            if (m.ev.kind == mouse_wheel_up) cl.tab_scroll -|= 1 else cl.tab_scroll +|= 1;
+                            cl.drawAll() catch {};
                         } else if (on_status and (m.ev.kind == mouse_wheel_up or m.ev.kind == mouse_wheel_down) and m.ev.x >= 1 and m.ev.x <= name_end) {
                             // wheel over the session name cycles sessions
                             const sraw: []const u8 = queryCommand(alloc, sock_path, .list_sessions, "") catch "";

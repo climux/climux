@@ -2352,8 +2352,8 @@ pub const Server = struct {
                             const is_last = win.last_pane != 0 and p.id == win.last_pane and p.id != win.active_pane;
                             const dead_s: []const u8 = if (p.dead and p.grid.title.len > 0) p.grid.title else "dead";
                             const show_title = title.len > 0 and !(p.dead and p.grid.title.len > 0);
-                            const line = std.fmt.bufPrint(&tmp, "{d}.{d}: pid={d} id={d} [{d}x{d}]{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}\n", .{ win_idx, idx, p.pid, p.id, p.grid.cols, p.grid.rows, if (p.id == win.active_pane) " (active)" else "", if (is_last) " (last)" else "", if (p.dead) " (" else "", if (p.dead) dead_s else "", if (p.dead) ")" else "", if (zoomed) " (zoomed)" else "", if (in_copy) " (copy)" else "", if (win.sync) " (sync)" else "", if (show_title) " " else "", if (show_title) title else "", if (cwd.len > 0) " " else "", if (cwd.len > 0) cwd else "" }) catch
-                                (std.fmt.bufPrint(&tmp, "{d}.{d}: pid={d} id={d} [{d}x{d}]{s}{s}{s}{s}{s}{s}{s}{s}\n", .{ win_idx, idx, p.pid, p.id, p.grid.cols, p.grid.rows, if (p.id == win.active_pane) " (active)" else "", if (is_last) " (last)" else "", if (p.dead) " (" else "", if (p.dead) dead_s else "", if (p.dead) ")" else "", if (zoomed) " (zoomed)" else "", if (in_copy) " (copy)" else "", if (win.sync) " (sync)" else "" }) catch "");
+                            const line = std.fmt.bufPrint(&tmp, "{d}.{d}: pid={d} id={d} [{d}x{d}]{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}\n", .{ win_idx, idx, p.pid, p.id, p.grid.cols, p.grid.rows, if (p.id == win.active_pane) " (active)" else "", if (is_last) " (last)" else "", if (p.dead) " (" else "", if (p.dead) dead_s else "", if (p.dead) ")" else "", if (zoomed) " (zoomed)" else "", if (in_copy) " (copy)" else "", if (win.sync) " (sync)" else "", if (p.pipe_fd >= 0) " (piped)" else "", if (show_title) " " else "", if (show_title) title else "", if (cwd.len > 0) " " else "", if (cwd.len > 0) cwd else "" }) catch
+                                (std.fmt.bufPrint(&tmp, "{d}.{d}: pid={d} id={d} [{d}x{d}]{s}{s}{s}{s}{s}{s}{s}{s}{s}\n", .{ win_idx, idx, p.pid, p.id, p.grid.cols, p.grid.rows, if (p.id == win.active_pane) " (active)" else "", if (is_last) " (last)" else "", if (p.dead) " (" else "", if (p.dead) dead_s else "", if (p.dead) ")" else "", if (zoomed) " (zoomed)" else "", if (in_copy) " (copy)" else "", if (win.sync) " (sync)" else "", if (p.pipe_fd >= 0) " (piped)" else "" }) catch "");
                             try out.appendSlice(s.alloc, line);
                             idx += 1;
                         }
@@ -3381,7 +3381,8 @@ pub const Server = struct {
                         const win = p.window;
                         const is_active_win = (sess.windows.items.len > 0 and sess.windows.items[@min(sess.active_win, sess.windows.items.len - 1)] == win);
                         if (!is_active_win and win.monitor_activity) win.activity = true;
-                        if (std.mem.indexOfScalar(u8, data, 0x07) != null) {
+                        const had_bel = std.mem.indexOfScalar(u8, data, 0x07) != null;
+                        if (had_bel) {
                             const active_pane = s.activePane(sess);
                             if (!is_active_win) {
                                 if (win.monitor_bell) win.bell = true;
@@ -3395,6 +3396,12 @@ pub const Server = struct {
                         const sync_before = p.grid.sync_update;
                         p.grid.sync_seen = false;
                         p.grid.feed(data, &s.resp_scratch) catch {};
+                        if (p.grid.notify) { // OSC 9: ring like a BEL (BEL-terminated already rang)
+                            p.grid.notify = false;
+                            if (!had_bel and is_active_win and s.activePane(sess) == p) {
+                                for (s.clients.items) |cl| if (attachedTo(cl, sess)) s.sendFrame(cl.fd, .bell, "");
+                            } else if (!had_bel and win.monitor_bell) win.bell = true;
+                        }
                         if (p.grid.clipboard) |clip| {
                             p.grid.clipboard = null;
                             defer p.grid.alloc.free(clip);
@@ -5039,6 +5046,9 @@ test "integration: active pane bell reaches the client" {
     try sendTag(alloc, fd, .input, "printf '\\a'\n");
     const bell = (try waitFrameTag(alloc, fd, &buf, .bell, 40)) orelse return error.BellTimeout;
     alloc.free(bell.payload);
+    try sendTag(alloc, fd, .input, "printf '\\033]9;hi\\033\\\\'\n"); // OSC 9 with ST
+    const nbell = (try waitFrameTag(alloc, fd, &buf, .bell, 40)) orelse return error.BellTimeout;
+    alloc.free(nbell.payload);
 }
 
 test "integration: alternate scroll forwards wheel as arrows" {

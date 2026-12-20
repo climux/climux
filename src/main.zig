@@ -1148,6 +1148,11 @@ const completion_cmd = cli.Command{ .name = "completion", .about = "Print a shel
 const source_file_top_cmd = cli.Command{ .name = "source-file", .about = "Load a config file: source-file PATH", .run = runSourceFile };
 const set_alias_cmd = cli.Command{ .name = "set", .about = "Set a config key: set KEY VALUE", .run = runSetAlias };
 const show_alias_cmd = cli.Command{ .name = "show", .about = "Show config: show [KEY...]", .run = runShowAlias };
+// tmux-style top-level aliases
+const kill_server_alias = cli.Command{ .name = "kill-server", .about = "Stop server", .run = runServerKill };
+const ls_alias = cli.Command{ .name = "ls", .about = "List sessions", .run = runSessionList };
+const list_sessions_alias = cli.Command{ .name = "list-sessions", .about = "List sessions", .run = runSessionList };
+const detach_client_alias = cli.Command{ .name = "detach-client", .about = "Detach attached clients", .run = runSessionDetach };
 
 const session_has = cli.Command{ .name = "has", .about = "Exit 0 if session exists", .run = runSessionHas };
 const session_rename = cli.Command{ .name = "rename", .about = "Rename session: session rename OLD NEW", .run = runSessionRename };
@@ -1222,5 +1227,5 @@ const root = cli.Command{
     .about = "Terminal multiplexer",
     .run = runDefault,
     .on_unknown_command = unknownRoot,
-    .commands = &.{ &session_cmd, &attach_cmd, &window_cmd, &pane_cmd, &client_cmd, &buffer_cmd, &server_cmd, &layout_cmd, &version_cmd, &run_shell_cmd, &list_commands_cmd, &completion_cmd, &source_file_top_cmd, &set_alias_cmd, &show_alias_cmd },
+    .commands = &.{ &session_cmd, &attach_cmd, &window_cmd, &pane_cmd, &client_cmd, &buffer_cmd, &server_cmd, &layout_cmd, &version_cmd, &run_shell_cmd, &list_commands_cmd, &completion_cmd, &source_file_top_cmd, &set_alias_cmd, &show_alias_cmd, &kill_server_alias, &ls_alias, &list_sessions_alias, &detach_client_alias },
 };

@@ -1194,8 +1194,15 @@ fn runCommandTo(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.En
         return editKey(alloc, io, env, args[1], null);
     }
     if (std.mem.eql(u8, verb, "get")) {
-        if (args.len < 2) return usageErr("get <key>...");
-        for (args[1..]) |k| {
+        var keys = args[1..];
+        const verbose = keys.len > 0 and std.mem.eql(u8, keys[0], "-v");
+        if (verbose) keys = keys[1..];
+        if (keys.len == 0) return usageErr("get [-v] <key>...");
+        for (keys) |k| {
+            if (verbose) {
+                try out.writeStreamingAll(io, k);
+                try out.writeStreamingAll(io, "=");
+            }
             const rc = try show(alloc, io, env, out, k);
             if (rc != 0) return rc;
         }
@@ -1644,6 +1651,8 @@ test "runCommand: get/list read settings values" {
     try std.testing.expectEqualStrings("C-z\n", prefix);
     const multi = try captureRun(a, io, &env, &tmp, &.{ "get", "prefix", "shell" });
     try std.testing.expectEqualStrings("C-z\n/bin/bash\n", multi);
+    const verbose = try captureRun(a, io, &env, &tmp, &.{ "get", "-v", "prefix" });
+    try std.testing.expectEqualStrings("prefix=C-z\n", verbose);
     const listed = try captureRun(a, io, &env, &tmp, &.{ "list" });
     try std.testing.expect(std.mem.startsWith(u8, listed, "prefix=C-z\nshell=/bin/bash\n"));
     const which = try captureRun(a, io, &env, &tmp, &.{ "which", "prefix" });

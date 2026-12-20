@@ -961,6 +961,40 @@ test "snapshot copy_view linear round-trip" {
     try std.testing.expectEqual(@as(u16, 0), cv.sel_col_end);
 }
 
+test "every truncated snapshot payload fails cleanly" {
+    const a = std.testing.allocator;
+    var uri_buf = "LINKURI-abc".*;
+    const plinks = [_][]u8{&uri_buf};
+    var cells = [_]vt.Cell{.{}} ** 4;
+    var panes = [_]PaneSnap{.{
+        .id = 1, .x = 0, .y = 0, .w = 2, .h = 2, .active = true,
+        .curx = 1, .cury = 1, .grid_cols = 2, .grid_rows = 2, .cells = &cells, .links = &plinks,
+        .copy_view = .{ .cursor_row = 1, .cursor_col = 1, .sel_row_start = 0, .sel_row_end = 1, .sel_col_start = 0, .sel_col_end = 1, .at_top = true },
+    }};
+    const wnames = [_][]const u8{"main"};
+    const wflags = [_]u8{1};
+    const slinks = [_][]u8{&uri_buf};
+    const snap = Snapshot{ .cols = 2, .rows = 2, .active_win = 0, .win_count = 1, .name = "s", .panes = &panes, .cwd = "/tmp", .window_names = &wnames, .window_flags = &wflags, .links = &slinks, .clients = 2 };
+    const payload = try snapshotPayload(a, snap);
+    defer a.free(payload);
+    var i: usize = 0;
+    while (i < payload.len) : (i += 1) {
+        // any prefix must either error or parse into a safely freeable snapshot
+        const back = parseSnapshot(a, payload[0..i]) catch continue;
+        for (back.panes) |p| {
+            a.free(p.cells);
+            if (p.saved_main) |sm| a.free(sm);
+            for (p.links) |lnk| a.free(lnk);
+            if (p.links.len > 0) a.free(p.links);
+        }
+        a.free(back.panes);
+        if (back.window_names.len > 0) a.free(back.window_names);
+        if (back.window_flags.len > 0) a.free(back.window_flags);
+        for (back.links) |lnk| a.free(lnk);
+        if (back.links.len > 0) a.free(back.links);
+    }
+}
+
 test "frame round-trip clipboard tag and new copy actions" {
     const a = std.testing.allocator;
     var buf = std.ArrayList(u8).empty;

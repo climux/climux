@@ -369,6 +369,7 @@ pub const Grid = struct {
     links: std.ArrayList([]u8) = .empty, // 1-based ids stored in Cell.link (0 = none)
     cur_link: u16 = 0,
     title: []u8 = &.{}, // OSC 0/2
+    notify: bool = false, // OSC 9 desktop notification pending (server forwards a bell)
     cwd: []u8 = &.{}, // OSC 7 file URI path (shell integration), preferred over /proc
     title_stack: std.ArrayList([]u8) = .empty, // CSI 22;0t push / 23;0t pop
     modify_other_keys: u8 = 0, // CSI > 4;Ps m
@@ -1547,6 +1548,11 @@ pub const Grid = struct {
             var tmp: [48]u8 = undefined;
             const s = std.fmt.bufPrint(&tmp, "\x1b]4;{d};rgb:8080/8080/8080\x07", .{idx}) catch return;
             try resp.appendSlice(alloc, s);
+        }
+        // OSC 9: desktop notification (iTerm2/Growl style); we just ring the bell.
+        if (p.len > 2 and std.mem.startsWith(u8, p, "9;")) {
+            g.notify = true;
+            return;
         }
         // OSC 7: report cwd as file://host/path (shell integration).
         if (p.len > 2 and std.mem.startsWith(u8, p, "7;")) {
@@ -3786,6 +3792,18 @@ test "DA3 tertiary device attributes reply" {
     try std.testing.expectEqualStrings("\x1bP!|00000000\x1b\\", resp.items);
 }
 
+test "OSC 9 notification is flagged" {
+    const g = try Grid.init(std.testing.allocator, 10, 4);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(std.testing.allocator);
+    try g.feed("\x1b]9;build done\x07", &resp);
+    try std.testing.expect(g.notify);
+    g.notify = false;
+    try g.feed("\x1b]9;\x07", &resp); // empty message: no notification
+    try std.testing.expect(!g.notify);
+}
+
 test "OSC 7 tracks the pane cwd with percent decoding" {
     const g = try Grid.init(std.testing.allocator, 10, 4);
     defer g.deinit();
@@ -3999,4 +4017,25 @@ test "History total grows monotonically while len is capped" {
     h.push(&line);
     try std.testing.expectEqual(@as(usize, 2), h.len);
     try std.testing.expectEqual(@as(u64, 3), h.total);
+}
+
+test "fuzz: random bytes and resizes do not panic" {
+    var prng = std.Random.DefaultPrng.init(0x12345678);
+    const rnd = prng.random();
+    const alphabet = "\x1b[]();?0123456789;:<>=$'\"mHJKhlABCDEFGSTLMPX@`bcdefgnqrstu\\\x07\x9b\x90\x98\x9d\x80\xffxyz ~";
+    var it: usize = 0;
+    while (it < 200) : (it += 1) {
+        const g = try Grid.init(std.testing.allocator, rnd.intRangeAtMost(u16, 1, 20), rnd.intRangeAtMost(u16, 1, 10));
+        defer g.deinit();
+        var k: usize = 0;
+        while (k < 40) : (k += 1) {
+            var buf: [64]u8 = undefined;
+            const n = rnd.intRangeAtMost(usize, 1, buf.len);
+            for (buf[0..n]) |*b| b.* = alphabet[rnd.intRangeLessThan(usize, 0, alphabet.len)];
+            var resp = std.ArrayList(u8).empty;
+            defer resp.deinit(std.testing.allocator);
+            g.feed(buf[0..n], &resp) catch {};
+            if (rnd.boolean()) _ = g.resize(rnd.intRangeAtMost(u16, 1, 20), rnd.intRangeAtMost(u16, 1, 10)) catch {};
+        }
+    }
 }
