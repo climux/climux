@@ -307,6 +307,7 @@ pub const CopyView = struct {
     sel_col_start: u16,
     sel_col_end: u16,
     linear: bool = false, // true: char-wise (start col on first row, end col on last row)
+    at_top: bool = false, // viewport is at the oldest retained line
 };
 
 pub const WindowFlags = struct {
@@ -369,6 +370,7 @@ pub fn snapshotPayloadInto(alloc: std.mem.Allocator, b: *std.ArrayList(u8), s: S
             try w16(b, alloc, cv.sel_row_start); try w16(b, alloc, cv.sel_row_end);
             try w16(b, alloc, cv.sel_col_start); try w16(b, alloc, cv.sel_col_end);
             try b.append(alloc, @intFromBool(cv.linear));
+            try b.append(alloc, @intFromBool(cv.at_top));
         }
         try w16(b, alloc, @intCast(p.links.len));
         for (p.links) |lnk| {
@@ -382,7 +384,8 @@ pub fn snapshotPayloadInto(alloc: std.mem.Allocator, b: *std.ArrayList(u8), s: S
         try b.append(alloc, p.cursor_style);
         try b.append(alloc, @intFromBool(p.cursor_blink));
     }
-    try w16(b, alloc, @intCast(s.cwd.len)); try b.appendSlice(alloc, s.cwd);
+    const cwd = s.cwd[0..@min(s.cwd.len, std.math.maxInt(u16))];
+    try w16(b, alloc, @intCast(cwd.len)); try b.appendSlice(alloc, cwd);
     for (0..@as(usize, s.win_count)) |i| {
         const wn: []const u8 = if (i < s.window_names.len) s.window_names[i] else "";
         const t = wn[0..@min(wn.len, std.math.maxInt(u16))];
@@ -417,7 +420,8 @@ const Reader = struct {
 
 pub fn parseSnapshot(alloc: std.mem.Allocator, p: []const u8) !Snapshot {
     var r = Reader{ .p = p };
-    const cols = try r.rd16(); const rows = try r.rd16();
+    const cols = @min(try r.rd16(), 1000); // sane bound: these drive the client's draw loops
+    const rows = @min(try r.rd16(), 1000);
     const aw = try r.rd16(); const wc = try r.rd16(); const pc = try r.rd16();
     const nl = try r.rd16(); const name = try r.take(nl);
     var panes = try alloc.alloc(PaneSnap, pc);
@@ -474,6 +478,7 @@ pub fn parseSnapshot(alloc: std.mem.Allocator, p: []const u8) !Snapshot {
                 .sel_row_start = try r.rd16(), .sel_row_end = try r.rd16(),
                 .sel_col_start = try r.rd16(), .sel_col_end = try r.rd16(),
                 .linear = (try r.rd8()) != 0,
+                .at_top = if (r.i + 1 <= r.p.len) (try r.rd8()) != 0 else false,
             };
         }
         if (r.i + 2 <= r.p.len) {
@@ -866,6 +871,35 @@ test "snapshot truncates an over-long pane title" {
         if (back.window_flags.len > 0) a.free(back.window_flags);
     }
     try std.testing.expectEqual(@as(usize, std.math.maxInt(u16)), back.panes[0].title.len);
+}
+
+test "parseSnapshot clamps rows and cols" {
+    const a = std.testing.allocator;
+    var cells = [_]vt.Cell{.{}} ** 2;
+    var panes = [_]PaneSnap{.{
+        .id = 1, .x = 0, .y = 0, .w = 2, .h = 1, .active = true,
+        .curx = 0, .cury = 0, .grid_cols = 2, .grid_rows = 1, .cells = &cells,
+    }};
+    const wnames = [_][]const u8{""};
+    const snap = Snapshot{ .cols = 80, .rows = 24, .active_win = 0, .win_count = 1, .name = "s", .panes = &panes, .cwd = "", .window_names = &wnames };
+    const payload = try snapshotPayload(a, snap);
+    defer a.free(payload);
+    std.mem.writeInt(u16, payload[0..2], 0xFFFF, .little);
+    std.mem.writeInt(u16, payload[2..4], 0xFFFF, .little);
+    const back = try parseSnapshot(a, payload);
+    defer {
+        for (back.panes) |p| {
+            a.free(p.cells);
+            if (p.saved_main) |sm| a.free(sm);
+            for (p.links) |lnk| a.free(lnk);
+            if (p.links.len > 0) a.free(p.links);
+        }
+        a.free(back.panes);
+        if (back.window_names.len > 0) a.free(back.window_names);
+        if (back.window_flags.len > 0) a.free(back.window_flags);
+    }
+    try std.testing.expectEqual(@as(u16, 1000), back.cols);
+    try std.testing.expectEqual(@as(u16, 1000), back.rows);
 }
 
 test "parseSnapshot clamps cursor and scroll region to the grid" {

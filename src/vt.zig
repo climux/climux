@@ -19,6 +19,7 @@ pub const attr_italic: u8 = 8;
 pub const attr_dim: u8 = 16;
 pub const attr_strike: u8 = 32;
 pub const attr_overline: u8 = 64;
+pub const attr_protected: u8 = 128; // DECSCA-protected cell (selective erase skips it)
 
 pub fn rgbColor(r: u8, g: u8, b: u8) u32 {
     return rgb_flag | (@as(u32, r) << 16) | (@as(u32, g) << 8) | @as(u32, b);
@@ -353,6 +354,7 @@ pub const Grid = struct {
     mouse_pixels: bool = false, // ?1016 SGR-pixels mouse requested
     deccolm: bool = false, // ?3 132-column mode (tracked, not applied)
     reverse_wrap: bool = false, // ?45 BS at column 0 wraps to the previous line
+    protected_mode: bool = false, // DECSCA state for newly written cells
     dec_lrmm: bool = false, // ?69 left/right margin mode (tracked, margins not applied)
     meta_sends_esc: bool = false, // ?1034 meta key sends escape (input is client-side)
     bell_control: bool = false, // ?1042 bell control (tracked)
@@ -802,6 +804,7 @@ pub const Grid = struct {
     fn putCp(g: *Grid, cp: u21) void {
         const w = g.charWidth(cp);
         if (w == 0) return; // shortcut: drop combining/control-width chars, no combining support
+        const attrs = g.cur_attrs | (if (g.protected_mode) attr_protected else 0);
         if (g.pending_wrap) {
             if (!g.autowrap) {
                 g.pending_wrap = false;
@@ -816,7 +819,7 @@ pub const Grid = struct {
         // Wide char at last column: wrap/clear last col then place.
         if (w == 2 and g.cx + 1 >= g.cols) {
             if (g.autowrap) {
-                g.cells[g.cy * g.cols + g.cx] = .{ .cp = ' ', .fg = g.cur_fg, .bg = g.cur_bg, .ul = g.cur_ul, .attrs = g.cur_attrs, .link = g.cur_link };
+                g.cells[g.cy * g.cols + g.cx] = .{ .cp = ' ', .fg = g.cur_fg, .bg = g.cur_bg, .ul = g.cur_ul, .attrs = attrs, .link = g.cur_link };
                 g.row_wrap[g.cy] = true;
                 g.cx = 0;
                 g.linefeed();
@@ -835,11 +838,11 @@ pub const Grid = struct {
         if (g.cx > 0 and g.cells[g.cy * g.cols + g.cx].cp == 0) g.cells[g.cy * g.cols + g.cx - 1] = g.blank();
         // Overwriting a wide-char lead with a narrow char clears stale continuation.
         if (w != 2 and g.cx + 1 < g.cols and g.cells[g.cy * g.cols + g.cx + 1].cp == 0 and g.cells[g.cy * g.cols + g.cx].cp != 0) g.cells[g.cy * g.cols + g.cx + 1] = g.blank();
-        g.cells[g.cy * g.cols + g.cx] = .{ .cp = cp, .fg = g.cur_fg, .bg = g.cur_bg, .ul = g.cur_ul, .attrs = g.cur_attrs, .link = g.cur_link };
+        g.cells[g.cy * g.cols + g.cx] = .{ .cp = cp, .fg = g.cur_fg, .bg = g.cur_bg, .ul = g.cur_ul, .attrs = attrs, .link = g.cur_link };
         g.last_cp = cp;
         if (w == 2) {
             if (g.cx + 1 < g.cols) {
-                g.cells[g.cy * g.cols + g.cx + 1] = .{ .cp = 0, .fg = g.cur_fg, .bg = g.cur_bg, .ul = g.cur_ul, .attrs = g.cur_attrs, .link = g.cur_link };
+                g.cells[g.cy * g.cols + g.cx + 1] = .{ .cp = 0, .fg = g.cur_fg, .bg = g.cur_bg, .ul = g.cur_ul, .attrs = attrs, .link = g.cur_link };
             }
             if (g.cx + 2 >= g.cols) {
                 g.cx = g.cols - 1;
@@ -854,6 +857,15 @@ pub const Grid = struct {
             g.pending_wrap = g.autowrap;
         } else {
             g.cx += 1;
+        }
+    }
+    /// Selective erase (DECSED/DECSEL): protected cells survive.
+    fn eraseRangeSelective(g: *Grid, from: usize, to_excl: usize, selective: bool) void {
+        if (!selective) return g.eraseRange(from, to_excl);
+        const to = @min(to_excl, g.cells.len);
+        const start = @min(from, to);
+        for (start..to) |i| {
+            if (g.cells[i].attrs & attr_protected == 0) g.cells[i] = g.blank();
         }
     }
     fn eraseRange(g: *Grid, from: usize, to_excl: usize) void {
@@ -981,7 +993,7 @@ pub const Grid = struct {
         g.scroll_top = 0; g.scroll_bottom = g.rows - 1;
         g.pending_wrap = false;
         g.autowrap = true; g.origin_mode = false; g.cursor_visible = true;
-        g.bracketed_paste = false; g.focus_events = false; g.sync_update = false; g.alt_scroll = false; g.reverse_video = false; g.mouse_pixels = false; g.deccolm = false; g.reverse_wrap = false; g.dec_lrmm = false; g.meta_sends_esc = false; g.bell_control = false; g.color_scheme_notify = false; g.irm = false; g.lnm = false; g.last_cp = ' ';
+        g.bracketed_paste = false; g.focus_events = false; g.sync_update = false; g.alt_scroll = false; g.reverse_video = false; g.mouse_pixels = false; g.deccolm = false; g.reverse_wrap = false; g.protected_mode = false; g.dec_lrmm = false; g.meta_sends_esc = false; g.bell_control = false; g.color_scheme_notify = false; g.irm = false; g.lnm = false; g.last_cp = ' ';
         g.mouse_mode = 0;
         g.cursor_style = 0; g.cursor_blink = true;
         g.saved_cx = 0; g.saved_cy = 0;
@@ -1158,23 +1170,25 @@ pub const Grid = struct {
             },
             'J' => {
                 const mode = if (params.len > 0 and n > 0) params[0] else 0;
+                const sel = g.csi_private; // DECSED skips protected cells
                 switch (mode) {
-                    0 => g.eraseRange(g.cy * g.cols + g.cx, g.cells.len),
-                    1 => g.eraseRange(0, g.cy * g.cols + g.cx + 1),
+                    0 => g.eraseRangeSelective(g.cy * g.cols + g.cx, g.cells.len, sel),
+                    1 => g.eraseRangeSelective(0, g.cy * g.cols + g.cx + 1, sel),
                     3 => {
                         // CSI 3J also drops the scrollback (terminal convention).
-                        g.eraseRange(0, g.cells.len);
+                        g.eraseRangeSelective(0, g.cells.len, sel);
                         if (g.history) |*h| h.clear();
                     },
-                    else => g.eraseRange(0, g.cells.len),
+                    else => g.eraseRangeSelective(0, g.cells.len, sel),
                 }
             },
             'K' => {
                 const mode = if (n > 0) params[0] else 0;
+                const sel = g.csi_private; // DECSEL skips protected cells
                 switch (mode) {
-                    0 => g.eraseRange(g.cy * g.cols + g.cx, (g.cy + 1) * g.cols),
-                    1 => g.eraseRange(g.cy * g.cols, g.cy * g.cols + g.cx + 1),
-                    else => g.eraseRange(g.cy * g.cols, (g.cy + 1) * g.cols),
+                    0 => g.eraseRangeSelective(g.cy * g.cols + g.cx, (g.cy + 1) * g.cols, sel),
+                    1 => g.eraseRangeSelective(g.cy * g.cols, g.cy * g.cols + g.cx + 1, sel),
+                    else => g.eraseRangeSelective(g.cy * g.cols, (g.cy + 1) * g.cols, sel),
                 }
             },
             'L' => if (g.cy >= g.scroll_top and g.cy <= g.scroll_bottom) {
@@ -1505,7 +1519,9 @@ pub const Grid = struct {
             '~' => if (!g.csi_private and !g.csi_dollar and g.csi_len > 0 and g.csi_buf[g.csi_len - 1] == '\'') {
                 g.deleteColumns(@intCast(@max(0, p0)));
             },
-            'q' => if (!g.csi_private and g.csi_space and !g.csi_dollar) {
+            'q' => if (!g.csi_private and g.csi_len > 0 and g.csi_buf[g.csi_len - 1] == '"') {
+                g.protected_mode = paramOr(params, 0, 0) == 1; // DECSCA
+            } else if (!g.csi_private and g.csi_space and !g.csi_dollar) {
                 g.cursor_style = @intCast(@max(0, @min(6, paramOr(params, 0, 0))));
             } else if (!g.csi_private and !g.csi_dollar and g.csi_len > 0 and g.csi_buf[0] == '>') {
                 // XTVERSION: CSI > Ps q
@@ -1586,15 +1602,27 @@ pub const Grid = struct {
             // format: 8;params;URI (URI empty => end link)
             const rest = p[2..];
             const sep = std.mem.indexOfScalar(u8, rest, ';') orelse return;
+            const params = rest[0..sep];
             const uri = rest[sep + 1 ..];
             if (uri.len == 0) { g.cur_link = 0; return; }
-            // reuse existing id if same URI
+            // Identity includes params (id=...): the same URI with another id is a new link.
+            // Stored form is "params;uri" so the renderer can emit `OSC 8 ; <stored> ST`.
+            const key = std.fmt.allocPrint(g.alloc, "{s};{s}", .{ params, uri }) catch return;
             for (g.links.items, 0..) |s, i| {
-                if (std.mem.eql(u8, s, uri)) { g.cur_link = @intCast(i + 1); return; }
+                if (std.mem.eql(u8, s, key)) {
+                    g.alloc.free(key);
+                    g.cur_link = @intCast(i + 1);
+                    return;
+                }
             }
-            if (g.links.items.len >= 65535) return; // link ids are u16 (0 = none)
-            const copy = g.alloc.dupe(u8, uri) catch return;
-            g.links.append(g.alloc, copy) catch { g.alloc.free(copy); return; };
+            if (g.links.items.len >= 65535) { // link ids are u16 (0 = none)
+                g.alloc.free(key);
+                return;
+            }
+            g.links.append(g.alloc, key) catch {
+                g.alloc.free(key);
+                return;
+            };
             g.cur_link = @intCast(g.links.items.len);
             return;
         }
@@ -3564,6 +3592,34 @@ test "OSC 8 hyperlink set and end" {
     try std.testing.expectEqual(@as(usize, 1), g.links.items.len);
     try std.testing.expectEqual(@as(u16, 1), g.cells[0].link);
     try std.testing.expectEqual(@as(u16, 0), g.cur_link);
+}
+
+test "DECSCA protects cells from selective erase" {
+    const g = try Grid.init(std.testing.allocator, 8, 2);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(std.testing.allocator);
+    try g.feed("\x1b[1\"qAB\x1b[0\"qCD", &resp); // AB protected, CD not
+    try g.feed("\x1b[1G\x1b[?K", &resp); // DECSEL: erase unprotected to end of line
+    try std.testing.expectEqual(@as(u21, 'A'), g.cells[0].cp);
+    try std.testing.expectEqual(@as(u21, 'B'), g.cells[1].cp);
+    try std.testing.expectEqual(@as(u21, ' '), g.cells[2].cp);
+    try std.testing.expectEqual(@as(u21, ' '), g.cells[3].cp);
+    try g.feed("\x1b[K", &resp); // plain erase clears everything
+    try std.testing.expectEqual(@as(u21, ' '), g.cells[0].cp);
+}
+
+test "OSC 8 id= separates links with the same URI" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 10, 1);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("\x1b]8;id=a;https://x\x07A\x1b]8;id=b;https://x\x07B\x1b]8;;\x07", &resp);
+    try std.testing.expectEqual(@as(usize, 2), g.links.items.len);
+    try std.testing.expectEqualStrings("id=a;https://x", g.links.items[0]);
+    try std.testing.expectEqualStrings("id=b;https://x", g.links.items[1]);
+    try std.testing.expect(g.cells[0].link != g.cells[1].link);
 }
 
 test "OSC 52 clipboard query returns stored base64" {

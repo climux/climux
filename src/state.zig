@@ -64,6 +64,24 @@ pub fn path(alloc: std.mem.Allocator, env: *const std.process.Environ.Map) !?[]u
     return null;
 }
 
+/// Scope a state path to one socket: `<dir>/state-<sanitized socket stem>.bin`.
+/// Servers on different sockets must not restore each other's sessions.
+pub fn scopedPath(alloc: std.mem.Allocator, base: []const u8, sock_path: []const u8) ![]u8 {
+    const name = std.fs.path.basename(sock_path);
+    const stem = if (std.mem.endsWith(u8, name, ".sock")) name[0 .. name.len - ".sock".len] else name;
+    var buf: [128]u8 = undefined;
+    var n: usize = 0;
+    for (stem) |ch| {
+        if (n >= buf.len) break;
+        buf[n] = if (std.ascii.isAlphanumeric(ch) or ch == '_' or ch == '-') ch else '_';
+        n += 1;
+    }
+    const dir = std.fs.path.dirname(base) orelse ".";
+    const fname = try std.fmt.allocPrint(alloc, "state-{s}.bin", .{buf[0..n]});
+    defer alloc.free(fname);
+    return std.fs.path.join(alloc, &.{ dir, fname });
+}
+
 fn putU8(out: *std.ArrayList(u8), alloc: std.mem.Allocator, v: u8) !void {
     try out.append(alloc, v);
 }
@@ -409,6 +427,16 @@ test "state round-trip preserves sessions/windows/panes/history" {
     try std.testing.expectEqual(@as(u32, 9), p.hist_cells[0].ul);
     try std.testing.expectEqual(@as(u8, 3), p.hist_cells[0].attrs);
     try std.testing.expectEqual(@as(u32, 0x1F600), p.hist_cells[1].cp);
+}
+
+test "scopedPath derives a per-socket state file" {
+    const a = std.testing.allocator;
+    const p = try scopedPath(a, "/home/u/.local/state/climux/state.bin", "/run/user/1000/climux-work-1000.sock");
+    defer a.free(p);
+    try std.testing.expectEqualStrings("/home/u/.local/state/climux/state-climux-work-1000.bin", p);
+    const q = try scopedPath(a, "/s.bin", "/tmp/a b.sock"); // no dir and a sanitized name
+    defer a.free(q);
+    try std.testing.expectEqualStrings("/state-a_b.bin", q);
 }
 
 test "state decode rejects missing/truncated/wrong-magic/wrong-version" {

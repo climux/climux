@@ -112,15 +112,6 @@ pub fn main(init: std.process.Init) void {
         return;
     }
 
-    if (items.len > 0 and (std.mem.eql(u8, items[0], "version"))) {
-        if (items.len > 1) {
-            std.debug.print("climux: unknown argument '{s}'\n", .{items[1]});
-            std.process.exit(1);
-        }
-        std.Io.File.stdout().writeStreamingAll(init.io, version ++ "\n") catch |e| die(e);
-        return;
-    }
-
     // server start: foreground daemon in-process (no ensureServer).
     if (items.len >= 2 and std.mem.eql(u8, items[0], "server") and std.mem.eql(u8, items[1], "start")) {
         if (items.len > 2) {
@@ -132,7 +123,13 @@ pub fn main(init: std.process.Init) void {
         const file_cfg = config.read(arena_alloc, init.io, init.environ_map); // values only, no hook
         const shell = if (!std.mem.eql(u8, file_cfg.shell, "/bin/bash")) file_cfg.shell else shellFromEnv(init.environ_map);
         const sock = pty.socketPathNamed(arena_alloc, socket_name, socket_path_opt) catch |e| die(e);
-        const state_path = (state_mod.path(arena_alloc, init.environ_map) catch |e| die(e)) orelse "";
+        const base_state = (state_mod.path(arena_alloc, init.environ_map) catch |e| die(e)) orelse "";
+        // A server on a non-default socket gets its own state file.
+        const scoped = socket_path_opt != null or socket_name != null or init.environ_map.get("CLIMUX_SOCKET") != null;
+        const state_path = if (base_state.len > 0 and scoped)
+            (state_mod.scopedPath(arena_alloc, base_state, sock) catch base_state)
+        else
+            base_state;
         var extra_env = std.ArrayList(pty.EnvEntry).empty;
         for (file_cfg.env) |e| extra_env.append(arena_alloc, .{ .name = e.name, .value = e.value }) catch oom();
         var srv = server_mod.Server{ .alloc = aa, .shell = shell, .version = version, .base_index = file_cfg.base_index, .extra_env = extra_env.items, .state_path = state_path, .io = init.io };
@@ -140,8 +137,10 @@ pub fn main(init: std.process.Init) void {
         return;
     }
 
+    // version is handled by the command tree; keep it off the server path
     const wants_help = items.len > 0 and (std.mem.eql(u8, items[0], "help") or std.mem.eql(u8, items[0], "--help") or std.mem.eql(u8, items[0], "-h"));
     const skip_server = !wants_help and items.len > 0 and (
+        std.mem.eql(u8, items[0], "version") or
         (std.mem.eql(u8, items[0], "server") and items.len >= 2 and (std.mem.eql(u8, items[1], "status") or std.mem.eql(u8, items[1], "path") or std.mem.eql(u8, items[1], "restart"))) or
         (std.mem.eql(u8, items[0], "layout") and items.len >= 2 and std.mem.eql(u8, items[1], "new"))
     );
@@ -203,6 +202,7 @@ fn oom() noreturn {
 }
 
 fn die(e: anyerror) noreturn {
+    if (e == error.BrokenPipe) std.process.exit(0); // reader went away: not an error
     std.debug.print("climux: {s}\n", .{@errorName(e)});
     std.process.exit(1);
 }
@@ -338,6 +338,32 @@ fn runCompletion(ctx: *cli.Context) !u8 {
         return 1;
     }
     try std.Io.File.stdout().writeStreamingAll(a.init.io, out.items);
+    return 0;
+}
+
+fn runSourceFile(ctx: *cli.Context) !u8 {
+    const a = getApp(ctx);
+    if (ctx.positionals.len != 1) {
+        std.debug.print("climux: source-file needs PATH\n", .{});
+        return 1;
+    }
+    return try config.runCommand(a.alloc, a.init.io, a.init.environ_map, &.{ "source-file", ctx.positionals[0] });
+}
+fn runSetAlias(ctx: *cli.Context) !u8 {
+    const a = getApp(ctx);
+    if (ctx.positionals.len != 2) {
+        std.debug.print("climux: set needs KEY VALUE\n", .{});
+        return 1;
+    }
+    return try config.runCommand(a.alloc, a.init.io, a.init.environ_map, &.{ "set", ctx.positionals[0], ctx.positionals[1] });
+}
+fn runShowAlias(ctx: *cli.Context) !u8 {
+    const a = getApp(ctx);
+    if (ctx.positionals.len == 0) return try config.runCommand(a.alloc, a.init.io, a.init.environ_map, &.{"list"});
+    for (ctx.positionals) |k| {
+        const rc = try config.runCommand(a.alloc, a.init.io, a.init.environ_map, &.{ "get", k });
+        if (rc != 0) return rc;
+    }
     return 0;
 }
 
@@ -1119,6 +1145,9 @@ const version_cmd = cli.Command{ .name = "version", .about = "Print version", .r
 const run_shell_cmd = cli.Command{ .name = "run-shell", .about = "Run a shell command: run-shell CMD...", .run = runShell };
 const list_commands_cmd = cli.Command{ .name = "list-commands", .about = "Print all commands", .run = runListCommands };
 const completion_cmd = cli.Command{ .name = "completion", .about = "Print a shell completion script: completion bash|zsh", .run = runCompletion };
+const source_file_top_cmd = cli.Command{ .name = "source-file", .about = "Load a config file: source-file PATH", .run = runSourceFile };
+const set_alias_cmd = cli.Command{ .name = "set", .about = "Set a config key: set KEY VALUE", .run = runSetAlias };
+const show_alias_cmd = cli.Command{ .name = "show", .about = "Show config: show [KEY...]", .run = runShowAlias };
 
 const session_has = cli.Command{ .name = "has", .about = "Exit 0 if session exists", .run = runSessionHas };
 const session_rename = cli.Command{ .name = "rename", .about = "Rename session: session rename OLD NEW", .run = runSessionRename };
@@ -1193,5 +1222,5 @@ const root = cli.Command{
     .about = "Terminal multiplexer",
     .run = runDefault,
     .on_unknown_command = unknownRoot,
-    .commands = &.{ &session_cmd, &attach_cmd, &window_cmd, &pane_cmd, &client_cmd, &buffer_cmd, &server_cmd, &layout_cmd, &version_cmd, &run_shell_cmd, &list_commands_cmd, &completion_cmd },
+    .commands = &.{ &session_cmd, &attach_cmd, &window_cmd, &pane_cmd, &client_cmd, &buffer_cmd, &server_cmd, &layout_cmd, &version_cmd, &run_shell_cmd, &list_commands_cmd, &completion_cmd, &source_file_top_cmd, &set_alias_cmd, &show_alias_cmd },
 };

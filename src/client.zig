@@ -425,7 +425,7 @@ fn drawPaneRows(out: *std.ArrayList(u8), alloc: std.mem.Allocator, p: PaneState,
                 } else {
                     const lid: usize = cell.link - 1;
                     if (lid < p.grid.links.items.len) {
-                        try out.appendSlice(alloc, "\x1b]8;;");
+                        try out.appendSlice(alloc, "\x1b]8;");
                         try out.appendSlice(alloc, p.grid.links.items[lid]);
                         try out.appendSlice(alloc, "\x07");
                     } else {
@@ -1656,7 +1656,7 @@ fn drawMenu(out: *std.ArrayList(u8), alloc: std.mem.Allocator, m: *const Menu, r
     try out.appendSlice(alloc, "┘\x1b[0m");
 }
 
-const MenuCmd = enum { up, down, home, end, activate, cancel };
+const MenuCmd = enum { up, down, home, end, page_up, page_down, activate, cancel };
 
 const MenuInput = struct {
     state: enum { normal, esc, csi, ss3 } = .normal,
@@ -1690,15 +1690,18 @@ const MenuInput = struct {
             .csi => {
                 if (b >= 0x40 and b <= 0x7e) {
                     self.state = .normal;
+                    const prm = self.param;
                     self.param = 0;
                     return switch (b) {
                         'A' => .up,
                         'B' => .down,
                         'H' => .home,
                         'F' => .end,
-                        '~' => switch (self.param) {
+                        '~' => switch (prm) {
                             1, 7 => .home,
                             4, 8 => .end,
+                            5 => .page_up,
+                            6 => .page_down,
                             else => null,
                         },
                         else => null,
@@ -1804,6 +1807,9 @@ test "MenuInput maps keys and ESC forms" {
     try std.testing.expectEqual(MenuCmd.cancel, mi.feed('q').?);
     try std.testing.expectEqual(MenuCmd.home, mi.feed('g').?);
     try std.testing.expectEqual(MenuCmd.end, mi.feed('G').?);
+    var pg = MenuInput{};
+    for ("\x1b[5") |ch| _ = pg.feed(ch);
+    try std.testing.expectEqual(MenuCmd.page_up, pg.feed('~').?);
     // arrows
     try std.testing.expect(mi.feed(0x1b) == null);
     try std.testing.expect(mi.feed('[') == null);
@@ -2584,10 +2590,16 @@ fn statusPad(avail: usize, label_len: usize, show: usize) usize {
             try out.appendSlice(self.alloc, name_text);
             col_used = name_text.len;
         }
+        if (col_used >= self.cols) {
+            // left side overflowed: put an ellipsis in the last column and stop
+            const es = std.fmt.bufPrint(&tmp, "\x1b[{d};{d}H…", .{ srow, self.cols }) catch "";
+            try out.appendSlice(self.alloc, es);
+            col_used = self.cols;
+        }
         // window tabs: active is normal video, others inverse.
         // Scroll horizontally so the active tab stays visible.
         var widx: u16 = self.tabStart(col_used);
-        while (widx < self.win_count) : (widx += 1) {
+        while (widx < self.win_count and col_used < self.cols) : (widx += 1) {
             var tbuf: [96]u8 = undefined;
             const t = self.tabText(widx, &tbuf);
             if (widx == self.win) {
@@ -2601,14 +2613,17 @@ fn statusPad(avail: usize, label_len: usize, show: usize) usize {
             if (col_used >= self.cols) break;
         }
         // + tab
-        const plus = " + ";
-        try out.appendSlice(self.alloc, plus);
-        col_used += plus.len;
+        if (col_used < self.cols) {
+            const plus = " + ";
+            try out.appendSlice(self.alloc, plus);
+            col_used += plus.len;
+        }
         var copy_off: u16 = 0;
         var copy_sel = false;
         var copy_cr: u16 = 0;
         var copy_cc: u16 = 0;
-        const in_copy = blk: { for (self.panes.items) |p| { if (p.copy_view) |cv| { copy_off = p.copy_offset; copy_sel = !(cv.sel_row_start == cv.sel_row_end and cv.sel_col_start == cv.sel_col_end and cv.sel_row_start == cv.cursor_row and cv.sel_col_start == cv.cursor_col); copy_cr = cv.cursor_row; copy_cc = cv.cursor_col; break :blk true; } } break :blk false; };
+        var copy_top = false;
+        const in_copy = blk: { for (self.panes.items) |p| { if (p.copy_view) |cv| { copy_off = p.copy_offset; copy_sel = !(cv.sel_row_start == cv.sel_row_end and cv.sel_col_start == cv.sel_col_end and cv.sel_row_start == cv.cursor_row and cv.sel_col_start == cv.cursor_col); copy_cr = cv.cursor_row; copy_cc = cv.cursor_col; copy_top = cv.at_top; break :blk true; } } break :blk false; };
         const mouse_on = if (self.activePane()) |ap| ap.mouse_mode != 0 else false;
         const dead_pane = if (self.activePane()) |ap| ap.dead else false;
         const zoomed = if (self.win < self.win_flags.items.len) (self.win_flags.items[self.win] & protocol.WindowFlags.zoomed != 0) else false;
@@ -2619,6 +2634,7 @@ fn statusPad(avail: usize, label_len: usize, show: usize) usize {
         var cdraw: [96]u8 = undefined;
         const selm: []const u8 = if (copy_sel) " SEL" else "";
         const csm: []const u8 = if (self.search_case) " Aa" else "";
+        const edge: []const u8 = if (copy_top) " TOP" else if (copy_off == 0) " BOT" else "";
         const copy_label: []const u8 = if (in_copy) blk: {
             if (self.search_active) {
                 const q = self.search_query.items;
@@ -2629,8 +2645,8 @@ fn statusPad(avail: usize, label_len: usize, show: usize) usize {
                 const hs: []const u8 = if (self.search_matches == 1) "hit" else "hits";
                 break :blk (std.fmt.bufPrint(&cbuf, "[copy +{d} {c}{s}{s} {d} {s}{s}{s}] ", .{ copy_off, dir, qshow, qmore, self.search_matches, hs, selm, csm }) catch "[copy] ");
             }
-            if (copy_off > 0) break :blk (std.fmt.bufPrint(&cbuf, "[copy +{d} {d}:{d}{s}] ", .{ copy_off, copy_cr +| 1, copy_cc +| 1, selm }) catch "[copy] ");
-            break :blk (std.fmt.bufPrint(&cbuf, "[copy {d}:{d}{s}] ", .{ copy_cr +| 1, copy_cc +| 1, selm }) catch "[copy] ");
+            if (copy_off > 0) break :blk (std.fmt.bufPrint(&cbuf, "[copy +{d} {d}:{d}{s}{s}] ", .{ copy_off, copy_cr +| 1, copy_cc +| 1, selm, edge }) catch "[copy] ");
+            break :blk (std.fmt.bufPrint(&cbuf, "[copy {d}:{d}{s}{s}] ", .{ copy_cr +| 1, copy_cc +| 1, selm, edge }) catch "[copy] ");
         } else "[copy] ";
         const copy_draw: []const u8 = if (in_copy) blk: {
             if (self.search_active) {
@@ -2642,8 +2658,8 @@ fn statusPad(avail: usize, label_len: usize, show: usize) usize {
                 const hs: []const u8 = if (self.search_matches == 1) "hit" else "hits";
                 break :blk (std.fmt.bufPrint(&cdraw, "\x1b[1m[copy +{d} {c}{s}{s} {d} {s}{s}{s}]\x1b[22m ", .{ copy_off, dir, qshow, qmore, self.search_matches, hs, selm, csm }) catch "\x1b[1m[copy]\x1b[22m ");
             }
-            if (copy_off > 0) break :blk (std.fmt.bufPrint(&cdraw, "\x1b[1m[copy +{d} {d}:{d}{s}]\x1b[22m ", .{ copy_off, copy_cr +| 1, copy_cc +| 1, selm }) catch "\x1b[1m[copy]\x1b[22m ");
-            break :blk (std.fmt.bufPrint(&cdraw, "\x1b[1m[copy {d}:{d}{s}]\x1b[22m ", .{ copy_cr +| 1, copy_cc +| 1, selm }) catch "\x1b[1m[copy]\x1b[22m ");
+            if (copy_off > 0) break :blk (std.fmt.bufPrint(&cdraw, "\x1b[1m[copy +{d} {d}:{d}{s}{s}]\x1b[22m ", .{ copy_off, copy_cr +| 1, copy_cc +| 1, selm, edge }) catch "\x1b[1m[copy]\x1b[22m ");
+            break :blk (std.fmt.bufPrint(&cdraw, "\x1b[1m[copy {d}:{d}{s}{s}]\x1b[22m ", .{ copy_cr +| 1, copy_cc +| 1, selm, edge }) catch "\x1b[1m[copy]\x1b[22m ");
         } else "\x1b[1m[copy]\x1b[22m ";
         var mlbuf: [48]u8 = undefined;
         var mdrbuf: [96]u8 = undefined;
@@ -3861,6 +3877,20 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                                 if (cl.menu) |*menu| {
                                     const n_items = menu.items.len;
                                     if (n_items > 0) menu.selected = n_items - 1;
+                                }
+                                cl.drawAll() catch {};
+                            },
+                            .page_up => {
+                                if (cl.menu) |*menu| {
+                                    const n_items = menu.items.len;
+                                    if (n_items > 0) menu.selected = (menu.selected + n_items - (5 % n_items)) % n_items;
+                                }
+                                cl.drawAll() catch {};
+                            },
+                            .page_down => {
+                                if (cl.menu) |*menu| {
+                                    const n_items = menu.items.len;
+                                    if (n_items > 0) menu.selected = (menu.selected + 5) % n_items;
                                 }
                                 cl.drawAll() catch {};
                             },

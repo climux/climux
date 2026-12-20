@@ -324,6 +324,19 @@ fn baseName(path: []const u8) []const u8 {
     return end;
 }
 
+/// Session names: 1-64 bytes, no spaces or control bytes.
+fn validSessionName(name: []const u8) bool {
+    if (name.len == 0) return false;
+    for (name) |b| if (b < 0x21 or b == 0x7f) return false;
+    return true;
+}
+
+/// Window/pane labels may contain spaces but no control bytes.
+fn validLabelName(name: []const u8) bool {
+    for (name) |b| if (b < 0x20 or b == 0x7f) return false;
+    return true;
+}
+
 fn isBigWordCell(cell: vt.Cell) bool {
     return cell.cp != 0 and cell.cp != ' ' and cell.cp != '\t';
 }
@@ -495,6 +508,7 @@ pub const Server = struct {
     resp_scratch: std.ArrayList(u8) = .empty, // reuse per PTY read response
     snap_scratch: std.ArrayList(u8) = .empty, // reuse per snapshot payload
     state_path: []const u8 = "", // empty = disabled (tests/default)
+    state_warned: bool = false, // one warning when the state file cannot be saved
     sock_path: []const u8 = "",
     io: std.Io = undefined,
 
@@ -833,6 +847,7 @@ pub const Server = struct {
                                 .sel_col_start = @intCast(start_col),
                                 .sel_col_end = @intCast(end_col),
                                 .linear = linear and rect.y0 != rect.y1,
+                                .at_top = off >= hlen,
                             };
                         }
                     }
@@ -1984,19 +1999,19 @@ pub const Server = struct {
             cl.close_after = true;
             return;
         };
-        s.served = true;
+        if (cl.attached and h.mode == .attach) { // one-shot commands are still allowed
+            s.sendText(cl.fd, .err, "already attached");
+            cl.close_after = true;
+            return;
+        }
         cl.greeted = true;
         if (h.name.len > 64) { s.sendText(cl.fd, .err, "name too long"); cl.close_after = true; return; }
+        if (h.mode == .attach and !validSessionName(h.name)) { s.sendText(cl.fd, .err, "bad name"); cl.close_after = true; return; }
+        s.served = true; // only a hello that made it this far counts
         const cols = clampSize(h.cols, 80);
         const rows = clampSize(h.rows, 24);
         switch (h.mode) {
             .attach => {
-                if (h.name.len == 0) { s.sendText(cl.fd, .err, "bad name"); cl.close_after = true; return; }
-                for (h.name) |ch| if (ch < 0x21 or ch == 0x7f) {
-                    s.sendText(cl.fd, .err, "bad name");
-                    cl.close_after = true;
-                    return;
-                };
                 const sess = s.findSession(h.name) orelse try s.newSession(h.name, cols, rows, if (h.dir.len > 0) h.dir else null);
                 if (h.detach_others) {
                     for (s.clients.items) |c2| {
@@ -2284,6 +2299,7 @@ pub const Server = struct {
                     .rename_pane => {
                         const t = s.resolveTarget(h.name) orelse { s.sendText(cl.fd, .err, "no such target"); cl.close_after = true; return; };
                         const p = t.pane orelse { s.sendText(cl.fd, .err, "no such pane"); cl.close_after = true; return; };
+                        if (h.dir.len > 64 or !validLabelName(h.dir)) { s.sendText(cl.fd, .err, "bad name"); cl.close_after = true; return; }
                         const nn = s.alloc.dupe(u8, h.dir) catch { s.sendText(cl.fd, .err, "oom"); cl.close_after = true; return; };
                         if (p.grid.title.len > 0) p.grid.alloc.free(p.grid.title);
                         p.grid.title = nn;
@@ -2605,7 +2621,7 @@ pub const Server = struct {
                         var wins: usize = 0;
                         for (s.sessions.items) |sess| wins += sess.windows.items.len;
                         var tmp: [256]u8 = undefined;
-                        const msg = std.fmt.bufPrint(&tmp, "climux {s}\npid: {d}\nsessions: {d}\nwindows: {d}\npanes: {d}\n", .{ s.version, pty.myPid(), s.sessions.items.len, wins, s.panes.items.len }) catch "";
+                        const msg = std.fmt.bufPrint(&tmp, "climux {s}\npid: {d}\nsocket: {s}\nsessions: {d}\nwindows: {d}\npanes: {d}\n", .{ s.version, pty.myPid(), s.sock_path, s.sessions.items.len, wins, s.panes.items.len }) catch "";
                         s.sendText(cl.fd, .result, msg);
                         cl.close_after = true;
                     },
@@ -2799,7 +2815,7 @@ pub const Server = struct {
                                 const idx = std.mem.readInt(u16, payload[1..3], .little);
                                 if (idx < sess.windows.items.len) {
                                     const new_name = payload[3..];
-                                    if (new_name.len <= 64) {
+                                    if (new_name.len <= 64 and validLabelName(new_name)) {
                                         const copy = s.alloc.dupe(u8, new_name) catch return;
                                         const win = sess.windows.items[idx];
                                         if (win.name.len > 0) s.alloc.free(win.name);
@@ -3116,7 +3132,12 @@ pub const Server = struct {
         const bytes = state_mod.encode(std.heap.page_allocator, .{ .sessions = sess_out.items }) catch return;
         defer std.heap.page_allocator.free(bytes);
         arena.deinit(); arena_alive = false; // drop intermediate copies before save
-        state_mod.save(s.io, s.state_path, bytes) catch {};
+        state_mod.save(s.io, s.state_path, bytes) catch {
+            if (!s.state_warned) {
+                s.state_warned = true;
+                std.debug.print("climux: warning: cannot save state to {s}\n", .{s.state_path});
+            }
+        };
     }
 
     fn restoreState(s: *Server) void {
@@ -4967,11 +4988,20 @@ test "integration: unknown action byte is rejected, not a panic" {
     try sendHello(alloc, fd, "badact", 80, 24);
     const snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
     freeSnapshot(alloc, snap);
+    const hello2 = try protocol.helloPayload(alloc, .{ .mode = .attach, .cmd = .none, .cols = 80, .rows = 24, .name = "badact" });
+    defer alloc.free(hello2);
+    try sendTag(alloc, fd, .hello, hello2); // second hello while attached
+    const err2 = (try waitFrameTag(alloc, fd, &buf, .err, 40)) orelse return error.ErrTimeout;
+    defer alloc.free(err2.payload);
     const bad = [_]u8{200};
     const payload = try protocol.helloPayload(alloc, .{ .mode = .command, .cmd = .do_action, .cols = 80, .rows = 24, .name = "badact", .dir = &bad });
     defer alloc.free(payload);
-    try sendTag(alloc, fd, .hello, payload);
-    const err = (try waitFrameTag(alloc, fd, &buf, .err, 40)) orelse return error.ErrTimeout;
+    const fd2 = try connectRetry(path); // a second hello on an attached client is rejected
+    defer pty.closeFd(fd2);
+    var buf2 = std.ArrayList(u8).empty;
+    defer buf2.deinit(alloc);
+    try sendTag(alloc, fd2, .hello, payload);
+    const err = (try waitFrameTag(alloc, fd2, &buf2, .err, 40)) orelse return error.ErrTimeout;
     defer alloc.free(err.payload);
 }
 
@@ -5104,10 +5134,15 @@ test "integration: server info reports version and counts" {
     freeSnapshot(alloc, snap);
     const payload = try protocol.helloPayload(alloc, .{ .mode = .command, .cmd = .server_info, .cols = 0, .rows = 0, .name = "" });
     defer alloc.free(payload);
-    try sendTag(alloc, fd, .hello, payload);
-    const res = (try waitFrameTag(alloc, fd, &buf, .result, 40)) orelse return error.ResultTimeout;
+    const fd2 = try connectRetry(path); // a hello is only accepted on a fresh connection
+    defer pty.closeFd(fd2);
+    var buf2 = std.ArrayList(u8).empty;
+    defer buf2.deinit(alloc);
+    try sendTag(alloc, fd2, .hello, payload);
+    const res = (try waitFrameTag(alloc, fd2, &buf2, .result, 40)) orelse return error.ResultTimeout;
     defer alloc.free(res.payload);
     try std.testing.expect(std.mem.indexOf(u8, res.payload, "climux ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, res.payload, path) != null); // socket path
     try std.testing.expect(std.mem.indexOf(u8, res.payload, "sessions: 1") != null);
     try std.testing.expect(std.mem.indexOf(u8, res.payload, "panes: 1") != null);
 }

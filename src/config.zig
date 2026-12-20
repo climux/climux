@@ -266,9 +266,10 @@ fn splitTokens(line: []const u8, out: *[16][]const u8) usize {
             i += 1;
             const start = i;
             while (i < line.len and line[i] != q) i += 1;
+            if (i >= line.len) break; // unterminated quote: drop the rest of the line
             out[n] = line[start..i];
             n += 1;
-            if (i < line.len) i += 1;
+            i += 1;
         } else {
             const start = i;
             while (i < line.len and line[i] != ' ' and line[i] != '\t') i += 1;
@@ -530,7 +531,14 @@ fn parseEnvEntries(alloc: std.mem.Allocator, content: []const u8) []const EnvEnt
             alloc.free(val);
         };
     }
-    return list.toOwnedSlice(alloc) catch &.{};
+    return list.toOwnedSlice(alloc) catch {
+        for (list.items) |e| {
+            alloc.free(e.name);
+            alloc.free(e.value);
+        }
+        list.deinit(alloc);
+        return &.{};
+    };
 }
 
 fn readFileIfExists(alloc: std.mem.Allocator, io: std.Io, path: []const u8) ?[]u8 {
@@ -1186,8 +1194,12 @@ fn runCommandTo(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.En
         return editKey(alloc, io, env, args[1], null);
     }
     if (std.mem.eql(u8, verb, "get")) {
-        if (args.len != 2) return usageErr("get <key>");
-        return show(alloc, io, env, out, args[1]);
+        if (args.len < 2) return usageErr("get <key>...");
+        for (args[1..]) |k| {
+            const rc = try show(alloc, io, env, out, k);
+            if (rc != 0) return rc;
+        }
+        return 0;
     }
     if (std.mem.eql(u8, verb, "which")) {
         if (args.len != 2) return usageErr("which <key>");
@@ -1367,6 +1379,13 @@ test "mouse config: parse and validate" {
     try std.testing.expect(validValue("mouse", "on"));
     try std.testing.expect(validValue("mouse", "off"));
     try std.testing.expect(validValue("mouse", "1"));
+}
+
+test "splitTokens drops an unterminated quote" {
+    var toks: [16][]const u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 0), splitTokens("\"abc", &toks));
+    try std.testing.expectEqual(@as(usize, 2), splitTokens("a \"b c\"", &toks));
+    try std.testing.expectEqualStrings("b c", toks[1]);
 }
 
 test "status-left/right accept tokens and spaces" {
@@ -1623,6 +1642,8 @@ test "runCommand: get/list read settings values" {
 
     const prefix = try captureRun(a, io, &env, &tmp, &.{ "get", "prefix" });
     try std.testing.expectEqualStrings("C-z\n", prefix);
+    const multi = try captureRun(a, io, &env, &tmp, &.{ "get", "prefix", "shell" });
+    try std.testing.expectEqualStrings("C-z\n/bin/bash\n", multi);
     const listed = try captureRun(a, io, &env, &tmp, &.{ "list" });
     try std.testing.expect(std.mem.startsWith(u8, listed, "prefix=C-z\nshell=/bin/bash\n"));
     const which = try captureRun(a, io, &env, &tmp, &.{ "which", "prefix" });
