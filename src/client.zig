@@ -4066,7 +4066,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                     continue;
                 }
                 if (cl.menu != null) {
-                    if (cl.menu_kind == .sessions) { // type to filter
+                    if (cl.menu_kind == .sessions and cl.menu_input.state == .normal) { // type to filter, but never mid escape sequence
                         if (byte == 0x7f or byte == 0x08) {
                             if (cl.menu_filter.items.len > 0) {
                                 var fi: usize = cl.menu_filter.items.len - 1;
