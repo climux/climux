@@ -330,44 +330,14 @@ fn borderAccent(theme: []const u8, active: bool) []const u8 {
     return "\x1b[0;35m";
 }
 
-fn sgrFor(out: *std.ArrayList(u8), alloc: std.mem.Allocator, cell: vt.Cell, last: *?vt.Cell) !void {
-    if (last.*) |l| {
-        if (l.fg == cell.fg and l.bg == cell.bg and l.ul == cell.ul and l.attrs == cell.attrs) return;
-    }
-    last.* = cell;
-    var codes: [160]u8 = undefined;
-    var cl: usize = 0;
-    const add = struct { fn f(buf: *[160]u8, n: *usize, s: []const u8) void { if (n.* + s.len <= buf.len) { @memcpy(buf[n.*..][0..s.len], s); n.* += s.len; } } }.f;
-    const addColor = struct {
-        fn f(buf: *[160]u8, n: *usize, base: u8, color: u32) void {
-            if (color == vt.default_color) return;
-            if (vt.isRgb(color)) {
-                if (std.fmt.bufPrint(buf[n.*..], ";{d};2;{d};{d};{d}", .{ base, vt.rgbR(color), vt.rgbG(color), vt.rgbB(color) })) |s| { n.* += s.len; } else |_| {}
-                return;
-            }
-            const pal: u32 = @intCast(color & 0xff);
-            if (base != 58 and pal < 8) {
-                if (std.fmt.bufPrint(buf[n.*..], ";{d}", .{@as(u32, base - 8) + pal})) |s| { n.* += s.len; } else |_| {}
-            } else if (base != 58 and pal < 16) {
-                if (std.fmt.bufPrint(buf[n.*..], ";{d}", .{@as(u32, base - 8 + 60) + (pal - 8)})) |s| { n.* += s.len; } else |_| {}
-            } else {
-                if (std.fmt.bufPrint(buf[n.*..], ";{d};5;{d}", .{ base, pal })) |s| { n.* += s.len; } else |_| {}
-            }
-        }
-    }.f;
-    add(&codes, &cl, "\x1b[0");
-    if (cell.attrs & vt.attr_bold != 0) add(&codes, &cl, ";1");
-    if (cell.attrs & vt.attr_dim != 0) add(&codes, &cl, ";2");
-    if (cell.attrs & vt.attr_italic != 0) add(&codes, &cl, ";3");
-    if (cell.attrs & vt.attr_underline != 0) add(&codes, &cl, ";4");
-    if (cell.attrs & vt.attr_reverse != 0) add(&codes, &cl, ";7");
-    if (cell.attrs & vt.attr_strike != 0) add(&codes, &cl, ";9");
-    if (cell.attrs & vt.attr_overline != 0) add(&codes, &cl, ";53");
-    addColor(&codes, &cl, 38, cell.fg);
-    addColor(&codes, &cl, 48, cell.bg);
-    addColor(&codes, &cl, 58, cell.ul);
-    add(&codes, &cl, "m");
-    try out.appendSlice(alloc, codes[0..cl]);
+
+/// Hand a hyperlink to the system opener. Only known schemes are passed on.
+fn openUri(io: std.Io, uri: []const u8) void {
+    if (!(std.mem.startsWith(u8, uri, "http://") or std.mem.startsWith(u8, uri, "https://") or
+        std.mem.startsWith(u8, uri, "mailto:") or std.mem.startsWith(u8, uri, "ftp://"))) return;
+    const opener = if (@import("builtin").os.tag == .macos) "open" else "xdg-open";
+    var child = std.process.spawn(io, .{ .argv = &.{ opener, uri }, .stdout = .ignore, .stderr = .ignore }) catch return;
+    _ = child.wait(io) catch {};
 }
 
 /// Map a palette-index color through the pane's OSC 4 overrides.
@@ -506,7 +476,7 @@ fn drawPaneRows(out: *std.ArrayList(u8), alloc: std.mem.Allocator, p: PaneState,
                 }
                 last_link = cell.link;
             }
-            try sgrFor(out, alloc, cell, &last);
+            try vt.sgrFor(out, alloc, cell, &last);
             var enc: [4]u8 = undefined;
             const cp: u21 = if (cell.cp == 0) ' ' else cell.cp;
             const e = std.unicode.utf8Encode(cp, &enc) catch {
@@ -978,6 +948,23 @@ test "kittyKey encodes Ctrl and Alt keys only when enabled" {
     try std.testing.expect(!kittyKey(&out, a, 1, 0x1b, '[')); // arrow sequence stays raw
     try std.testing.expect(!kittyKey(&out, a, 1, '\r', null)); // Enter stays raw
     try std.testing.expect(!kittyKey(&out, a, 1, 'a', null)); // plain key stays raw
+}
+
+test "linkAt returns the URI under a pane cell" {
+    const a = std.testing.allocator;
+    var cl = Client{ .alloc = a };
+    defer cl.panes.deinit(a);
+    const g = try vt.Grid.init(a, 4, 1);
+    try cl.panes.append(a, .{ .id = 1, .x = 2, .y = 1, .w = 4, .h = 1, .active = true, .grid = g });
+    defer {
+        for (cl.panes.items) |p| p.grid.deinit();
+    }
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("\x1b]8;;https://x\x07A", &resp);
+    try std.testing.expectEqualStrings("https://x", cl.linkAt(2, 1).?);
+    try std.testing.expect(cl.linkAt(2, 0) == null); // outside the pane
+    try std.testing.expect(cl.linkAt(3, 1) == null); // blank cell
 }
 
 test "resolvePalette maps overridden indexes only" {
@@ -2142,6 +2129,8 @@ const Client = struct {
     status_interval: u16 = 15,
     readonly: bool = false,
     got_snapshot: bool = false,
+    visual_bell: bool = false, // flash the status row instead of BEL
+    flash: bool = false, // status row drawn inverted for the visual bell
     last_snap_hash: u64 = 0, // skip redrawing an identical snapshot
     early_err: ?[]u8 = null,
     menu: ?Menu = null,
@@ -2484,6 +2473,22 @@ fn statusPad(avail: usize, label_len: usize, show: usize) usize {
         else
             (std.fmt.bufPrint(tbuf, " {d}{s}{s}{s}{s} ", .{ wnum, mark, zmark, smark, rmark }) catch " ? ");
     }
+    /// URI of the hyperlink under a screen cell, if any (copy viewport excluded).
+    fn linkAt(self: *Client, x: u16, y: u16) ?[]const u8 {
+        const my = if (self.status_top) y -| 1 else y;
+        for (self.panes.items) |p| {
+            if (p.copy_view != null) continue;
+            if (x < p.x or x >= p.x + p.w or my < p.y or my >= p.y + p.h) continue;
+            const cell = p.grid.cellAt(x - p.x, my - p.y);
+            if (cell.link == 0) return null;
+            const lid: usize = cell.link - 1;
+            if (lid >= p.grid.links.items.len) return null;
+            const stored = p.grid.links.items[lid]; // "params;uri"
+            return if (std.mem.indexOfScalar(u8, stored, ';')) |ix| stored[ix + 1 ..] else stored;
+        }
+        return null;
+    }
+
     /// First visible tab: walk back from the active tab while the tabs fit.
     fn tabStart(self: *const Client, col_used: usize) u16 {
         if (self.win >= self.win_count) return 0;
@@ -2762,6 +2767,7 @@ fn statusPad(avail: usize, label_len: usize, show: usize) usize {
         const st = statusSgr(self.theme);
         const s = std.fmt.bufPrint(&tmp, "\x1b[{d};1H{s}", .{ srow, st }) catch "";
         try out.appendSlice(self.alloc, s);
+        if (self.flash) try out.appendSlice(self.alloc, "\x1b[7m"); // visual bell
         var line: [512]u8 = undefined;
         // session name / status-left
         var col_used: usize = 0;
@@ -3410,7 +3416,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
     pty.writeAllRaw(1, "\x1b[?2004h") catch {};
     defer pty.writeAllRaw(1, "\x1b[?2004l") catch {};
 
-    var cl = Client{ .alloc = alloc, .name = try alloc.dupe(u8, ""), .prefix_byte = cfg.prefix, .mouse = cfg.mouse, .base_index = cfg.base_index, .theme = cfg.theme, .pane_border_status = cfg.pane_border_status, .status_top = cfg.status_position == 1, .status_left = cfg.status_left, .status_right = cfg.status_right, .status_interval = cfg.status_interval, .binds = cfg.binds, .root_binds = cfg.root_binds, .copy_binds = cfg.copy_binds };
+    var cl = Client{ .alloc = alloc, .name = try alloc.dupe(u8, ""), .prefix_byte = cfg.prefix, .mouse = cfg.mouse, .base_index = cfg.base_index, .theme = cfg.theme, .pane_border_status = cfg.pane_border_status, .status_top = cfg.status_position == 1, .status_left = cfg.status_left, .status_right = cfg.status_right, .status_interval = cfg.status_interval, .visual_bell = cfg.visual_bell, .binds = cfg.binds, .root_binds = cfg.root_binds, .copy_binds = cfg.copy_binds };
     cl.readonly = readonly;
     defer {
         for (cl.panes.items) |p| { if (p.title.len > 0) alloc.free(p.title); p.grid.deinit(); }
@@ -3705,9 +3711,18 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                             const one = [_]u8{@intFromEnum(act)};
                             sendFrame(alloc, fd, .action, &one) catch {};
                         } else if (!on_status) {
-                            var ev = m.ev;
-                            if (cl.status_top) ev.y -|= 1;
-                            try sendMouse(alloc, fd, ev);
+                            var opened = false;
+                            if (m.ev.kind == mouse_press and m.ev.button == 0 and (m.ev.mods & protocol.MouseMods.ctrl) != 0) {
+                                if (cl.linkAt(m.ev.x, m.ev.y)) |uri| {
+                                    openUri(io, uri);
+                                    opened = true;
+                                }
+                            }
+                            if (!opened) {
+                                var ev = m.ev;
+                                if (cl.status_top) ev.y -|= 1;
+                                try sendMouse(alloc, fd, ev);
+                            }
                         }
                     }
                     mi += m.len;
@@ -4661,7 +4676,15 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                         exit_msg = alloc.dupe(u8, payload) catch "";
                     },
                     .clipboard => writeClipboard(io, alloc, payload) catch {},
-                    .bell => pty.writeAllRaw(1, "\x07") catch {},
+                    .bell => {
+                        if (cl.visual_bell) {
+                            cl.flash = true;
+                            cl.drawAll() catch {};
+                            pty.sleepMs(80);
+                            cl.flash = false;
+                            cl.drawAll() catch {};
+                        } else pty.writeAllRaw(1, "\x07") catch {};
+                    },
                     else => {},
                 }
                 if (exit_msg != null) break;

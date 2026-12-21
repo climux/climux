@@ -127,7 +127,7 @@ pub fn encode(alloc: std.mem.Allocator, snap: Snapshot) ![]u8 {
                 if (p.hist_cols > max_dim) return error.TooLarge;
                 if (p.hist_cells.len % @max(@as(usize, p.hist_cols), 1) != 0) return error.BadLayout;
                 const hist_len = if (p.hist_cols == 0) 0 else p.hist_cells.len / p.hist_cols;
-                if (hist_len > vt.history_cap) return error.TooLarge;
+                if (hist_len > vt.history_max) return error.TooLarge;
                 try putU32(&out, alloc, p.id);
                 try putU16(&out, alloc, p.grid_cols);
                 try putU16(&out, alloc, p.grid_rows);
@@ -245,7 +245,7 @@ pub fn decode(alloc: std.mem.Allocator, bytes: []const u8) ?Snapshot {
                 const hist_cols = r.u16v() orelse return null;
                 const hist_len = r.u16v() orelse return null;
                 if (hist_cols > max_dim) return null;
-                if (hist_len > vt.history_cap) return null;
+                if (hist_len > vt.history_max) return null;
                 const cell_count = @as(usize, hist_cols) * @as(usize, hist_len);
                 if (cell_count > max_file / @sizeOf(Cell)) return null;
 

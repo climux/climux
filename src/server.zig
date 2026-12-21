@@ -95,6 +95,7 @@ fn syncCopyHistory(cp: *Copy, g: *vt.Grid) void {
 }
 const Session = struct {
     name: []u8,
+    group: []u8 = &.{}, // session group (empty = none)
     windows: std.ArrayList(*Window) = .empty,
     active_win: usize = 0,
     last_win: usize = 0,
@@ -110,6 +111,13 @@ const Session = struct {
     last_snap_hash: u64 = 0, // skip sending an identical snapshot
 };
 const max_buffers: usize = 20;
+
+/// wait-for channel: a name, a lock state and the fds parked on it.
+const Channel = struct {
+    name: []u8,
+    locked: bool = false,
+    waiters: std.ArrayList(i32) = .empty,
+};
 
 fn pushBuffer(sess: *Session, alloc: std.mem.Allocator, data: []const u8) void {
     if (data.len == 0) return;
@@ -131,6 +139,28 @@ fn bufferAt(sess: *Session, n: usize) ?[]u8 {
 fn freeBuffers(sess: *Session, alloc: std.mem.Allocator) void {
     for (sess.buffers.items) |b| alloc.free(b);
     sess.buffers.deinit(alloc);
+}
+
+fn channelGet(s: *Server, name: []const u8) !*Channel {
+    for (s.channels.items) |*ch| {
+        if (std.mem.eql(u8, ch.name, name)) return ch;
+    }
+    const nm = try s.alloc.dupe(u8, name);
+    errdefer s.alloc.free(nm);
+    try s.channels.append(s.alloc, .{ .name = nm });
+    return &s.channels.items[s.channels.items.len - 1];
+}
+
+fn wakeWaiters(s: *Server, ch: *Channel) void {
+    for (ch.waiters.items) |wfd| {
+        for (s.clients.items) |wcl| {
+            if (wcl.fd != wfd) continue;
+            s.sendText(wfd, .result, "ok");
+            wcl.close_after = true;
+            break;
+        }
+    }
+    ch.waiters.clearRetainingCapacity();
 }
 
 fn pasteBuffer(s: *Server, sess: *Session, buf: []const u8) void {
@@ -537,6 +567,7 @@ pub const Server = struct {
     next_pane: u32 = 1,
     served: bool = false,
     shell: []const u8,
+    history_limit: usize = vt.history_cap,
     version: []const u8 = "dev", // build version, shown by `server info`
     base_index: u16 = 1,
     extra_env: []const pty.EnvEntry = &.{},
@@ -547,6 +578,7 @@ pub const Server = struct {
     state_path: []const u8 = "", // empty = disabled (tests/default)
     state_warned: bool = false, // one warning when the state file cannot be saved
     sock_path: []const u8 = "",
+    channels: std.ArrayList(Channel) = .empty, // wait-for
     io: std.Io = undefined,
 
     fn sendFrame(_: *Server, fd: i32, tag: Tag, payload: []const u8) void {
@@ -707,6 +739,7 @@ pub const Server = struct {
         s.next_pane += 1;
         const grid = try vt.Grid.init(s.alloc, @max(cols, 1), @max(rows, 1));
         errdefer grid.deinit();
+        grid.history_limit = s.history_limit;
         try grid.enableHistory(); // scrollback lives only in server-side grids
         const p = try s.alloc.create(Pane);
         errdefer s.alloc.destroy(p);
@@ -741,6 +774,7 @@ pub const Server = struct {
         errdefer { pty.closeFd(sp.fd); pty.killPid(sp.pid, 9); }
         const new_grid = try vt.Grid.init(s.alloc, @max(pane.rect.w, 1), @max(pane.rect.h, 1));
         errdefer new_grid.deinit();
+        new_grid.history_limit = s.history_limit;
         try new_grid.enableHistory();
         if (pane.fd >= 0) pty.closeFd(pane.fd);
         if (pane.pipe_fd >= 0) { pty.closeFd(pane.pipe_fd); pane.pipe_fd = -1; }
@@ -1071,6 +1105,7 @@ pub const Server = struct {
         }
         freeBuffers(sess, s.alloc);
         if (sess.last_search) |b| s.alloc.free(b);
+        if (sess.group.len > 0) s.alloc.free(sess.group);
         s.alloc.free(sess.name);
         for (s.sessions.items, 0..) |ss, i| {
             if (ss == sess) { _ = s.sessions.swapRemove(i); break; }
@@ -1110,6 +1145,7 @@ pub const Server = struct {
         }
         freeBuffers(sess, s.alloc);
         if (sess.last_search) |b| s.alloc.free(b);
+        if (sess.group.len > 0) s.alloc.free(sess.group);
         for (s.clients.items) |cl| {
             if (!attachedTo(cl, sess)) continue;
             s.sendText(cl.fd, .exit, "session killed");
@@ -2092,6 +2128,12 @@ pub const Server = struct {
                             else
                                 (std.fmt.bufPrint(&tmp, ": {d} {s} [{d}x{d}]\n", .{ sess.windows.items.len, ws, sess.cols, sess.rows }) catch "");
                             try out.appendSlice(s.alloc, line);
+                            if (sess.group.len > 0 and out.items.len > 0) { // keep the "name:" prefix intact for the picker
+                                _ = out.pop();
+                                try out.appendSlice(s.alloc, " (group: ");
+                                try out.appendSlice(s.alloc, sess.group);
+                                try out.appendSlice(s.alloc, ")\n");
+                            }
                         }
                         if (out.items.len == 0) try out.appendSlice(s.alloc, "no sessions\n");
                         s.sendText(cl.fd, .result, out.items);
@@ -2409,10 +2451,12 @@ pub const Server = struct {
                         var start: isize = 0;
                         var end: isize = total - 1;
                         var save_path: []const u8 = "";
-                        if (h.dir.len >= 8) {
-                            start = std.mem.readInt(i32, h.dir[0..4], .little);
-                            end = std.mem.readInt(i32, h.dir[4..8], .little);
-                            if (h.dir.len > 8) save_path = h.dir[8..];
+                        var esc = false;
+                        if (h.dir.len >= 9) {
+                            esc = (h.dir[0] & 1) != 0;
+                            start = std.mem.readInt(i32, h.dir[1..5], .little);
+                            end = std.mem.readInt(i32, h.dir[5..9], .little);
+                            if (h.dir.len > 9) save_path = h.dir[9..];
                         }
                         if (start < 0) start = @max(0, total + start);
                         if (end < 0) end = @max(0, total + end);
@@ -2423,15 +2467,28 @@ pub const Server = struct {
                         var li: usize = @intCast(start);
                         const end_u: usize = @intCast(end);
                         while (li <= end_u and li < hlen + g.rows) : (li += 1) {
+                            var line_end: usize = g.cols;
+                            if (esc) {
+                                while (line_end > 0) {
+                                    const cc = absCell(g, li, line_end - 1);
+                                    if (cc.cp == ' ' or cc.cp == 0) line_end -= 1 else break;
+                                }
+                            }
+                            var last_sgr: ?vt.Cell = null;
                             var x: usize = 0;
-                            while (x < g.cols) : (x += 1) {
+                            while (x < line_end) : (x += 1) {
                                 const cell = absCell(g, li, x);
+                                if (esc) try vt.sgrFor(&out, s.alloc, cell, &last_sgr);
                                 var ub: [4]u8 = undefined;
                                 const cp: u21 = if (cell.cp == 0) ' ' else @intCast(cell.cp);
                                 const n = std.unicode.utf8Encode(cp, &ub) catch 0;
                                 if (n > 0) try out.appendSlice(s.alloc, ub[0..n]);
                             }
-                            while (out.items.len > 0 and out.items[out.items.len - 1] == ' ') _ = out.pop();
+                            if (esc) {
+                                if (last_sgr != null) try out.appendSlice(s.alloc, "\x1b[0m");
+                            } else {
+                                while (out.items.len > 0 and out.items[out.items.len - 1] == ' ') _ = out.pop();
+                            }
                             try out.append(s.alloc, '\n');
                         }
                         while (out.items.len > 0 and out.items[out.items.len - 1] == '\n') _ = out.pop();
@@ -2656,6 +2713,46 @@ pub const Server = struct {
                         const msg = std.fmt.bufPrint(&tmp, "climux {s}\npid: {d}\nsocket: {s}\nsessions: {d}\nwindows: {d}\npanes: {d}\n", .{ s.version, pty.myPid(), s.sock_path, s.sessions.items.len, wins, s.panes.items.len }) catch "";
                         s.sendText(cl.fd, .result, msg);
                         cl.close_after = true;
+                    },
+                    .group_session => {
+                        const t = s.resolveTarget(if (h.name.len > 0) h.name else "default") orelse { s.sendText(cl.fd, .err, "no such session"); cl.close_after = true; return; };
+                        if (h.dir.len > 0 and !validSessionName(h.dir)) { s.sendText(cl.fd, .err, "bad group name"); cl.close_after = true; return; }
+                        const grp = s.alloc.dupe(u8, h.dir) catch { s.sendText(cl.fd, .err, "out of memory"); cl.close_after = true; return; };
+                        if (t.sess.group.len > 0) s.alloc.free(t.sess.group);
+                        t.sess.group = grp;
+                        s.sendSnapshot(t.sess) catch {};
+                        s.sendText(cl.fd, .result, "ok");
+                        cl.close_after = true;
+                    },
+                    .wait_for => {
+                        var name = h.dir;
+                        var op: enum { wait, lock, unlock } = .wait;
+                        if (std.mem.indexOfScalar(u8, h.dir, ';')) |ix| {
+                            name = h.dir[0..ix];
+                            const rest = h.dir[ix + 1 ..];
+                            if (std.mem.eql(u8, rest, "lock")) op = .lock else if (std.mem.eql(u8, rest, "unlock")) op = .unlock;
+                        }
+                        if (name.len == 0) { s.sendText(cl.fd, .err, "wait-for needs NAME"); cl.close_after = true; return; }
+                        const ch = channelGet(s, name) catch { s.sendText(cl.fd, .err, "out of memory"); cl.close_after = true; return; };
+                        switch (op) {
+                            .lock => {
+                                ch.locked = true;
+                                s.sendText(cl.fd, .result, "ok");
+                                cl.close_after = true;
+                            },
+                            .unlock => {
+                                ch.locked = false;
+                                wakeWaiters(s, ch);
+                                s.sendText(cl.fd, .result, "ok");
+                                cl.close_after = true;
+                            },
+                            .wait => {
+                                if (!ch.locked) {
+                                    s.sendText(cl.fd, .result, "ok");
+                                    cl.close_after = true;
+                                } else ch.waiters.append(s.alloc, cl.fd) catch {};
+                            },
+                        }
                     },
                     .save_buffer, .load_buffer => {
                         const t = s.resolveTarget(if (h.name.len > 0) h.name else "default") orelse { s.sendText(cl.fd, .err, "no such session"); cl.close_after = true; return; };
@@ -3043,6 +3140,12 @@ pub const Server = struct {
                     s.recomputeSize(sess);
                     s.relayout(sess) catch {};
                 }
+            }
+        }
+        for (s.channels.items) |*ch| {
+            var i: usize = 0;
+            while (i < ch.waiters.items.len) {
+                if (ch.waiters.items[i] == cl.fd) _ = ch.waiters.swapRemove(i) else i += 1;
             }
         }
         s.saveState();
@@ -3479,6 +3582,11 @@ pub const Server = struct {
         }
         // cleanup: close everything, unlink socket
         s.saveState();
+        for (s.channels.items) |*ch| {
+            s.alloc.free(ch.name);
+            ch.waiters.deinit(s.alloc);
+        }
+        s.channels.deinit(s.alloc);
         for (s.panes.items) |p| { pty.closeFd(p.fd); pty.killPid(p.pid, 9); }
         for (s.clients.items) |cl| pty.closeFd(cl.fd);
         pty.closeFd(listener);
@@ -5177,6 +5285,137 @@ test "integration: buffer load and save round-trip a file" {
         defer alloc.free(res.payload);
         if (cmd == .list_buffers) try std.testing.expectEqualStrings("no buffers\n", res.payload);
     }
+}
+
+test "integration: wait-for parks a client until unlocked" {
+    const alloc = std.testing.allocator;
+    var path_buf: [128]u8 = undefined;
+    const path = std.fmt.bufPrint(&path_buf, "/tmp/climux-it-wait-{d}.sock", .{pty.myPid()}) catch unreachable;
+    const pid = try spawnTestServer(path);
+    defer killServerChild(pid);
+    // keep a session alive so the server does not auto-exit between commands
+    const afd = try connectRetry(path);
+    defer pty.closeFd(afd);
+    var abuf = std.ArrayList(u8).empty;
+    defer abuf.deinit(alloc);
+    try sendHello(alloc, afd, "wait", 80, 24);
+    const asnap = (try waitSnapshot(alloc, afd, &abuf, 1)) orelse return error.SnapshotTimeout;
+    freeSnapshot(alloc, asnap);
+
+    // lock the channel
+    {
+        const fd = try connectRetry(path);
+        defer pty.closeFd(fd);
+        var buf = std.ArrayList(u8).empty;
+        defer buf.deinit(alloc);
+        const payload = try protocol.helloPayload(alloc, .{ .mode = .command, .cmd = .wait_for, .cols = 80, .rows = 24, .name = "", .dir = "chan;lock" });
+        defer alloc.free(payload);
+        try sendTag(alloc, fd, .hello, payload);
+        const res = (try waitFrameTag(alloc, fd, &buf, .result, 40)) orelse return error.ResultTimeout;
+        defer alloc.free(res.payload);
+    }
+    // a waiter parks with no result yet
+    const wfd = try connectRetry(path);
+    defer pty.closeFd(wfd);
+    var wbuf = std.ArrayList(u8).empty;
+    defer wbuf.deinit(alloc);
+    {
+        const payload = try protocol.helloPayload(alloc, .{ .mode = .command, .cmd = .wait_for, .cols = 80, .rows = 24, .name = "", .dir = "chan" });
+        defer alloc.free(payload);
+        try sendTag(alloc, wfd, .hello, payload);
+    }
+    try std.testing.expect((try readFrameTimeout(wfd, &wbuf, alloc, 200)) == null); // still parked
+    // unlock wakes it
+    {
+        const fd = try connectRetry(path);
+        defer pty.closeFd(fd);
+        var buf = std.ArrayList(u8).empty;
+        defer buf.deinit(alloc);
+        const payload = try protocol.helloPayload(alloc, .{ .mode = .command, .cmd = .wait_for, .cols = 80, .rows = 24, .name = "", .dir = "chan;unlock" });
+        defer alloc.free(payload);
+        try sendTag(alloc, fd, .hello, payload);
+        const res = (try waitFrameTag(alloc, fd, &buf, .result, 40)) orelse return error.ResultTimeout;
+        defer alloc.free(res.payload);
+    }
+    const wres = (try waitFrameTag(alloc, wfd, &wbuf, .result, 40)) orelse return error.ResultTimeout;
+    defer alloc.free(wres.payload);
+    try std.testing.expectEqualStrings("ok", wres.payload);
+}
+
+test "integration: capture -e keeps SGR attributes" {
+    const alloc = std.testing.allocator;
+    var path_buf: [128]u8 = undefined;
+    const path = std.fmt.bufPrint(&path_buf, "/tmp/climux-it-cape-{d}.sock", .{pty.myPid()}) catch unreachable;
+    const pid = try spawnTestServer(path);
+    defer killServerChild(pid);
+    const fd = try connectRetry(path);
+    defer pty.closeFd(fd);
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(alloc);
+    try sendHello(alloc, fd, "cape", 80, 24);
+    const snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    freeSnapshot(alloc, snap);
+    try sendTag(alloc, fd, .input, "printf '\\033[31mRED\\033[0m\\n'\n");
+    try expectPaneOutput(alloc, fd, &buf, "RED");
+    drainFrames(alloc, fd, &buf);
+
+    var dir: [9]u8 = undefined;
+    dir[0] = 1; // -e
+    std.mem.writeInt(i32, dir[1..5], 0, .little);
+    std.mem.writeInt(i32, dir[5..9], std.math.maxInt(i32), .little);
+    const cfd = try connectRetry(path);
+    defer pty.closeFd(cfd);
+    var cbuf = std.ArrayList(u8).empty;
+    defer cbuf.deinit(alloc);
+    const payload = try protocol.helloPayload(alloc, .{ .mode = .command, .cmd = .capture_pane, .cols = 80, .rows = 24, .name = "cape", .dir = &dir });
+    defer alloc.free(payload);
+    try sendTag(alloc, cfd, .hello, payload);
+    const res = (try waitFrameTag(alloc, cfd, &cbuf, .result, 40)) orelse return error.ResultTimeout;
+    defer alloc.free(res.payload);
+    try std.testing.expect(std.mem.indexOf(u8, res.payload, "RED") != null);
+    try std.testing.expect(std.mem.indexOf(u8, res.payload, ";31m") != null);
+    try std.testing.expect(std.mem.indexOf(u8, res.payload, "\x1b[0m") != null);
+}
+
+test "integration: session group is listed and cleared" {
+    const alloc = std.testing.allocator;
+    var path_buf: [128]u8 = undefined;
+    const path = std.fmt.bufPrint(&path_buf, "/tmp/climux-it-group-{d}.sock", .{pty.myPid()}) catch unreachable;
+    const pid = try spawnTestServer(path);
+    defer killServerChild(pid);
+    const fd = try connectRetry(path);
+    defer pty.closeFd(fd);
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(alloc);
+    try sendHello(alloc, fd, "grp", 80, 24);
+    const snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    freeSnapshot(alloc, snap);
+
+    const run = struct {
+        fn f(al: std.mem.Allocator, sock: []const u8, cmd: protocol.CmdKind, grp: []const u8) ![]const u8 {
+            const cfd = try connectRetry(sock);
+            defer pty.closeFd(cfd);
+            var cbuf = std.ArrayList(u8).empty;
+            defer cbuf.deinit(al);
+            const payload = try protocol.helloPayload(al, .{ .mode = .command, .cmd = cmd, .cols = 80, .rows = 24, .name = "grp", .dir = grp });
+            defer al.free(payload);
+            try sendTag(al, cfd, .hello, payload);
+            const res = (try waitFrameTag(al, cfd, &cbuf, .result, 40)) orelse return error.ResultTimeout;
+            return res.payload; // caller frees
+        }
+    }.f;
+
+    const r1 = try run(alloc, path, .group_session, "team");
+    defer alloc.free(r1);
+    const l1 = try run(alloc, path, .list_sessions, "");
+    defer alloc.free(l1);
+    try std.testing.expect(std.mem.indexOf(u8, l1, "(group: team)") != null);
+    try std.testing.expect(std.mem.startsWith(u8, l1, "grp:")); // picker still sees the plain name
+    const r2 = try run(alloc, path, .group_session, "");
+    defer alloc.free(r2);
+    const l2 = try run(alloc, path, .list_sessions, "");
+    defer alloc.free(l2);
+    try std.testing.expect(std.mem.indexOf(u8, l2, "(group:") == null);
 }
 
 test "integration: server info reports version and counts" {

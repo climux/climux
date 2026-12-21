@@ -2,6 +2,7 @@
 //! managed by `climux config set/get/list/unset`. Server never runs the hook.
 const std = @import("std");
 const protocol = @import("protocol.zig");
+const vt = @import("vt.zig");
 
 pub const BindAction = union(enum) {
     action: protocol.Action,
@@ -19,6 +20,8 @@ pub const Config = struct {
     shell: []const u8 = "/bin/bash",
     mouse: bool = true,
     copy_on_select: bool = false,
+    visual_bell: bool = false, // flash instead of ringing the terminal bell
+    history_limit: u32 = 2000, // scrollback lines per pane
     base_index: u16 = 1,
     theme: []const u8 = "dark",
     border_style: u8 = 1,
@@ -420,6 +423,10 @@ fn applyKv(cfg: *Config, key: []const u8, v: []const u8) void {
         if (parseBool(v)) |b| cfg.mouse = b;
     } else if (std.mem.eql(u8, key, "copy-on-select")) {
         if (parseBool(v)) |b| cfg.copy_on_select = b;
+    } else if (std.mem.eql(u8, key, "visual-bell")) {
+        if (parseBool(v)) |b| cfg.visual_bell = b;
+    } else if (std.mem.eql(u8, key, "history-limit")) {
+        cfg.history_limit = std.math.cast(u32, std.fmt.parseInt(u32, v, 10) catch cfg.history_limit) orelse cfg.history_limit;
     } else if (std.mem.eql(u8, key, "base-index")) {
         cfg.base_index = std.fmt.parseInt(u16, v, 10) catch cfg.base_index;
     } else if (std.mem.eql(u8, key, "theme")) {
@@ -816,6 +823,8 @@ fn knownKey(key: []const u8) bool {
         std.mem.eql(u8, key, "shell") or
         std.mem.eql(u8, key, "mouse") or
         std.mem.eql(u8, key, "copy-on-select") or
+        std.mem.eql(u8, key, "visual-bell") or
+        std.mem.eql(u8, key, "history-limit") or
         std.mem.eql(u8, key, "base-index") or
         std.mem.eql(u8, key, "theme") or
         std.mem.eql(u8, key, "border-style") or
@@ -834,7 +843,7 @@ pub fn validTheme(v: []const u8) bool {
 
 fn validValue(key: []const u8, v: []const u8) bool {
     if (std.mem.eql(u8, key, "prefix")) return parsePrefix(v) != null;
-    if (std.mem.eql(u8, key, "mouse") or std.mem.eql(u8, key, "copy-on-select")) return parseBool(v) != null;
+    if (std.mem.eql(u8, key, "mouse") or std.mem.eql(u8, key, "copy-on-select") or std.mem.eql(u8, key, "visual-bell")) return parseBool(v) != null;
     if (std.mem.eql(u8, key, "base-index")) {
         const n = std.fmt.parseInt(u16, v, 10) catch return false;
         return n <= 99;
@@ -847,6 +856,10 @@ fn validValue(key: []const u8, v: []const u8) bool {
         // The status row intentionally supports spaces and #-tokens; only raw control bytes are unsafe.
         for (v) |b| if (b < 0x20 or b == 0x7f) return false;
         return true;
+    }
+    if (std.mem.eql(u8, key, "history-limit")) {
+        const n = std.fmt.parseInt(u32, v, 10) catch return false;
+        return n >= 100 and n <= vt.history_max;
     }
     if (std.mem.eql(u8, key, "status-interval")) {
         const n = std.fmt.parseInt(u16, v, 10) catch return false;
@@ -861,14 +874,16 @@ fn validValue(key: []const u8, v: []const u8) bool {
 }
 
 fn unknownKey(key: []const u8) u8 {
-    std.debug.print("climux: config: unknown key '{s}' (known: prefix, shell, mouse, copy-on-select, base-index, theme, border-style, pane-border-status, status-position, status-left, status-right, status-interval, bind_<key>, bindn_<key>, bindc_<key>, env_<NAME>)\n", .{key});
+    std.debug.print("climux: config: unknown key '{s}' (known: prefix, shell, mouse, copy-on-select, visual-bell, history-limit, base-index, theme, border-style, pane-border-status, status-position, status-left, status-right, status-interval, bind_<key>, bindn_<key>, bindc_<key>, env_<NAME>)\n", .{key});
     return 1;
 }
 
 fn invalidValue(key: []const u8, v: []const u8) void {
     if (std.mem.eql(u8, key, "prefix")) {
         std.debug.print("climux: config: invalid 'prefix' value '{s}' (expected C-<letter>)\n", .{v});
-    } else if (std.mem.eql(u8, key, "mouse") or std.mem.eql(u8, key, "copy-on-select")) {
+    } else if (std.mem.eql(u8, key, "history-limit")) {
+        std.debug.print("climux: config: invalid 'history-limit' value '{s}' (expected 100-100000)\n", .{v});
+    } else if (std.mem.eql(u8, key, "mouse") or std.mem.eql(u8, key, "copy-on-select") or std.mem.eql(u8, key, "visual-bell")) {
         std.debug.print("climux: config: invalid '{s}' value '{s}' (expected on|off)\n", .{ key, v });
     } else if (std.mem.eql(u8, key, "base-index")) {
         std.debug.print("climux: config: invalid 'base-index' value '{s}' (expected 0-99)\n", .{v});
@@ -948,6 +963,10 @@ fn show(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Ma
             try out.writeStreamingAll(io, if (cfg.mouse) "on" else "off");
         } else if (std.mem.eql(u8, k, "copy-on-select")) {
             try out.writeStreamingAll(io, if (cfg.copy_on_select) "on" else "off");
+        } else if (std.mem.eql(u8, k, "visual-bell")) {
+            try out.writeStreamingAll(io, if (cfg.visual_bell) "on" else "off");
+        } else if (std.mem.eql(u8, k, "history-limit")) {
+            try out.writeStreamingAll(io, std.fmt.bufPrint(&nbuf, "{d}", .{cfg.history_limit}) catch "2000");
         } else if (std.mem.eql(u8, k, "base-index")) {
             try out.writeStreamingAll(io, std.fmt.bufPrint(&nbuf, "{d}", .{cfg.base_index}) catch "1");
         } else if (std.mem.eql(u8, k, "theme")) {
@@ -1004,6 +1023,10 @@ fn show(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Ma
         try out.writeStreamingAll(io, if (cfg.mouse) "on" else "off");
         try out.writeStreamingAll(io, "\ncopy-on-select=");
         try out.writeStreamingAll(io, if (cfg.copy_on_select) "on" else "off");
+        try out.writeStreamingAll(io, "\nvisual-bell=");
+        try out.writeStreamingAll(io, if (cfg.visual_bell) "on" else "off");
+        try out.writeStreamingAll(io, "\nhistory-limit=");
+        try out.writeStreamingAll(io, std.fmt.bufPrint(&nbuf, "{d}", .{cfg.history_limit}) catch "2000");
         try out.writeStreamingAll(io, "\nbase-index=");
         try out.writeStreamingAll(io, std.fmt.bufPrint(&nbuf, "{d}", .{cfg.base_index}) catch "0");
         try out.writeStreamingAll(io, "\ntheme=");
@@ -1171,16 +1194,31 @@ fn runCommandTo(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.En
     const verb = args[0];
     if (std.mem.eql(u8, verb, "set")) {
         var rest = args[1..];
-        // tmux-style scope flags: -g/-w/-p/-s are accepted and ignored; -u means unset.
+        var append = false;
+        // tmux-style scope flags: -g/-w/-p/-s are accepted and ignored; -u means unset; -a appends.
         while (rest.len > 1 and rest[0].len > 1 and rest[0][0] == '-') {
             if (std.mem.eql(u8, rest[0], "-u")) {
                 if (rest.len != 2) return usageErr("set -u <key>");
                 return editKey(alloc, io, env, rest[1], null);
             }
+            if (std.mem.eql(u8, rest[0], "-a")) {
+                append = true;
+                rest = rest[1..];
+                continue;
+            }
             if (!std.mem.eql(u8, rest[0], "-g") and !std.mem.eql(u8, rest[0], "-w") and !std.mem.eql(u8, rest[0], "-p") and !std.mem.eql(u8, rest[0], "-s")) break;
             rest = rest[1..];
         }
         if (rest.len != 2) return usageErr("set [-g|-w] <key> <value>");
+        if (append) { // only the list-ish status strings have a readable current value
+            const cfg = read(alloc, io, env);
+            const cur = if (std.mem.eql(u8, rest[0], "status-left")) cfg.status_left else if (std.mem.eql(u8, rest[0], "status-right")) cfg.status_right else "";
+            if (cur.len > 0) {
+                const merged = try std.fmt.allocPrint(alloc, "{s}{s}", .{ cur, rest[1] });
+                defer alloc.free(merged);
+                return editKey(alloc, io, env, rest[0], merged);
+            }
+        }
         return editKey(alloc, io, env, rest[0], rest[1]);
     }
     if (std.mem.eql(u8, verb, "unset")) {
@@ -1623,6 +1661,12 @@ test "runCommand: set/unset edit settings; get/list reflect values" {
     try std.testing.expect(std.mem.indexOf(u8, listed_eq, "bind_==kill_pane\n") != null);
     const parsed_eq = parseOutputAlloc(a, listed_eq);
     try std.testing.expect(parsed_eq.binds['='] != null);
+
+    // -a appends to the list-ish status strings.
+    try std.testing.expectEqual(@as(u8, 0), try runCommand(a, io, &env, &.{ "set", "status-left", "A" }));
+    try std.testing.expectEqual(@as(u8, 0), try runCommand(a, io, &env, &.{ "set", "-a", "status-left", "B" }));
+    const sl = try captureRun(a, io, &env, &tmp, &.{ "get", "status-left" });
+    try std.testing.expectEqualStrings("AB\n", sl);
     try std.testing.expectEqual(@as(u8, 0), try runCommand(a, io, &env, &.{ "bind", "-T", "copy-mode", "v", "copy_up" }));
     const listed_bt = try captureRun(a, io, &env, &tmp, &.{"list"});
     try std.testing.expect(std.mem.indexOf(u8, listed_bt, "bindc_v=copy_up\n") != null);
@@ -1760,7 +1804,7 @@ test "runCommand: no path in env: set fails, get/list print defaults" {
     const shell = try captureRun(a, io, &env, &tmp, &.{ "get", "shell" });
     try std.testing.expectEqualStrings("/bin/bash\n", shell);
     const listed = try captureRun(a, io, &env, &tmp, &.{ "list" });
-    try std.testing.expectEqualStrings("prefix=C-a\nshell=/bin/bash\nmouse=on\ncopy-on-select=off\nbase-index=1\ntheme=dark\nstatus-position=bottom\nstatus-left=\nstatus-right=\nstatus-interval=15\n", listed);
+    try std.testing.expectEqualStrings("prefix=C-a\nshell=/bin/bash\nmouse=on\ncopy-on-select=off\nvisual-bell=off\nhistory-limit=2000\nbase-index=1\ntheme=dark\nstatus-position=bottom\nstatus-left=\nstatus-right=\nstatus-interval=15\n", listed);
 }
 
 test "bind-key command lines and key tables" {

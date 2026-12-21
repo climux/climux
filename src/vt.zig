@@ -68,7 +68,8 @@ pub fn rgbG(c: u32) u8 { return @intCast((c >> 8) & 0xff); }
 pub fn rgbB(c: u32) u8 { return @intCast(c & 0xff); }
 
 /// Scrollback lines retained per server pane. Constant by decision (no config key).
-pub const history_cap: usize = 2000;
+pub const history_cap: usize = 2000; // default scrollback lines
+pub const history_max: usize = 100000; // upper bound for the configurable limit
 
 /// Mouse tracking bits (`Grid.mouse_mode`): what the pane app enabled via
 /// DECSET/DECRST private modes.
@@ -405,6 +406,7 @@ pub const Grid = struct {
     sgr_stack_len: u8 = 0,
     clipboard: ?[]u8 = null, // OSC 52 set (decoded), drained by server
     history: ?History = null, // enabled only for server-side panes
+    history_limit: usize = history_cap, // scrollback lines, from the history-limit config key
     links: std.ArrayList([]u8) = .empty, // 1-based ids stored in Cell.link (0 = none)
     cur_link: u16 = 0,
     title: []u8 = &.{}, // OSC 0/2
@@ -525,7 +527,7 @@ pub const Grid = struct {
     /// Allocate the scrollback ring. Idempotent; client grids never call it.
     pub fn enableHistory(g: *Grid) !void {
         if (g.history != null) return;
-        g.history = try History.init(g.alloc, history_cap, g.cols);
+        g.history = try History.init(g.alloc, std.math.clamp(g.history_limit, 1, history_max), g.cols);
     }
 
     /// Free the scrollback ring (history is persisted separately when the
@@ -4122,4 +4124,44 @@ test "fuzz: random bytes and resizes do not panic" {
             if (rnd.boolean()) _ = g.resize(rnd.intRangeAtMost(u16, 1, 20), rnd.intRangeAtMost(u16, 1, 10)) catch {};
         }
     }
+}
+
+pub fn sgrFor(out: *std.ArrayList(u8), alloc: std.mem.Allocator, cell: Cell, last: *?Cell) !void {
+    if (last.*) |l| {
+        if (l.fg == cell.fg and l.bg == cell.bg and l.ul == cell.ul and l.attrs == cell.attrs) return;
+    }
+    last.* = cell;
+    var codes: [160]u8 = undefined;
+    var cl: usize = 0;
+    const add = struct { fn f(buf: *[160]u8, n: *usize, s: []const u8) void { if (n.* + s.len <= buf.len) { @memcpy(buf[n.*..][0..s.len], s); n.* += s.len; } } }.f;
+    const addColor = struct {
+        fn f(buf: *[160]u8, n: *usize, base: u8, color: u32) void {
+            if (color == default_color) return;
+            if (isRgb(color)) {
+                if (std.fmt.bufPrint(buf[n.*..], ";{d};2;{d};{d};{d}", .{ base, rgbR(color), rgbG(color), rgbB(color) })) |s| { n.* += s.len; } else |_| {}
+                return;
+            }
+            const pal: u32 = @intCast(color & 0xff);
+            if (base != 58 and pal < 8) {
+                if (std.fmt.bufPrint(buf[n.*..], ";{d}", .{@as(u32, base - 8) + pal})) |s| { n.* += s.len; } else |_| {}
+            } else if (base != 58 and pal < 16) {
+                if (std.fmt.bufPrint(buf[n.*..], ";{d}", .{@as(u32, base - 8 + 60) + (pal - 8)})) |s| { n.* += s.len; } else |_| {}
+            } else {
+                if (std.fmt.bufPrint(buf[n.*..], ";{d};5;{d}", .{ base, pal })) |s| { n.* += s.len; } else |_| {}
+            }
+        }
+    }.f;
+    add(&codes, &cl, "\x1b[0");
+    if (cell.attrs & attr_bold != 0) add(&codes, &cl, ";1");
+    if (cell.attrs & attr_dim != 0) add(&codes, &cl, ";2");
+    if (cell.attrs & attr_italic != 0) add(&codes, &cl, ";3");
+    if (cell.attrs & attr_underline != 0) add(&codes, &cl, ";4");
+    if (cell.attrs & attr_reverse != 0) add(&codes, &cl, ";7");
+    if (cell.attrs & attr_strike != 0) add(&codes, &cl, ";9");
+    if (cell.attrs & attr_overline != 0) add(&codes, &cl, ";53");
+    addColor(&codes, &cl, 38, cell.fg);
+    addColor(&codes, &cl, 48, cell.bg);
+    addColor(&codes, &cl, 58, cell.ul);
+    add(&codes, &cl, "m");
+    try out.appendSlice(alloc, codes[0..cl]);
 }

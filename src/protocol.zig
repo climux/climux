@@ -147,6 +147,8 @@ pub const CmdKind = enum(u8) {
     save_buffer = 30, // dir = path: write the paste buffer to a file
     load_buffer = 31, // dir = path: read a file into the paste buffer
     clear_buffer = 32, // drop the paste buffer
+    wait_for = 33, // dir = NAME or NAME;lock / NAME;unlock
+    group_session = 34, // name = session, dir = group (empty clears)
 };
 
 /// Semantic mouse event carried by Tag.mouse:

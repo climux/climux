@@ -132,7 +132,7 @@ pub fn main(init: std.process.Init) void {
             base_state;
         var extra_env = std.ArrayList(pty.EnvEntry).empty;
         for (file_cfg.env) |e| extra_env.append(arena_alloc, .{ .name = e.name, .value = e.value }) catch oom();
-        var srv = server_mod.Server{ .alloc = aa, .shell = shell, .version = version, .base_index = file_cfg.base_index, .extra_env = extra_env.items, .state_path = state_path, .io = init.io };
+        var srv = server_mod.Server{ .alloc = aa, .shell = shell, .version = version, .history_limit = @intCast(file_cfg.history_limit), .base_index = file_cfg.base_index, .extra_env = extra_env.items, .state_path = state_path, .io = init.io };
         srv.runSocket(sock) catch |e| die(e);
         return;
     }
@@ -367,19 +367,43 @@ fn runShowAlias(ctx: *cli.Context) !u8 {
     return 0;
 }
 
-fn runShell(ctx: *cli.Context) !u8 {
+fn runWaitFor(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
-    if (ctx.positionals.len == 0) {
-        std.debug.print("climux: run-shell needs CMD\n", .{});
+    if (ctx.positionals.len == 0 or ctx.positionals.len > 2) {
+        std.debug.print("climux: wait-for NAME [lock|unlock]\n", .{});
         return 1;
     }
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(a.alloc);
+    try buf.appendSlice(a.alloc, ctx.positionals[0]);
+    if (ctx.positionals.len == 2) {
+        try buf.append(a.alloc, ';');
+        try buf.appendSlice(a.alloc, ctx.positionals[1]);
+    }
+    return try client.runCommandWithDir(a.alloc, a.sock_path, .wait_for, "", buf.items);
+}
+
+fn runShell(ctx: *cli.Context) !u8 {
+    const a = getApp(ctx);
+    var background = false;
+    var started = false;
     var cmd = std.ArrayList(u8).empty;
     defer cmd.deinit(a.alloc);
-    for (ctx.positionals, 0..) |p, i| {
-        if (i > 0) try cmd.append(a.alloc, ' ');
+    for (ctx.positionals) |p| {
+        if (!started and (std.mem.eql(u8, p, "-b") or std.mem.eql(u8, p, "--background"))) {
+            background = true;
+            continue;
+        }
+        started = true;
+        if (cmd.items.len > 0) try cmd.append(a.alloc, ' ');
         try cmd.appendSlice(a.alloc, p);
     }
+    if (cmd.items.len == 0) {
+        std.debug.print("climux: run-shell [-b] CMD...\n", .{});
+        return 1;
+    }
     var child = std.process.spawn(a.init.io, .{ .argv = &.{ "/bin/sh", "-c", cmd.items } }) catch return 1;
+    if (background) return 0; // reparented to init when we exit
     const term = child.wait(a.init.io) catch return 1;
     return switch (term) {
         .exited => |code| @intCast(@min(code, 255)),
@@ -489,6 +513,15 @@ fn runSessionRename(ctx: *cli.Context) !u8 {
     return try client.runCommandWithDir(a.alloc, a.sock_path, .rename_session, ctx.positionals[0], ctx.positionals[1]);
 }
 
+fn runSessionGroup(ctx: *cli.Context) !u8 {
+    const a = getApp(ctx);
+    if (ctx.positionals.len < 1 or ctx.positionals.len > 2) {
+        std.debug.print("climux: session group NAME [GROUP] (no GROUP clears)\n", .{});
+        return 1;
+    }
+    const grp = if (ctx.positionals.len == 2) ctx.positionals[1] else "";
+    return try client.runCommandWithDir(a.alloc, a.sock_path, .group_session, ctx.positionals[0], grp);
+}
 fn runSessionName(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
     const t = if (ctx.positionals.len > 0) ctx.positionals[0] else a.default_target;
@@ -606,19 +639,21 @@ fn runPaneCapture(ctx: *cli.Context) !u8 {
     var s_end: i32 = 2147483647;
     var have_range = false;
     var save_path: []const u8 = "";
+    var esc = false;
     var i: usize = 0;
     const pos = ctx.positionals;
     while (i < pos.len) : (i += 1) {
         const p = pos[i];
-        if (std.mem.eql(u8, p, "-t") and i + 1 < pos.len) { i += 1; t = pos[i]; }
+        if (std.mem.eql(u8, p, "-e") or std.mem.eql(u8, p, "--escape")) { esc = true; } else if (std.mem.eql(u8, p, "-t") and i + 1 < pos.len) { i += 1; t = pos[i]; }
         else if ((std.mem.eql(u8, p, "-S") or std.mem.eql(u8, p, "--start")) and i + 1 < pos.len) { i += 1; s_start = std.fmt.parseInt(i32, pos[i], 10) catch 0; have_range = true; }
         else if ((std.mem.eql(u8, p, "-E") or std.mem.eql(u8, p, "--end")) and i + 1 < pos.len) { i += 1; s_end = std.fmt.parseInt(i32, pos[i], 10) catch 2147483647; have_range = true; }
         else if ((std.mem.eql(u8, p, "--save") or std.mem.eql(u8, p, "-f")) and i + 1 < pos.len) { i += 1; save_path = pos[i]; have_range = true; }
         else if (p.len > 0 and p[0] != '-') t = p;
     }
-    if (!have_range) return try client.runCommand(a.alloc, a.sock_path, .capture_pane, t);
+    if (!have_range and !esc) return try client.runCommand(a.alloc, a.sock_path, .capture_pane, t);
     var dir = std.ArrayList(u8).empty;
     defer dir.deinit(a.alloc);
+    try dir.append(a.alloc, if (esc) 1 else 0); // flags
     var b: [4]u8 = undefined;
     std.mem.writeInt(i32, &b, s_start, .little); try dir.appendSlice(a.alloc, &b);
     std.mem.writeInt(i32, &b, s_end, .little); try dir.appendSlice(a.alloc, &b);
@@ -966,7 +1001,7 @@ const session_cmd = cli.Command{
     .about = "Manage sessions",
     .run = runSession,
     .on_unknown_command = unknownSession,
-    .commands = &.{ &session_new, &session_list, &session_kill, &session_has, &session_rename, &session_name_cmd, &session_detach },
+    .commands = &.{ &session_new, &session_list, &session_kill, &session_has, &session_rename, &session_name_cmd, &session_group_cmd, &session_detach },
 };
 
 const attach_cmd = cli.Command{
@@ -1145,6 +1180,7 @@ const version_cmd = cli.Command{ .name = "version", .about = "Print version", .r
 const run_shell_cmd = cli.Command{ .name = "run-shell", .about = "Run a shell command: run-shell CMD...", .run = runShell };
 const list_commands_cmd = cli.Command{ .name = "list-commands", .about = "Print all commands", .run = runListCommands };
 const completion_cmd = cli.Command{ .name = "completion", .about = "Print a shell completion script: completion bash|zsh", .run = runCompletion };
+const wait_for_cmd = cli.Command{ .name = "wait-for", .about = "Wait for a channel: wait-for NAME [lock|unlock]", .run = runWaitFor };
 const source_file_top_cmd = cli.Command{ .name = "source-file", .about = "Load a config file: source-file PATH", .run = runSourceFile };
 const set_alias_cmd = cli.Command{ .name = "set", .about = "Set a config key: set KEY VALUE", .run = runSetAlias };
 const show_alias_cmd = cli.Command{ .name = "show", .about = "Show config: show [KEY...]", .run = runShowAlias };
@@ -1157,6 +1193,7 @@ const detach_client_alias = cli.Command{ .name = "detach-client", .about = "Deta
 const session_has = cli.Command{ .name = "has", .about = "Exit 0 if session exists", .run = runSessionHas };
 const session_rename = cli.Command{ .name = "rename", .about = "Rename session: session rename OLD NEW", .run = runSessionRename };
 const session_name_cmd = cli.Command{ .name = "name", .about = "Print session name: session name [TARGET]", .run = runSessionName };
+const session_group_cmd = cli.Command{ .name = "group", .about = "Set/clear a session group: session group NAME [GROUP]", .run = runSessionGroup };
 const session_detach = cli.Command{ .name = "detach", .about = "Detach attached clients: session detach [TARGET]", .run = runSessionDetach };
 
 fn unknownWindow(cmd: *const cli.Command, name: []const u8) anyerror!u8 {
@@ -1227,5 +1264,5 @@ const root = cli.Command{
     .about = "Terminal multiplexer",
     .run = runDefault,
     .on_unknown_command = unknownRoot,
-    .commands = &.{ &session_cmd, &attach_cmd, &window_cmd, &pane_cmd, &client_cmd, &buffer_cmd, &server_cmd, &layout_cmd, &version_cmd, &run_shell_cmd, &list_commands_cmd, &completion_cmd, &source_file_top_cmd, &set_alias_cmd, &show_alias_cmd, &kill_server_alias, &ls_alias, &list_sessions_alias, &detach_client_alias },
+    .commands = &.{ &session_cmd, &attach_cmd, &window_cmd, &pane_cmd, &client_cmd, &buffer_cmd, &server_cmd, &layout_cmd, &version_cmd, &run_shell_cmd, &list_commands_cmd, &completion_cmd, &wait_for_cmd, &source_file_top_cmd, &set_alias_cmd, &show_alias_cmd, &kill_server_alias, &ls_alias, &list_sessions_alias, &detach_client_alias },
 };
