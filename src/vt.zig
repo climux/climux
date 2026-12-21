@@ -20,7 +20,34 @@ pub const attr_italic: u8 = 8;
 pub const attr_dim: u8 = 16;
 pub const attr_strike: u8 = 32;
 pub const attr_overline: u8 = 64;
-pub const attr_protected: u8 = 128; // DECSCA-protected cell (selective erase skips it)
+pub const attr_protected: u8 = 128;
+
+/// Display width of a codepoint (0 combining/control, 2 wide, else 1).
+pub fn cpWidth(cp: u21) u2 {
+        if (cp < 0x20 or (cp >= 0x7f and cp < 0xa0)) return 0;
+        if (cp < 0x300) return 1; // fast path ASCII/Latin/common
+        // Combining marks (rough, small): zero width
+        if ((cp >= 0x0300 and cp <= 0x036F) or (cp >= 0x1AB0 and cp <= 0x1AFF) or (cp >= 0x1DC0 and cp <= 0x1DFF) or (cp >= 0x20D0 and cp <= 0x20FF) or (cp >= 0xFE20 and cp <= 0xFE2F)) return 0;
+        // CJK / wide ranges (common cases)
+        if ((cp >= 0x1100 and cp <= 0x115F) or (cp >= 0x2E80 and cp <= 0xA4CF) or (cp >= 0xAC00 and cp <= 0xD7A3) or (cp >= 0xF900 and cp <= 0xFAFF) or (cp >= 0xFE10 and cp <= 0xFE6F) or (cp >= 0xFF00 and cp <= 0xFF60) or (cp >= 0xFFE0 and cp <= 0xFFE6) or (cp >= 0x1F300 and cp <= 0x1FAFF) or (cp >= 0x20000 and cp <= 0x2FFFD)) return 2;
+        return 1;
+}
+
+/// Repair wide-char halves left without their partner in one line.
+fn repairLine(cells: []Cell) void {
+    var x: usize = 0;
+    while (x < cells.len) : (x += 1) {
+        if (cpWidth(cells[x].cp) == 2) {
+            if (x + 1 < cells.len and cells[x + 1].cp == 0) {
+                x += 1; // valid pair
+                continue;
+            }
+            cells[x] = .{}; // lead without continuation
+        } else if (cells[x].cp == 0 and (x == 0 or cells[x - 1].cp == 0)) {
+            cells[x] = .{}; // orphan continuation
+        }
+    }
+} // DECSCA-protected cell (selective erase skips it)
 
 pub fn rgbColor(r: u8, g: u8, b: u8) u32 {
     return rgb_flag | (@as(u32, r) << 16) | (@as(u32, g) << 8) | @as(u32, b);
@@ -203,6 +230,7 @@ pub const History = struct {
                     @memcpy(copy, sl.cells[0..tlen]);
                     h.alloc.free(sl.cells);
                     h.slots[idx].cells = copy;
+                    repairLine(copy);
                 }
             }
         }
@@ -241,9 +269,17 @@ pub const History = struct {
             while (pos < logical.items.len or !emitted) {
                 emitted = true;
                 const remaining = logical.items.len - @min(pos, logical.items.len);
-                const take = @min(nc, remaining);
+                var take = @min(nc, remaining);
+                // Don't split a wide char across the wrap boundary.
+                if (take > 1 and take < remaining) {
+                    const last = logical.items[pos + take - 1];
+                    const nextc = logical.items[pos + take];
+                    if (nextc.cp == 0 and last.cp != 0) take -= 1;
+                }
+                if (take == 0 and remaining > 0) take = 1;
                 const continues = (pos + take) < logical.items.len;
-                const chunk = if (take > 0) logical.items[pos..][0..take] else &[_]Cell{};
+                const chunk = logical.items[pos..][0..take];
+                if (chunk.len > 0 and chunk[0].cp == 0) chunk[0] = .{}; // never start a line with a continuation
                 out.pushWrapped(chunk, continues);
                 pos += take;
                 if (take == 0) break;
@@ -253,6 +289,7 @@ pub const History = struct {
         for (h.slots) |sl| if (sl.cells.len > 0) h.alloc.free(sl.cells);
         h.alloc.free(h.slots);
         h.* = out;
+        for (0..h.len) |hi| repairLine(h.slots[h.slotIdx(hi)].cells);
     }
 
     fn histW16(b: *std.ArrayList(u8), a: std.mem.Allocator, v: u16) !void {
@@ -740,22 +777,7 @@ pub const Grid = struct {
 
     /// Drop wide-char halves that a resize left without their partner.
     fn repairWide(g: *Grid) void {
-        for (0..g.rows) |y| {
-            const base = y * g.cols;
-            var x: usize = 0;
-            while (x < g.cols) : (x += 1) {
-                const cell = g.cells[base + x];
-                if (g.charWidth(cell.cp) == 2) {
-                    if (x + 1 < g.cols and g.cells[base + x + 1].cp == 0) {
-                        x += 1; // valid pair
-                        continue;
-                    }
-                    g.cells[base + x] = .{}; // lead without continuation
-                } else if (cell.cp == 0 and (x == 0 or g.cells[base + x - 1].cp == 0)) {
-                    g.cells[base + x] = .{}; // orphan continuation
-                }
-            }
-        }
+        for (0..g.rows) |y| repairLine(g.cells[y * g.cols .. (y + 1) * g.cols]);
     }
 
     pub fn resize(g: *Grid, cols: usize, rows: usize) !void {
@@ -862,13 +884,7 @@ pub const Grid = struct {
         else if (g.cy > 0) g.cy -= 1;
     }
     pub fn charWidth(_: *Grid, cp: u21) u2 {
-        if (cp < 0x20 or (cp >= 0x7f and cp < 0xa0)) return 0;
-        if (cp < 0x300) return 1; // fast path ASCII/Latin/common
-        // Combining marks (rough, small): zero width
-        if ((cp >= 0x0300 and cp <= 0x036F) or (cp >= 0x1AB0 and cp <= 0x1AFF) or (cp >= 0x1DC0 and cp <= 0x1DFF) or (cp >= 0x20D0 and cp <= 0x20FF) or (cp >= 0xFE20 and cp <= 0xFE2F)) return 0;
-        // CJK / wide ranges (common cases)
-        if ((cp >= 0x1100 and cp <= 0x115F) or (cp >= 0x2E80 and cp <= 0xA4CF) or (cp >= 0xAC00 and cp <= 0xD7A3) or (cp >= 0xF900 and cp <= 0xFAFF) or (cp >= 0xFE10 and cp <= 0xFE6F) or (cp >= 0xFF00 and cp <= 0xFF60) or (cp >= 0xFFE0 and cp <= 0xFFE6) or (cp >= 0x1F300 and cp <= 0x1FAFF) or (cp >= 0x20000 and cp <= 0x2FFFD)) return 2;
-        return 1;
+        return cpWidth(cp);
     }
 
     fn putCp(g: *Grid, cp: u21) void {
@@ -4272,6 +4288,37 @@ test "fuzz: wide-char invariants hold across feeds and resizes" {
                 }
             }
             try std.testing.expect(g.cx < g.cols and g.cy < g.rows);
+        }
+    }
+}
+
+test "fuzz: history lines keep wide-char pairs across resizes" {
+    var prng = std.Random.DefaultPrng.init(1);
+    const rnd = prng.random();
+    const alphabet = "\x1b[]();?0123456789;:<>=$'\"mHJKhlABCDEFGSTLMPX@`bcdefgnqrstu\\\x07\x9b\x90\x98\x9d\x80\xffxyz ~\u{4E00}\u{1F600}";
+    var it: usize = 0;
+    while (it < 80) : (it += 1) {
+        const g = try Grid.init(std.testing.allocator, rnd.intRangeAtMost(u16, 1, 12), rnd.intRangeAtMost(u16, 1, 6));
+        defer g.deinit();
+        try g.enableHistory();
+        var k: usize = 0;
+        while (k < 20) : (k += 1) {
+            var buf: [64]u8 = undefined;
+            const n = rnd.intRangeAtMost(usize, 1, buf.len);
+            for (buf[0..n]) |*b| b.* = alphabet[rnd.intRangeLessThan(usize, 0, alphabet.len)];
+            var resp = std.ArrayList(u8).empty;
+            defer resp.deinit(std.testing.allocator);
+            g.feed(buf[0..n], &resp) catch {};
+            if (rnd.boolean()) _ = g.resize(rnd.intRangeAtMost(u16, 1, 12), rnd.intRangeAtMost(u16, 1, 6)) catch {};
+            const h = &g.history.?;
+            for (0..h.len) |hy| {
+                for (0..h.cols) |x| {
+                    const cell = h.cellAt(hy, x);
+                    try std.testing.expect(!(cell.cp == 0 and x == 0));
+                    try std.testing.expect(!(cell.cp == 0 and x > 0 and h.cellAt(hy, x - 1).cp == 0));
+                    try std.testing.expect(!(cpWidth(cell.cp) == 2 and x + 1 < h.cols and h.cellAt(hy, x + 1).cp != 0));
+                }
+            }
         }
     }
 }
