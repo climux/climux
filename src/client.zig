@@ -582,6 +582,20 @@ test "normalizeStatusTokens maps long forms to short ones" {
     try std.testing.expectEqualStrings("##", Client.normalizeStatusTokens(&buf, "##"));
 }
 
+test "commandView scrolls to keep the cursor visible" {
+    const a = std.testing.allocator;
+    var cl = Client{ .alloc = a };
+    defer cl.command_query.deinit(a);
+    cl.cols = 20; // avail = 19
+    try cl.command_query.appendSlice(a, "0123456789012345678901234"); // 25 chars
+    cl.command_cursor = 25; // end
+    const v = cl.commandView();
+    try std.testing.expectEqual(@as(usize, 6), v.start); // 25 - 19
+    try std.testing.expectEqual(@as(usize, 25), v.end);
+    cl.command_cursor = 0;
+    try std.testing.expectEqual(@as(usize, 0), cl.commandView().start);
+}
+
 test "command prompt line editing" {
     const a = std.testing.allocator;
     var cl = Client{ .alloc = a };
@@ -2520,7 +2534,7 @@ fn statusPad(avail: usize, label_len: usize, show: usize) usize {
         const avail: usize = @max(self.cols, 1) -| 1;
         if (avail == 0) return .{ .start = 0, .end = 0 };
         const items = self.command_query.items;
-        var start: usize = if (self.command_cursor >= avail) self.command_cursor - avail + 1 else 0;
+        var start: usize = if (self.command_cursor >= avail) self.command_cursor - avail else 0;
         while (start > 0 and start < items.len and (items[start] & 0xC0) == 0x80) start -= 1;
         var end: usize = @min(items.len, start + avail);
         while (end > start and end < items.len and (items[end] & 0xC0) == 0x80) end -= 1;

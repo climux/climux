@@ -1674,7 +1674,7 @@ pub const Server = struct {
             },
             .mirror_h, .mirror_v => {
                 win.zoomed = false;
-                layout.mirror(win.tree, act == .mirror_v);
+                layout.mirror(win.tree, act == .mirror_h);
                 s.relayout(sess) catch {};
             },
             .layout_prev => {
