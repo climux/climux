@@ -738,12 +738,33 @@ pub const Grid = struct {
         g.pending_wrap = false;
     }
 
+    /// Drop wide-char halves that a resize left without their partner.
+    fn repairWide(g: *Grid) void {
+        for (0..g.rows) |y| {
+            const base = y * g.cols;
+            var x: usize = 0;
+            while (x < g.cols) : (x += 1) {
+                const cell = g.cells[base + x];
+                if (g.charWidth(cell.cp) == 2) {
+                    if (x + 1 < g.cols and g.cells[base + x + 1].cp == 0) {
+                        x += 1; // valid pair
+                        continue;
+                    }
+                    g.cells[base + x] = .{}; // lead without continuation
+                } else if (cell.cp == 0 and (x == 0 or g.cells[base + x - 1].cp == 0)) {
+                    g.cells[base + x] = .{}; // orphan continuation
+                }
+            }
+        }
+    }
+
     pub fn resize(g: *Grid, cols: usize, rows: usize) !void {
         const c = max(cols, 1);
         const r = max(rows, 1);
         if (c == g.cols and r == g.rows) return;
         if (!g.alt and c != g.cols) {
             try g.reflowResize(c, r);
+            g.repairWide();
             return;
         }
         // Normal-screen height shrink: push dropped top lines into scrollback, keep cursor visible.
@@ -802,6 +823,7 @@ pub const Grid = struct {
         if (g.alt) { g.scroll_top = 0; g.scroll_bottom = r - 1; g.origin_mode = false; }
         if (g.origin_mode) g.cy = @min(@max(g.cy, g.scroll_top), g.scroll_bottom);
         g.pending_wrap = false;
+        g.repairWide();
     }
 
     fn scrollUp(g: *Grid, top: usize, bottom: usize, n: usize) void {
@@ -4222,4 +4244,34 @@ pub fn sgrFor(out: *std.ArrayList(u8), alloc: std.mem.Allocator, cell: Cell, las
     addColor(&codes, &cl, 58, cell.ul);
     add(&codes, &cl, "m");
     try out.appendSlice(alloc, codes[0..cl]);
+}
+
+test "fuzz: wide-char invariants hold across feeds and resizes" {
+    var prng = std.Random.DefaultPrng.init(555); // found a reflow bug that left a wide lead without its continuation
+    const rnd = prng.random();
+    const alphabet = "\x1b[]();?0123456789;:<>=$'\"mHJKhlABCDEFGSTLMPX@`bcdefgnqrstu\\\x07\x9b\x90\x98\x9d\x80\xffxyz ~\u{4E00}\u{1F600}";
+    var it: usize = 0;
+    while (it < 300) : (it += 1) {
+        const g = try Grid.init(std.testing.allocator, rnd.intRangeAtMost(u16, 1, 16), rnd.intRangeAtMost(u16, 1, 8));
+        defer g.deinit();
+        var k: usize = 0;
+        while (k < 30) : (k += 1) {
+            var buf: [64]u8 = undefined;
+            const n = rnd.intRangeAtMost(usize, 1, buf.len);
+            for (buf[0..n]) |*b| b.* = alphabet[rnd.intRangeLessThan(usize, 0, alphabet.len)];
+            var resp = std.ArrayList(u8).empty;
+            defer resp.deinit(std.testing.allocator);
+            g.feed(buf[0..n], &resp) catch {};
+            if (rnd.boolean()) _ = g.resize(rnd.intRangeAtMost(u16, 1, 16), rnd.intRangeAtMost(u16, 1, 8)) catch {};
+            for (0..g.rows) |y| {
+                for (0..g.cols) |x| {
+                    const cell = g.cellAt(x, y);
+                    try std.testing.expect(!(cell.cp == 0 and x == 0)); // continuation at column 0
+                    try std.testing.expect(!(cell.cp == 0 and x > 0 and g.cellAt(x - 1, y).cp == 0)); // two continuations
+                    try std.testing.expect(!(g.charWidth(cell.cp) == 2 and x + 1 < g.cols and g.cellAt(x + 1, y).cp != 0)); // lead without continuation
+                }
+            }
+            try std.testing.expect(g.cx < g.cols and g.cy < g.rows);
+        }
+    }
 }
