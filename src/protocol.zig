@@ -440,6 +440,8 @@ pub fn parseSnapshot(alloc: std.mem.Allocator, p: []const u8) !Snapshot {
     const rows = @min(try r.rd16(), 1000);
     const aw = try r.rd16(); const wc = try r.rd16(); const pc = try r.rd16();
     const nl = try r.rd16(); const name = try r.take(nl);
+    // A pane needs at least its fixed fields; don't allocate a claimed count.
+    if (@as(usize, pc) > (p.len - r.i) / 45) return error.BadFrame;
     var panes = try alloc.alloc(PaneSnap, pc);
     for (panes) |*pp| pp.* = .{ .id = 0, .x = 0, .y = 0, .w = 0, .h = 0, .active = false, .curx = 0, .cury = 0, .grid_cols = 0, .grid_rows = 0, .cells = &.{} };
     errdefer {
@@ -774,6 +776,21 @@ test "parseSnapshot clamps out-of-range cell codepoints" {
         if (back.window_flags.len > 0) a.free(back.window_flags);
     }
     try std.testing.expectEqual(@as(u21, 0x10FFFF), back.panes[0].cells[0].cp);
+}
+
+test "parseSnapshot rejects a claimed pane count beyond the payload" {
+    const a = std.testing.allocator;
+    var cells = [_]vt.Cell{.{}} ** 2;
+    var panes = [_]PaneSnap{.{
+        .id = 1, .x = 0, .y = 0, .w = 2, .h = 1, .active = true,
+        .curx = 0, .cury = 0, .grid_cols = 2, .grid_rows = 1, .cells = &cells,
+    }};
+    const wnames = [_][]const u8{""};
+    const snap = Snapshot{ .cols = 2, .rows = 1, .active_win = 0, .win_count = 1, .name = "s", .panes = &panes, .cwd = "", .window_names = &wnames };
+    const payload = try snapshotPayload(a, snap);
+    defer a.free(payload);
+    std.mem.writeInt(u16, payload[8..10], 0xFFFF, .little); // pane count
+    try std.testing.expectError(error.BadFrame, parseSnapshot(a, payload));
 }
 
 test "parseSnapshot rejects a claimed cell count beyond the payload" {

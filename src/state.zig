@@ -4,7 +4,7 @@ const std = @import("std");
 const vt = @import("vt.zig");
 
 pub const magic = "CLS1";
-pub const version: u8 = 4;
+pub const version: u8 = 5;
 
 const max_name: usize = 64;
 const max_dim: usize = 1000;
@@ -39,6 +39,7 @@ pub const Window = struct {
 
 pub const Session = struct {
     name: []const u8,
+    group: []const u8 = "",
     cols: u16,
     rows: u16,
     active_win: u16,
@@ -110,6 +111,9 @@ pub fn encode(alloc: std.mem.Allocator, snap: Snapshot) ![]u8 {
         if (sess.name.len > max_name) return error.NameTooLong;
         try putU16(&out, alloc, @intCast(sess.name.len));
         try putBytes(&out, alloc, sess.name);
+        const grp = sess.group[0..@min(sess.group.len, max_name)];
+        try putU16(&out, alloc, @intCast(grp.len));
+        try putBytes(&out, alloc, grp);
         try putU16(&out, alloc, sess.cols);
         try putU16(&out, alloc, sess.rows);
         try putU16(&out, alloc, sess.active_win);
@@ -202,6 +206,9 @@ pub fn decode(alloc: std.mem.Allocator, bytes: []const u8) ?Snapshot {
         const name_len = r.u16v() orelse return null;
         if (name_len == 0 or name_len > max_name) return null;
         const name_bytes = r.take(name_len) orelse return null;
+        const group_len = r.u16v() orelse return null;
+        if (group_len > max_name) return null;
+        const group_bytes = r.take(group_len) orelse return null;
         const cols = r.u16v() orelse return null;
         const rows = r.u16v() orelse return null;
         const active_win = r.u16v() orelse return null;
@@ -210,10 +217,14 @@ pub fn decode(alloc: std.mem.Allocator, bytes: []const u8) ?Snapshot {
         if (window_count == 0 or window_count > max_count) return null;
 
         const name = alloc.dupe(u8, name_bytes) catch return null;
+        const group = alloc.dupe(u8, group_bytes) catch {
+            alloc.free(name);
+            return null;
+        };
         const windows = alloc.alloc(Window, window_count) catch { alloc.free(name); return null; };
         for (windows) |*w| w.* = .{ .zoomed = false, .active_pane = 0, .tree = &.{}, .panes = &.{} };
         // store early so the sessions defer owns it
-        sessions[sessions_len] = .{ .name = name, .cols = cols, .rows = rows, .active_win = active_win, .windows = windows };
+        sessions[sessions_len] = .{ .name = name, .group = group, .cols = cols, .rows = rows, .active_win = active_win, .windows = windows };
         sessions_len += 1;
 
         for (windows, 0..) |*win_slot, wi| {
@@ -298,6 +309,7 @@ fn freeSession(alloc: std.mem.Allocator, sess: Session) void {
     for (sess.windows) |win| freeWindow(alloc, win);
     if (sess.windows.len > 0) alloc.free(sess.windows);
     if (sess.name.len > 0) alloc.free(sess.name);
+    if (sess.group.len > 0) alloc.free(sess.group);
 }
 
 pub fn freeSnapshot(alloc: std.mem.Allocator, snap: Snapshot) void {
@@ -393,6 +405,7 @@ test "state round-trip preserves sessions/windows/panes/history" {
     }};
     const sessions = [_]Session{.{
         .name = "main",
+        .group = "team",
         .cols = 120,
         .rows = 40,
         .active_win = 0,
@@ -408,6 +421,7 @@ test "state round-trip preserves sessions/windows/panes/history" {
     try std.testing.expectEqual(@as(usize, 1), got.sessions.len);
     const s = got.sessions[0];
     try std.testing.expectEqualStrings("main", s.name);
+    try std.testing.expectEqualStrings("team", s.group);
     try std.testing.expectEqual(@as(u16, 120), s.cols);
     try std.testing.expectEqual(@as(u16, 40), s.rows);
     try std.testing.expectEqual(@as(u16, 0), s.active_win);

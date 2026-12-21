@@ -394,7 +394,7 @@ fn baseName(path: []const u8) []const u8 {
 /// Session names: 1-64 bytes, no spaces or control bytes.
 fn validSessionName(name: []const u8) bool {
     if (name.len == 0) return false;
-    for (name) |b| if (b < 0x21 or b == 0x7f) return false;
+    for (name) |b| if (b < 0x21 or b == 0x7f or b == ':') return false; // ':' breaks name:value listings
     return true;
 }
 
@@ -2764,8 +2764,13 @@ pub const Server = struct {
                             const buf = bufferAt(sess, 0) orelse { s.sendText(cl.fd, .err, "no buffer"); cl.close_after = true; return; };
                             const fd2 = std.c.open(cpath.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
                             if (fd2 < 0) { s.sendText(cl.fd, .err, "open failed"); cl.close_after = true; return; }
-                            _ = std.c.write(fd2, buf.ptr, buf.len);
+                            const written = std.c.write(fd2, buf.ptr, buf.len);
                             _ = std.c.close(fd2);
+                            if (written < 0 or @as(usize, @intCast(written)) != buf.len) {
+                                s.sendText(cl.fd, .err, "write failed");
+                                cl.close_after = true;
+                                return;
+                            }
                         } else {
                             const fd2 = std.c.open(cpath.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
                             if (fd2 < 0) { s.sendText(cl.fd, .err, "open failed"); cl.close_after = true; return; }
@@ -2773,10 +2778,26 @@ pub const Server = struct {
                             var list = std.ArrayList(u8).empty;
                             defer list.deinit(s.alloc);
                             var rbuf: [8192]u8 = undefined;
+                            var too_big = false;
                             while (list.items.len < protocol.max_frame) {
                                 const got = pty.readFd(fd2, &rbuf) catch break;
                                 if (got == 0) break;
+                                const room = protocol.max_frame - list.items.len;
+                                if (got > room) {
+                                    list.appendSlice(s.alloc, rbuf[0..room]) catch {};
+                                    too_big = true;
+                                    break;
+                                }
                                 list.appendSlice(s.alloc, rbuf[0..got]) catch break;
+                            }
+                            if (!too_big and list.items.len >= protocol.max_frame) {
+                                const extra = pty.readFd(fd2, &rbuf) catch 0;
+                                if (extra > 0) too_big = true;
+                            }
+                            if (too_big) {
+                                s.sendText(cl.fd, .err, "file too large");
+                                cl.close_after = true;
+                                return;
                             }
                             pushBuffer(sess, s.alloc, list.items);
                         }
@@ -2968,7 +2989,7 @@ pub const Server = struct {
                             if (new_name.len > 0 and new_name.len <= 64) {
                                 var ok = true;
                                 for (new_name) |ch| {
-                                    if (ch < 0x21 or ch == 0x7f) {
+                                    if (ch < 0x21 or ch == 0x7f or ch == ':') {
                                         ok = false;
                                         break;
                                     }
@@ -3252,6 +3273,7 @@ pub const Server = struct {
             if (win_out.items.len == 0) continue;
             sess_out.append(a, .{
                 .name = sess.name,
+                .group = sess.group,
                 .cols = sess.cols,
                 .rows = sess.rows,
                 .active_win = std.math.cast(u16, sess.active_win) orelse 0,
@@ -3283,6 +3305,7 @@ pub const Server = struct {
             const sess = s.alloc.create(Session) catch continue;
             sess.* = .{
                 .name = s.alloc.dupe(u8, ss.name) catch continue,
+                .group = if (ss.group.len > 0) (s.alloc.dupe(u8, ss.group) catch &.{}) else &.{},
                 .cols = if (ss.cols == 0) 80 else ss.cols,
                 .rows = if (ss.rows == 0) 24 else ss.rows,
                 .active_win = ss.active_win,
@@ -5271,6 +5294,18 @@ test "integration: buffer load and save round-trip a file" {
             try std.testing.expect(std.mem.indexOf(u8, res.payload, "0: ") != null);
             try std.testing.expect(std.mem.indexOf(u8, res.payload, "1: ") != null);
         }
+    }
+    // a save that cannot open the path reports an error instead of "ok"
+    {
+        const cfd = try connectRetry(path);
+        defer pty.closeFd(cfd);
+        var cbuf = std.ArrayList(u8).empty;
+        defer cbuf.deinit(alloc);
+        const payload = try protocol.helloPayload(alloc, .{ .mode = .command, .cmd = .save_buffer, .cols = 80, .rows = 24, .name = "bufio", .dir = "/proc/definitely/not/writable" });
+        defer alloc.free(payload);
+        try sendTag(alloc, cfd, .hello, payload);
+        const res = (try waitFrameTag(alloc, cfd, &cbuf, .err, 40)) orelse return error.ResultTimeout;
+        defer alloc.free(res.payload);
     }
     // clear, then the buffer list is empty
     for ([_]protocol.CmdKind{ .clear_buffer, .list_buffers }) |cmd| {

@@ -16,6 +16,7 @@ const App = struct {
     alloc: std.mem.Allocator,
     sock_path: []const u8 = "",
     cfg: config.Config = .{},
+    if_depth: u8 = 0, // nested if-shell guard
     default_target: []const u8 = "default",
 };
 
@@ -209,7 +210,7 @@ fn die(e: anyerror) noreturn {
 
 fn validName(name: []const u8) bool {
     if (name.len == 0 or name.len > 64) return false;
-    for (name) |b| if (b < 0x21 or b == 0x7f) return false;
+    for (name) |b| if (b < 0x21 or b == 0x7f or b == ':') return false; // ':' breaks name:value listings
     return true;
 }
 /// Window/pane labels may contain spaces (auto-names come from cwd), but no control bytes.
@@ -381,6 +382,63 @@ fn runWaitFor(ctx: *cli.Context) !u8 {
         try buf.appendSlice(a.alloc, ctx.positionals[1]);
     }
     return try client.runCommandWithDir(a.alloc, a.sock_path, .wait_for, "", buf.items);
+}
+
+fn splitCommandLine(line: []const u8, out: [][]const u8) usize {
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < line.len and n < out.len) {
+        while (i < line.len and (line[i] == ' ' or line[i] == '\t')) i += 1;
+        if (i >= line.len) break;
+        if (line[i] == '"' or line[i] == '\'') {
+            const q = line[i];
+            i += 1;
+            const start = i;
+            while (i < line.len and line[i] != q) i += 1;
+            out[n] = line[start..i];
+            n += 1;
+            if (i < line.len) i += 1;
+        } else {
+            const start = i;
+            while (i < line.len and line[i] != ' ' and line[i] != '\t') i += 1;
+            out[n] = line[start..i];
+            n += 1;
+        }
+    }
+    return n;
+}
+
+fn runIfShell(ctx: *cli.Context) !u8 {
+    const a = getApp(ctx);
+    if (ctx.positionals.len < 2 or ctx.positionals.len > 3) {
+        std.debug.print("climux: if-shell CONDITION THEN-COMMAND [ELSE-COMMAND]\n", .{});
+        return 1;
+    }
+    if (a.if_depth >= 8) {
+        std.debug.print("climux: if-shell nested too deep\n", .{});
+        return 1;
+    }
+    const res = std.process.run(a.alloc, a.init.io, .{
+        .argv = &.{ "/bin/sh", "-c", ctx.positionals[0] },
+        .stdout_limit = .limited(4096),
+        .stderr_limit = .limited(4096),
+    }) catch return 1;
+    defer {
+        a.alloc.free(res.stdout);
+        a.alloc.free(res.stderr);
+    }
+    const ok = switch (res.term) {
+        .exited => |code| code == 0,
+        else => false,
+    };
+    const branch: []const u8 = if (ok) ctx.positionals[1] else if (ctx.positionals.len == 3) ctx.positionals[2] else return 0;
+    var toks: [32][]const u8 = undefined;
+    const n = splitCommandLine(branch, &toks);
+    if (n == 0) return 0;
+    a.if_depth += 1;
+    defer a.if_depth -= 1;
+    var diag: cli.Diag = .{};
+    return try root.executeOpts(a.alloc, toks[0..n], .{ .userdata = @ptrCast(a), .diag = &diag });
 }
 
 fn runShell(ctx: *cli.Context) !u8 {
@@ -1181,6 +1239,7 @@ const run_shell_cmd = cli.Command{ .name = "run-shell", .about = "Run a shell co
 const list_commands_cmd = cli.Command{ .name = "list-commands", .about = "Print all commands", .run = runListCommands };
 const completion_cmd = cli.Command{ .name = "completion", .about = "Print a shell completion script: completion bash|zsh", .run = runCompletion };
 const wait_for_cmd = cli.Command{ .name = "wait-for", .about = "Wait for a channel: wait-for NAME [lock|unlock]", .run = runWaitFor };
+const if_shell_cmd = cli.Command{ .name = "if-shell", .about = "Run a command if a shell condition holds: if-shell COND THEN [ELSE]", .run = runIfShell };
 const source_file_top_cmd = cli.Command{ .name = "source-file", .about = "Load a config file: source-file PATH", .run = runSourceFile };
 const set_alias_cmd = cli.Command{ .name = "set", .about = "Set a config key: set KEY VALUE", .run = runSetAlias };
 const show_alias_cmd = cli.Command{ .name = "show", .about = "Show config: show [KEY...]", .run = runShowAlias };
@@ -1264,5 +1323,5 @@ const root = cli.Command{
     .about = "Terminal multiplexer",
     .run = runDefault,
     .on_unknown_command = unknownRoot,
-    .commands = &.{ &session_cmd, &attach_cmd, &window_cmd, &pane_cmd, &client_cmd, &buffer_cmd, &server_cmd, &layout_cmd, &version_cmd, &run_shell_cmd, &list_commands_cmd, &completion_cmd, &wait_for_cmd, &source_file_top_cmd, &set_alias_cmd, &show_alias_cmd, &kill_server_alias, &ls_alias, &list_sessions_alias, &detach_client_alias },
+    .commands = &.{ &session_cmd, &attach_cmd, &window_cmd, &pane_cmd, &client_cmd, &buffer_cmd, &server_cmd, &layout_cmd, &version_cmd, &run_shell_cmd, &list_commands_cmd, &completion_cmd, &wait_for_cmd, &if_shell_cmd, &source_file_top_cmd, &set_alias_cmd, &show_alias_cmd, &kill_server_alias, &ls_alias, &list_sessions_alias, &detach_client_alias },
 };
