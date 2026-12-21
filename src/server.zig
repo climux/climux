@@ -3221,7 +3221,7 @@ pub const Server = struct {
                             var x: usize = 0;
                             while (x < hh.cols) : (x += 1) {
                                 const cell = hh.cellAt(li, x);
-                                cells.append(a, .{ .cp = cell.cp, .fg = cell.fg, .bg = cell.bg, .ul = cell.ul, .attrs = cell.attrs }) catch {};
+                                cells.append(a, .{ .cp = cell.cp, .fg = cell.fg, .bg = cell.bg, .ul = cell.ul, .attrs = cell.attrs, .ul_style = cell.ul_style }) catch {};
                             }
                         }
                     }
@@ -3322,7 +3322,7 @@ pub const Server = struct {
                                 // copy into a vt.Cell slice for push
                                 const tmp = s.alloc.alloc(vt.Cell, line.len) catch continue;
                                 for (line, 0..) |cell, ci| {
-                                    tmp[ci] = .{ .cp = @intCast(cell.cp), .fg = @intCast(cell.fg), .bg = @intCast(cell.bg), .ul = @intCast(cell.ul), .attrs = cell.attrs };
+                                    tmp[ci] = .{ .cp = @intCast(cell.cp), .fg = @intCast(cell.fg), .bg = @intCast(cell.bg), .ul = @intCast(cell.ul), .attrs = cell.attrs, .ul_style = cell.ul_style };
                                 }
                                 hh.push(tmp); // History.push copies the line
                                 s.alloc.free(tmp);

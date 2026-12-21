@@ -4,7 +4,7 @@ const std = @import("std");
 const vt = @import("vt.zig");
 
 pub const magic = "CLS1";
-pub const version: u8 = 3;
+pub const version: u8 = 4;
 
 const max_name: usize = 64;
 const max_dim: usize = 1000;
@@ -17,6 +17,7 @@ pub const Cell = struct {
     bg: u32,
     ul: u32 = vt.default_color,
     attrs: u8,
+    ul_style: u8 = 0,
 };
 
 pub const Pane = struct {
@@ -141,6 +142,7 @@ pub fn encode(alloc: std.mem.Allocator, snap: Snapshot) ![]u8 {
                     try putU32(&out, alloc, cell.bg);
                     try putU32(&out, alloc, cell.ul);
                     try putU8(&out, alloc, cell.attrs);
+                    try putU8(&out, alloc, cell.ul_style);
                 }
             }
         }
@@ -265,7 +267,8 @@ pub fn decode(alloc: std.mem.Allocator, bytes: []const u8) ?Snapshot {
                     const bg = r.u32v() orelse { ok = false; break; };
                     const ul = r.u32v() orelse { ok = false; break; };
                     const attrs = r.u8v() orelse { ok = false; break; };
-                    cells[ci] = .{ .cp = cp, .fg = fg, .bg = bg, .ul = ul, .attrs = attrs };
+                    const ul_style = r.u8v() orelse { ok = false; break; };
+                    cells[ci] = .{ .cp = cp, .fg = fg, .bg = bg, .ul = ul, .attrs = attrs, .ul_style = ul_style };
                 }
                 if (!ok) {
                     if (cells.len > 0) alloc.free(cells);

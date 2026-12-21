@@ -10,6 +10,7 @@ pub const Cell = struct {
     bg: u32 = default_color,
     ul: u32 = default_color,
     attrs: u8 = 0, // bit0 bold bit1 reverse bit2 underline bit3 italic bit4 dim bit5 strike
+    ul_style: u8 = 0, // SGR 4:x: 0/1 single, 2 double, 3 curly, 4 dotted, 5 dashed
     link: u16 = 0, // index into Grid.links (0 = none)
 };
 pub const attr_bold: u8 = 1;
@@ -281,7 +282,7 @@ pub const History = struct {
                 try histW32(&b, h.alloc, cell.fg);
                 try histW32(&b, h.alloc, cell.bg);
                 try histW32(&b, h.alloc, cell.ul);
-                try b.appendSlice(h.alloc, &[_]u8{cell.attrs});
+                try b.appendSlice(h.alloc, &[_]u8{ cell.attrs, cell.ul_style });
                 try histW16(&b, h.alloc, cell.link);
             }
         }
@@ -296,7 +297,7 @@ pub const History = struct {
         const cols = std.mem.readInt(u16, bytes[4..6], .little);
         if (cols == 0) return error.BadHistory;
         if (len > history_cap) return error.BadHistory;
-        const cell_sz: usize = 19; // u32 cp + u32 fg + u32 bg + u32 ul + u8 attrs + u16 link
+        const cell_sz: usize = 20; // u32 cp + u32 fg + u32 bg + u32 ul + u8 attrs + u8 ul_style + u16 link
         const need = 6 + len * cols * cell_sz;
         if (bytes.len < need) return error.BadHistory;
         const has_wrap = bytes.len == need + len;
@@ -319,9 +320,11 @@ pub const History = struct {
                 pos += 4;
                 const attrs = bytes[pos];
                 pos += 1;
+                const ul_style = bytes[pos];
+                pos += 1;
                 const link = std.mem.readInt(u16, bytes[pos..][0..2], .little);
                 pos += 2;
-                ln[x] = .{ .cp = @intCast(cp), .fg = fg, .bg = bg, .ul = ul, .attrs = attrs, .link = link };
+                ln[x] = .{ .cp = @intCast(cp), .fg = fg, .bg = bg, .ul = ul, .attrs = attrs, .ul_style = ul_style, .link = link };
             }
             h.push(ln);
         }
@@ -346,7 +349,7 @@ fn rgbTo256(r: u8, g: u8, b: u8) u16 {
 }
 
 const State = enum { ground, esc, csi, osc, osc_esc, dcs, dcs_esc, esc_skip, hash_skip, esc_charset };
-const SgrState = struct { fg: u32, bg: u32, ul: u32, attrs: u8 };
+const SgrState = struct { fg: u32, bg: u32, ul: u32, ul_style: u8 = 0, attrs: u8 };
 
 pub const Grid = struct {
     alloc: std.mem.Allocator,
@@ -361,6 +364,7 @@ pub const Grid = struct {
     saved_bg: u32 = default_color,
     saved_ul: u32 = default_color,
     saved_attrs: u8 = 0,
+    saved_ul_style: u8 = 0,
     saved_autowrap: bool = true,
     saved_origin: bool = false,
     saved_g0_line_drawing: bool = false,
@@ -375,6 +379,7 @@ pub const Grid = struct {
     cur_fg: u32 = default_color,
     cur_bg: u32 = default_color,
     cur_ul: u32 = default_color,
+    cur_ul_style: u8 = 0, // SGR 4:x
     cur_attrs: u8 = 0,
     scroll_top: usize = 0,
     scroll_bottom: usize,
@@ -424,6 +429,7 @@ pub const Grid = struct {
     csi_special: bool = false, // CSI body holds a private/intermediate byte: < = > or 0x20-0x2F
     csi_dollar: bool = false, // '$' intermediate seen (DECRQM)
     csi_space: bool = false, // ' ' intermediate seen (DECSCUSR)
+    csi_sub: [32]bool = [_]bool{false} ** 32, // param i was joined with ':'
     esc_intermediate: bool = false,
     utf8_buf: [4]u8 = undefined,
     utf8_len: usize = 0,
@@ -861,7 +867,7 @@ pub const Grid = struct {
         // Wide char at last column: wrap/clear last col then place.
         if (w == 2 and g.cx + 1 >= g.cols) {
             if (g.autowrap) {
-                g.cells[g.cy * g.cols + g.cx] = .{ .cp = ' ', .fg = g.cur_fg, .bg = g.cur_bg, .ul = g.cur_ul, .attrs = attrs, .link = g.cur_link };
+                g.cells[g.cy * g.cols + g.cx] = .{ .cp = ' ', .fg = g.cur_fg, .bg = g.cur_bg, .ul = g.cur_ul, .attrs = attrs, .ul_style = g.cur_ul_style, .link = g.cur_link };
                 g.row_wrap[g.cy] = true;
                 g.cx = 0;
                 g.linefeed();
@@ -880,11 +886,11 @@ pub const Grid = struct {
         if (g.cx > 0 and g.cells[g.cy * g.cols + g.cx].cp == 0) g.cells[g.cy * g.cols + g.cx - 1] = g.blank();
         // Overwriting a wide-char lead with a narrow char clears stale continuation.
         if (w != 2 and g.cx + 1 < g.cols and g.cells[g.cy * g.cols + g.cx + 1].cp == 0 and g.cells[g.cy * g.cols + g.cx].cp != 0) g.cells[g.cy * g.cols + g.cx + 1] = g.blank();
-        g.cells[g.cy * g.cols + g.cx] = .{ .cp = cp, .fg = g.cur_fg, .bg = g.cur_bg, .ul = g.cur_ul, .attrs = attrs, .link = g.cur_link };
+        g.cells[g.cy * g.cols + g.cx] = .{ .cp = cp, .fg = g.cur_fg, .bg = g.cur_bg, .ul = g.cur_ul, .attrs = attrs, .ul_style = g.cur_ul_style, .link = g.cur_link };
         g.last_cp = cp;
         if (w == 2) {
             if (g.cx + 1 < g.cols) {
-                g.cells[g.cy * g.cols + g.cx + 1] = .{ .cp = 0, .fg = g.cur_fg, .bg = g.cur_bg, .ul = g.cur_ul, .attrs = attrs, .link = g.cur_link };
+                g.cells[g.cy * g.cols + g.cx + 1] = .{ .cp = 0, .fg = g.cur_fg, .bg = g.cur_bg, .ul = g.cur_ul, .attrs = attrs, .ul_style = g.cur_ul_style, .link = g.cur_link };
             }
             if (g.cx + 2 >= g.cols) {
                 g.cx = g.cols - 1;
@@ -981,14 +987,14 @@ pub const Grid = struct {
     }
     fn saveCursor(g: *Grid) void {
         g.saved_cx = g.cx; g.saved_cy = g.cy;
-        g.saved_fg = g.cur_fg; g.saved_bg = g.cur_bg; g.saved_ul = g.cur_ul; g.saved_attrs = g.cur_attrs;
+        g.saved_fg = g.cur_fg; g.saved_bg = g.cur_bg; g.saved_ul = g.cur_ul; g.saved_ul_style = g.cur_ul_style; g.saved_attrs = g.cur_attrs;
         g.saved_autowrap = g.autowrap; g.saved_origin = g.origin_mode;
         g.saved_g0_line_drawing = g.g0_line_drawing; g.saved_g1_line_drawing = g.g1_line_drawing; g.saved_g1_active = g.g1_active;
         g.saved_cursor_style = g.cursor_style; g.saved_cursor_blink = g.cursor_blink;
     }
     fn restoreCursor(g: *Grid) void {
         g.cx = @min(g.cols - 1, g.saved_cx); g.cy = @min(g.rows - 1, g.saved_cy);
-        g.cur_fg = g.saved_fg; g.cur_bg = g.saved_bg; g.cur_ul = g.saved_ul; g.cur_attrs = g.saved_attrs;
+        g.cur_fg = g.saved_fg; g.cur_bg = g.saved_bg; g.cur_ul = g.saved_ul; g.cur_ul_style = g.saved_ul_style; g.cur_attrs = g.saved_attrs;
         g.autowrap = g.saved_autowrap; g.origin_mode = g.saved_origin;
         g.g0_line_drawing = g.saved_g0_line_drawing; g.g1_line_drawing = g.saved_g1_line_drawing; g.g1_active = g.saved_g1_active;
         g.cursor_style = g.saved_cursor_style; g.cursor_blink = g.saved_cursor_blink;
@@ -1007,7 +1013,7 @@ pub const Grid = struct {
         g.mouse_mode = 0;
         g.cursor_style = 0; g.cursor_blink = true;
         g.saved_cx = 0; g.saved_cy = 0;
-        g.saved_fg = default_color; g.saved_bg = default_color; g.saved_ul = default_color; g.saved_attrs = 0;
+        g.saved_fg = default_color; g.saved_bg = default_color; g.saved_ul = default_color; g.saved_ul_style = 0; g.saved_attrs = 0;
         g.saved_autowrap = true; g.saved_origin = false;
         g.saved_g0_line_drawing = false; g.saved_g1_line_drawing = false; g.saved_g1_active = false;
         g.sgr_stack_len = 0;
@@ -1039,7 +1045,7 @@ pub const Grid = struct {
         g.mouse_mode = 0;
         g.cursor_style = 0; g.cursor_blink = true;
         g.saved_cx = 0; g.saved_cy = 0;
-        g.saved_fg = default_color; g.saved_bg = default_color; g.saved_ul = default_color; g.saved_attrs = 0;
+        g.saved_fg = default_color; g.saved_bg = default_color; g.saved_ul = default_color; g.saved_ul_style = 0; g.saved_attrs = 0;
         g.saved_autowrap = true; g.saved_origin = false;
         g.saved_g0_line_drawing = false; g.saved_g1_line_drawing = false; g.saved_g1_active = false;
         g.sgr_stack_len = 0;
@@ -1060,18 +1066,30 @@ pub const Grid = struct {
         while (i < n) : (i += 1) {
             const v = ps[i];
             switch (v) {
-                0 => { g.cur_fg = default_color; g.cur_bg = default_color; g.cur_ul = default_color; g.cur_attrs = 0; },
+                0 => { g.cur_fg = default_color; g.cur_bg = default_color; g.cur_ul = default_color; g.cur_ul_style = 0; g.cur_attrs = 0; },
                 1 => g.cur_attrs |= attr_bold,
                 2 => g.cur_attrs |= attr_dim,
                 3 => g.cur_attrs |= attr_italic,
-                4 => g.cur_attrs |= attr_underline,
+                4 => {
+                    if (i + 1 < n and g.csi_sub[i + 1]) { // 4:x underline style
+                        const st = ps[i + 1];
+                        i += 1;
+                        if (st == 0) {
+                            g.cur_attrs &= ~attr_underline;
+                            g.cur_ul_style = 0;
+                        } else {
+                            g.cur_attrs |= attr_underline;
+                            g.cur_ul_style = @intCast(@max(1, @min(5, st)));
+                        }
+                    } else g.cur_attrs |= attr_underline;
+                },
                 7 => g.cur_attrs |= attr_reverse,
                 9 => g.cur_attrs |= attr_strike,
-                21 => g.cur_attrs |= attr_underline, // double-underline compat
+                21 => { g.cur_attrs |= attr_underline; g.cur_ul_style = 2; }, // double-underline compat
                 53 => g.cur_attrs |= attr_overline,
                 22 => g.cur_attrs &= ~(attr_bold | attr_dim),
                 23 => g.cur_attrs &= ~attr_italic,
-                24 => g.cur_attrs &= ~attr_underline,
+                24 => { g.cur_attrs &= ~attr_underline; g.cur_ul_style = 0; },
                 27 => g.cur_attrs &= ~attr_reverse,
                 29 => g.cur_attrs &= ~attr_strike,
                 55 => g.cur_attrs &= ~attr_overline,
@@ -1114,12 +1132,17 @@ pub const Grid = struct {
         var count: usize = 0;
         var cur: i32 = 0;
         var has: bool = false;
+        var next_sub = false; // the pending separator was ':'
         var i: usize = 0;
         while (i <= g.csi_len) : (i += 1) {
             const ch: u8 = if (i < g.csi_len) g.csi_buf[i] else ';';
             if (ch == ';' or ch == ':') {
-                if (count < buf.len) buf[count] = if (has) cur else 0;
+                if (count < buf.len) {
+                    buf[count] = if (has) cur else 0;
+                    g.csi_sub[count] = next_sub;
+                }
                 count += 1; cur = 0; has = false;
+                next_sub = ch == ':';
             } else if (ch >= '0' and ch <= '9') {
                 has = true;
                 const digit: i32 = @as(i32, ch - '0');
@@ -1545,7 +1568,7 @@ pub const Grid = struct {
             },
             '{' => if (!g.csi_private and !g.csi_dollar and g.csi_len > 0 and g.csi_buf[0] == '#') {
                 if (g.sgr_stack_len < g.sgr_stack.len) {
-                    g.sgr_stack[g.sgr_stack_len] = .{ .fg = g.cur_fg, .bg = g.cur_bg, .ul = g.cur_ul, .attrs = g.cur_attrs };
+                    g.sgr_stack[g.sgr_stack_len] = .{ .fg = g.cur_fg, .bg = g.cur_bg, .ul = g.cur_ul, .ul_style = g.cur_ul_style, .attrs = g.cur_attrs };
                     g.sgr_stack_len += 1;
                 }
             },
@@ -1553,7 +1576,7 @@ pub const Grid = struct {
                 if (g.sgr_stack_len > 0) {
                     g.sgr_stack_len -= 1;
                     const s = g.sgr_stack[g.sgr_stack_len];
-                    g.cur_fg = s.fg; g.cur_bg = s.bg; g.cur_ul = s.ul; g.cur_attrs = s.attrs;
+                    g.cur_fg = s.fg; g.cur_bg = s.bg; g.cur_ul = s.ul; g.cur_ul_style = s.ul_style; g.cur_attrs = s.attrs;
                 }
             } else if (!g.csi_private and !g.csi_dollar and g.csi_len > 0 and g.csi_buf[g.csi_len - 1] == '\'') {
                 g.insertColumns(@intCast(@max(0, p0)));
@@ -2220,6 +2243,20 @@ test "history ring push/wrap/clear" {
     try std.testing.expectEqual(@as(u64, 4), h.total); // total stays monotonic
 }
 
+test "sgrFor emits underline styles" {
+    const a = std.testing.allocator;
+    var out = std.ArrayList(u8).empty;
+    defer out.deinit(a);
+    var last: ?Cell = null;
+    try sgrFor(&out, a, .{ .attrs = attr_underline, .ul_style = 3 }, &last);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, ";4:3") != null);
+    out.clearRetainingCapacity();
+    last = null;
+    try sgrFor(&out, a, .{ .attrs = attr_underline, .ul_style = 1 }, &last);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, ";4:1") == null);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, ";4") != null);
+}
+
 test "history encode/decode round trip" {
     const a = std.testing.allocator;
     var h = try History.init(a, 4, 2);
@@ -2596,6 +2633,22 @@ test "DECRQM reports focus/paste/mouse modes" {
     resp.clearRetainingCapacity();
     try g.feed("\x1b[?1004$p\x1b[?2004$p\x1b[?1000$p\x1b[?1006$p", &resp);
     try std.testing.expectEqualStrings("\x1b[?1004;1$y\x1b[?2004;1$y\x1b[?1000;1$y\x1b[?1006;1$y", resp.items);
+}
+
+test "SGR 4:x underline styles" {
+    const g = try Grid.init(std.testing.allocator, 4, 1);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(std.testing.allocator);
+    try g.feed("\x1b[4:3mA", &resp);
+    try std.testing.expectEqual(@as(u8, 3), g.cells[0].ul_style);
+    try std.testing.expect(g.cells[0].attrs & attr_underline != 0);
+    try g.feed("\x1b[4:0mB", &resp); // 4:0 clears
+    try std.testing.expectEqual(@as(u8, 0), g.cells[1].ul_style);
+    try std.testing.expect(g.cells[1].attrs & attr_underline == 0);
+    try g.feed("\x1b[4;3mC", &resp); // plain params: underline then italic
+    try std.testing.expectEqual(@as(u8, 0), g.cells[2].ul_style);
+    try std.testing.expect(g.cells[2].attrs & attr_italic != 0);
 }
 
 test "truecolor SGR and extra attrs" {
@@ -4128,7 +4181,7 @@ test "fuzz: random bytes and resizes do not panic" {
 
 pub fn sgrFor(out: *std.ArrayList(u8), alloc: std.mem.Allocator, cell: Cell, last: *?Cell) !void {
     if (last.*) |l| {
-        if (l.fg == cell.fg and l.bg == cell.bg and l.ul == cell.ul and l.attrs == cell.attrs) return;
+        if (l.fg == cell.fg and l.bg == cell.bg and l.ul == cell.ul and l.attrs == cell.attrs and l.ul_style == cell.ul_style) return;
     }
     last.* = cell;
     var codes: [160]u8 = undefined;
@@ -4155,7 +4208,12 @@ pub fn sgrFor(out: *std.ArrayList(u8), alloc: std.mem.Allocator, cell: Cell, las
     if (cell.attrs & attr_bold != 0) add(&codes, &cl, ";1");
     if (cell.attrs & attr_dim != 0) add(&codes, &cl, ";2");
     if (cell.attrs & attr_italic != 0) add(&codes, &cl, ";3");
-    if (cell.attrs & attr_underline != 0) add(&codes, &cl, ";4");
+    if (cell.attrs & attr_underline != 0) {
+        if (cell.ul_style > 1) {
+            var ub: [8]u8 = undefined;
+            add(&codes, &cl, std.fmt.bufPrint(&ub, ";4:{d}", .{cell.ul_style}) catch ";4");
+        } else add(&codes, &cl, ";4");
+    }
     if (cell.attrs & attr_reverse != 0) add(&codes, &cl, ";7");
     if (cell.attrs & attr_strike != 0) add(&codes, &cl, ";9");
     if (cell.attrs & attr_overline != 0) add(&codes, &cl, ";53");

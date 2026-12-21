@@ -363,11 +363,11 @@ pub fn snapshotPayloadInto(alloc: std.mem.Allocator, b: *std.ArrayList(u8), s: S
         try b.append(alloc, @intFromBool(p.saved_main != null));
         if (p.saved_main) |sm| for (sm) |c| {
             try w32(b, alloc, @intCast(c.cp));
-            try w32(b, alloc, c.fg); try w32(b, alloc, c.bg); try w32(b, alloc, c.ul); try b.append(alloc, c.attrs); try w16(b, alloc, c.link);
+            try w32(b, alloc, c.fg); try w32(b, alloc, c.bg); try w32(b, alloc, c.ul); try b.append(alloc, c.attrs); try b.append(alloc, c.ul_style); try w16(b, alloc, c.link);
         };
         for (p.cells) |c| {
             try w32(b, alloc, @intCast(c.cp));
-            try w32(b, alloc, c.fg); try w32(b, alloc, c.bg); try w32(b, alloc, c.ul); try b.append(alloc, c.attrs); try w16(b, alloc, c.link);
+            try w32(b, alloc, c.fg); try w32(b, alloc, c.bg); try w32(b, alloc, c.ul); try b.append(alloc, c.attrs); try b.append(alloc, c.ul_style); try w16(b, alloc, c.link);
         }
         try b.append(alloc, @intFromBool(p.copy_view != null));
         if (p.copy_view) |cv| {
@@ -453,12 +453,12 @@ pub fn parseSnapshot(alloc: std.mem.Allocator, p: []const u8) !Snapshot {
     }
     const readCells = struct {
         fn f(a: std.mem.Allocator, rr: *Reader, n: usize) ![]vt.Cell {
-            const cell_bytes = 4 + 4 + 4 + 4 + 1 + 2;
+            const cell_bytes = 4 + 4 + 4 + 4 + 1 + 1 + 2;
             const need = std.math.mul(usize, n, cell_bytes) catch return error.BadFrame; // 32-bit overflow
             if (need > rr.p.len - rr.i) return error.BadFrame; // don't allocate a claimed count
             const cells = try a.alloc(vt.Cell, n);
             errdefer a.free(cells);
-            for (0..n) |j| cells[j] = .{ .cp = @intCast(@min(try rr.rd32(), 0x10FFFF)), .fg = @intCast(try rr.rd32()), .bg = @intCast(try rr.rd32()), .ul = @intCast(try rr.rd32()), .attrs = try rr.rd8(), .link = try rr.rd16() };
+            for (0..n) |j| cells[j] = .{ .cp = @intCast(@min(try rr.rd32(), 0x10FFFF)), .fg = @intCast(try rr.rd32()), .bg = @intCast(try rr.rd32()), .ul = @intCast(try rr.rd32()), .attrs = try rr.rd8(), .ul_style = try rr.rd8(), .link = try rr.rd16() };
             return cells;
         }
     }.f;
