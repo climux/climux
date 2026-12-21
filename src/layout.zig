@@ -844,3 +844,36 @@ test "compute places every leaf exactly once, in bounds and non-overlapping" {
         }
     }
 }
+
+test "encode/decode round-trips random trees" {
+    const a = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x5eed);
+    const rnd = prng.random();
+    var round: usize = 0;
+    while (round < 300) : (round += 1) {
+        const root = try Node.leaf(a, 1000);
+        defer freeTree(a, root);
+        var next_id: u32 = 1001;
+        const splits = rnd.intRangeAtMost(usize, 0, 9);
+        for (0..splits) |_| {
+            const target = 1000 + rnd.intRangeLessThan(u32, 0, next_id - 1000);
+            _ = try splitLeafRatio(root, target, rnd.boolean(), next_id, rnd.boolean(), rnd.intRangeAtMost(u16, 100, 900), a);
+            next_id += 1;
+        }
+        var enc = std.ArrayList(u8).empty;
+        defer enc.deinit(a);
+        try encode(root, &enc, a);
+        const dec = try decode(enc.items, a);
+        defer freeTree(a, dec);
+        var s1 = std.ArrayList(u8).empty;
+        defer s1.deinit(a);
+        var s2 = std.ArrayList(u8).empty;
+        defer s2.deinit(a);
+        try formatLayout(root, &s1, a);
+        try formatLayout(dec, &s2, a);
+        if (!std.mem.eql(u8, s1.items, s2.items)) {
+            std.debug.print("MISMATCH round {d}:\n{s}\n{s}\n", .{ round, s1.items, s2.items });
+            return error.RoundTripMismatch;
+        }
+    }
+}
