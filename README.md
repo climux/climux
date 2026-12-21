@@ -40,6 +40,22 @@ Detach with `Ctrl-A d`. Reattach with `climux`. Sessions survive detach.
 
 Multiple clients can attach to the same session (shared view/input; sized to the smallest attached terminal). `attach -d` steals it; `attach -r` is read-only.
 
+## Commands
+
+`climux help` lists everything; `climux list-commands` prints the full tree. Groups:
+
+- `session new|list|kill|has|rename|name|group|detach`
+- `attach [NAME] [-d|-r]`
+- `window new|list|kill|select|rename|monitor|remain|sync|rotate|layout|move|swap|respawn`
+- `pane split|list|kill|select|send|capture|rename|resize|zoom|swap|join|break|pipe|respawn|copy-mode|paste`
+- `buffer list|show|save|load|clear`, `client list`, `server start|status|info|path|kill|restart`
+- `layout new|use|list`, `config set|get|list|unset|reset|which|edit|bind|unbind|source-file|path`
+- `env list|set|unset`, `set KEY VALUE`, `show [KEY...]`, `wait-for NAME [lock|unlock]`
+- `run-shell [-b] CMD`, `completion bash|zsh`, `source-file PATH`
+- aliases: `kill-server`, `ls`, `list-sessions`, `detach-client`
+
+`wait-for` synchronizes clients: `wait-for NAME lock` blocks later waiters until `wait-for NAME unlock`.
+
 ## Keys
 
 Prefix is `Ctrl-A` (change with `climux config set prefix C-b`).
@@ -62,6 +78,7 @@ Prefix is `Ctrl-A` (change with `climux config set prefix C-b`).
 | `o` / `{` / `}` | rotate / swap panes |
 | `;` / `q` | last pane / pane picker |
 | `[` / `]` | copy mode / paste buffer |
+| `=` | choose a paste buffer |
 | `/` | search |
 | `:` | command prompt |
 | `?` | help |
@@ -70,7 +87,7 @@ Prefix is `Ctrl-A` (change with `climux config set prefix C-b`).
 
 ### Copy mode
 
-`[` enters scrollback (2000 lines per pane). Move with arrows/`hjkl`/word motions (`w`/`b`/`e`), page with `PgUp/PgDn`, search with `/` `?` `n` `N`, select char/line/rect with `v`/`V`/`Ctrl-V`, yank with `y` (also `Y`/`D`), quit with `q`/`Esc`. `]` pastes the last yank (server buffer; yank also copies via OSC 52). Copy selection tracks its content as the ring drops old lines; a resize reflow clears copy state so absolute line ids never point at the wrong line.
+`[` enters scrollback (`history-limit` lines per pane, 2000 by default). Move with arrows/`hjkl`/word motions (`w`/`b`/`e`, big words `W`/`B`/`E`), repeat with a count prefix (`5j`), page with `PgUp/PgDn`, search with `/` `?` `n` `N` (`*`/`#` search the word under the cursor, `A` toggles case sensitivity), jump to the matching bracket with `%`, select char/line/rect with `v`/`V`/`Ctrl-V`, yank with `y` (also `Y`/`D`), quit with `q`/`Esc`. `J`/`K` move a line down/up; `Ctrl-Y` moves up like `Ctrl-E` moves down. `]` pastes the newest yank (server buffer; yank also copies via OSC 52) and `=` lets you pick an older one. Copy selection tracks its content as the ring drops old lines; a resize reflow clears copy state so absolute line ids never point at the wrong line.
 
 ### Command prompt
 
@@ -78,7 +95,7 @@ Prefix is `Ctrl-A` (change with `climux config set prefix C-b`).
 
 ## Mouse
 
-Mouse is on by default. Click focuses panes, wheel scrolls copy mode, drag selects, right-click opens menus, and status tabs are clickable. Hold `Shift` to bypass app mouse tracking and select locally. `copy-on-select` is available:
+Mouse is on by default. Click focuses panes, wheel scrolls copy mode, drag selects, right-click opens menus, and status tabs are clickable. `Ctrl+click` opens a hyperlink. On the status row, wheel scrolls the window tabs (or switches sessions over the session name), dragging a tab reorders windows, and double-clicking a tab renames it. Hold `Shift` to bypass app mouse tracking and select locally. `copy-on-select` is available:
 
 ```sh
 climux config set copy-on-select on
@@ -100,13 +117,15 @@ climux config list
 Useful keys:
 
 - `prefix` (default `C-a`), `shell` (default `/bin/bash` / `$SHELL` fallback)
-- `mouse` / `copy-on-select` (`on`/`off`)
+- `mouse` / `copy-on-select` / `visual-bell` (`on`/`off`)
+- `history-limit` (scrollback lines per pane, 100-100000, default 2000)
 - `base-index` (window numbering), `theme` (`dark`/`light`)
 - `border-style` (`single`/`double`/`heavy`/`none`), `pane-border-status` (`off`/`top`/`bottom`)
 - `status-position` (`top`/`bottom`), `status-left`, `status-right`, `status-interval`
-- `bind_*` / `unbind` for prefix bindings, `env_*` to inject env into panes
+- `bind_*` / `unbind` for prefix bindings (`climux config bind -n KEY ACTION` for the no-prefix table, `-T copy-mode` for copy mode), `env_*` to inject env into panes
+- `climux config set -a status-left TEXT` appends instead of replacing
 
-Status tokens: `#S` session, `#W` window, `#I` index, `#P` pane, `#T` title, `#H/#h` host, `#F/#D` cwd/path, `##` literal `#`.
+Status tokens: `#S` session, `#W` window, `#I` index, `#P` pane, `#T` title, `#H` host / `#h` short host, `#F/#D` cwd/path, `#C` attached clients, `##` literal `#`. Long forms work too: `#{session_name}`, `#{window_name}`, `#{pane_current_path}`, ...
 
 Resize: `prefix + H/J/K/L` (repeatable within 500ms, no re-prefix) or Shift+arrows. Mouse drag on a border resizes splits.
 
