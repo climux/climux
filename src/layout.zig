@@ -24,7 +24,7 @@ pub fn compute(node: *Node, rect: Rect, out: *std.ArrayList(Placed), alloc: std.
         .split => |s| {
             if (s.vertical) {
                 if (rect.w < 3) { // cannot border-split; give left all, right 0-width at edge
-                    try out.append(alloc, .{ .id = firstLeafId(s.right), .rect = .{ .x = rect.x + rect.w, .y = rect.y, .w = 0, .h = rect.h } });
+                    try compute(s.right, .{ .x = rect.x + rect.w, .y = rect.y, .w = 0, .h = rect.h }, out, alloc);
                     try compute(s.left, rect, out, alloc);
                     return;
                 }
@@ -33,7 +33,7 @@ pub fn compute(node: *Node, rect: Rect, out: *std.ArrayList(Placed), alloc: std.
                 try compute(s.right, .{ .x = rect.x + lw + 1, .y = rect.y, .w = rect.w - lw - 1, .h = rect.h }, out, alloc);
             } else {
                 if (rect.h < 3) {
-                    try out.append(alloc, .{ .id = firstLeafId(s.right), .rect = .{ .x = rect.x, .y = rect.y + rect.h, .w = rect.w, .h = 0 } });
+                    try compute(s.right, .{ .x = rect.x, .y = rect.y + rect.h, .w = rect.w, .h = 0 }, out, alloc);
                     try compute(s.left, rect, out, alloc);
                     return;
                 }
@@ -49,10 +49,6 @@ pub fn compute(node: *Node, rect: Rect, out: *std.ArrayList(Placed), alloc: std.
 fn splitSize(avail: u16, ratio: u16) u16 {
     const raw = @as(u32, avail) * @as(u32, ratio) / 1000;
     return @intCast(std.math.clamp(raw, 1, @as(u32, avail - 1)));
-}
-
-fn firstLeafId(n: *Node) u32 {
-    return switch (n.kind) { .leaf => |id| id, .split => |s| firstLeafId(s.left) };
 }
 
 fn containsLeaf(n: *Node, id: u32) bool {
@@ -793,4 +789,58 @@ test "mirror swaps children on the requested axis" {
     try std.testing.expectEqual(@as(u32, 1), n.kind.split.right.kind.leaf);
     mirror(n, false); // mirror top/bottom inside the right subtree
     try std.testing.expectEqual(@as(u32, 3), n.kind.split.left.kind.split.left.kind.leaf);
+}
+
+test "compute places every leaf exactly once, in bounds and non-overlapping" {
+    const a = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x1a2b3c);
+    const rnd = prng.random();
+    var round: usize = 0;
+    while (round < 200) : (round += 1) {
+        const root = try Node.leaf(a, 0);
+        defer freeTree(a, root);
+        var next_id: u32 = 1;
+        const splits = rnd.intRangeAtMost(usize, 0, 8);
+        for (0..splits) |_| {
+            const target = rnd.intRangeLessThan(u32, 0, next_id);
+            _ = try splitLeaf(root, target, rnd.boolean(), next_id, rnd.boolean(), a);
+            next_id += 1;
+        }
+        var want = std.ArrayList(u32).empty;
+        defer want.deinit(a);
+        try collectIds(root, &want, a);
+        const rect = Rect{
+            .x = rnd.intRangeAtMost(u16, 0, 5),
+            .y = rnd.intRangeAtMost(u16, 0, 5),
+            .w = rnd.intRangeAtMost(u16, 1, 10),
+            .h = rnd.intRangeAtMost(u16, 1, 10),
+        };
+        var placed = std.ArrayList(Placed).empty;
+        defer placed.deinit(a);
+        try compute(root, rect, &placed, a);
+        try std.testing.expectEqual(want.items.len, placed.items.len); // nothing dropped
+        for (want.items) |id| {
+            var seen: usize = 0;
+            for (placed.items) |pl| {
+                if (pl.id == id) seen += 1;
+            }
+            try std.testing.expectEqual(@as(usize, 1), seen); // exactly once
+        }
+        for (placed.items) |pl| { // inside the window
+            try std.testing.expect(pl.rect.x >= rect.x and pl.rect.y >= rect.y);
+            try std.testing.expect(@as(u32, pl.rect.x) + pl.rect.w <= @as(u32, rect.x) + rect.w);
+            try std.testing.expect(@as(u32, pl.rect.y) + pl.rect.h <= @as(u32, rect.y) + rect.h);
+        }
+        for (placed.items, 0..) |p1, i| { // non-empty rects do not overlap
+            if (p1.rect.w == 0 or p1.rect.h == 0) continue;
+            for (placed.items[i + 1 ..]) |p2| {
+                if (p2.rect.w == 0 or p2.rect.h == 0) continue;
+                const sep = @as(u32, p1.rect.x) + p1.rect.w <= p2.rect.x or
+                    @as(u32, p2.rect.x) + p2.rect.w <= p1.rect.x or
+                    @as(u32, p1.rect.y) + p1.rect.h <= p2.rect.y or
+                    @as(u32, p2.rect.y) + p2.rect.h <= p1.rect.y;
+                try std.testing.expect(sep);
+            }
+        }
+    }
 }
