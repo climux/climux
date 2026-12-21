@@ -684,11 +684,12 @@ test "snapshot round-trip" {
         .{
             .id = 7, .x = 1, .y = 2, .w = 3, .h = 4, .active = true, .curx = 1, .cury = 1, .grid_cols = 2, .grid_rows = 1, .cells = &cells,
             .cur_fg = 1, .cur_bg = 2, .cur_attrs = 3, .scroll_top = 0, .scroll_bottom = 0, .saved_cx = 1, .saved_cy = 0, .alt = true, .pending_wrap = true, .saved_main = &saved,
-            .copy_view = .{ .cursor_row = 3, .cursor_col = 1, .sel_row_start = 1, .sel_row_end = 4, .sel_col_start = 0, .sel_col_end = 2 },
+            .copy_view = .{ .cursor_row = 3, .cursor_col = 1, .sel_row_start = 1, .sel_row_end = 4, .sel_col_start = 0, .sel_col_end = 2, .at_top = true },
             .mouse_mode = 0b101,
             .reverse_video = true,
             .cursor_style = 3,
             .cursor_blink = false,
+            .kitty_flags = 0x1234,
         },
         .{
             .id = 8, .x = 0, .y = 0, .w = 2, .h = 1, .active = false, .curx = 0, .cury = 0, .grid_cols = 2, .grid_rows = 1, .cells = &cells, .copy_offset = 5,
@@ -720,6 +721,8 @@ test "snapshot round-trip" {
     try std.testing.expect(back.panes[0].alt and back.panes[0].pending_wrap);
     try std.testing.expect(back.panes[0].reverse_video);
     try std.testing.expectEqual(@as(u8, 3), back.panes[0].cursor_style);
+    try std.testing.expectEqual(@as(u16, 0x1234), back.panes[0].kitty_flags);
+    try std.testing.expect(back.panes[0].copy_view.?.at_top);
     try std.testing.expect(!back.panes[0].cursor_blink);
     try std.testing.expect(back.panes[1].cursor_blink); // default preserved
     try std.testing.expect(!back.panes[1].reverse_video); // default preserved
