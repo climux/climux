@@ -3970,61 +3970,9 @@ test "OSC 7 tracks the pane cwd with percent decoding" {
     try std.testing.expectEqualStrings("/x", g.cwd);
 }
 
-test "color-scheme notification mode is tracked and reported" {
-    const g = try Grid.init(std.testing.allocator, 4, 2);
-    defer g.deinit();
-    var resp = std.ArrayList(u8).empty;
-    defer resp.deinit(std.testing.allocator);
-    try g.feed("\x1b[?2031h", &resp);
-    try std.testing.expect(g.color_scheme_notify);
-    resp.clearRetainingCapacity();
-    try g.feed("\x1b[?2031$p", &resp);
-    try std.testing.expect(std.mem.indexOf(u8, resp.items, "\x1b[?2031;1$y") != null);
-    try g.feed("\x1b[?2031l", &resp);
-    try std.testing.expect(!g.color_scheme_notify);
-}
 
-test "bell control mode is tracked and reported" {
-    const g = try Grid.init(std.testing.allocator, 4, 2);
-    defer g.deinit();
-    var resp = std.ArrayList(u8).empty;
-    defer resp.deinit(std.testing.allocator);
-    try g.feed("\x1b[?1042h", &resp);
-    try std.testing.expect(g.bell_control);
-    resp.clearRetainingCapacity();
-    try g.feed("\x1b[?1042$p", &resp);
-    try std.testing.expect(std.mem.indexOf(u8, resp.items, "\x1b[?1042;1$y") != null);
-    try g.feed("\x1b[?1042l", &resp);
-    try std.testing.expect(!g.bell_control);
-}
 
-test "meta-sends-escape mode is tracked and reported" {
-    const g = try Grid.init(std.testing.allocator, 4, 2);
-    defer g.deinit();
-    var resp = std.ArrayList(u8).empty;
-    defer resp.deinit(std.testing.allocator);
-    try g.feed("\x1b[?1034h", &resp);
-    try std.testing.expect(g.meta_sends_esc);
-    resp.clearRetainingCapacity();
-    try g.feed("\x1b[?1034$p", &resp);
-    try std.testing.expect(std.mem.indexOf(u8, resp.items, "\x1b[?1034;1$y") != null);
-    try g.feed("\x1b[?1034l", &resp);
-    try std.testing.expect(!g.meta_sends_esc);
-}
 
-test "DECLRMM is tracked and reported" {
-    const g = try Grid.init(std.testing.allocator, 4, 2);
-    defer g.deinit();
-    var resp = std.ArrayList(u8).empty;
-    defer resp.deinit(std.testing.allocator);
-    try g.feed("\x1b[?69h", &resp);
-    try std.testing.expect(g.dec_lrmm);
-    resp.clearRetainingCapacity();
-    try g.feed("\x1b[?69$p", &resp);
-    try std.testing.expect(std.mem.indexOf(u8, resp.items, "\x1b[?69;1$y") != null);
-    try g.feed("\x1b[?69l", &resp);
-    try std.testing.expect(!g.dec_lrmm);
-}
 
 test "reverse-wraparound moves BS to the previous line" {
     const g = try Grid.init(std.testing.allocator, 3, 3);
@@ -4044,61 +3992,9 @@ test "reverse-wraparound moves BS to the previous line" {
     try std.testing.expect(std.mem.indexOf(u8, resp.items, "\x1b[?45;1$y") != null);
 }
 
-test "DECCOLM is tracked and reported" {
-    const g = try Grid.init(std.testing.allocator, 4, 2);
-    defer g.deinit();
-    var resp = std.ArrayList(u8).empty;
-    defer resp.deinit(std.testing.allocator);
-    try g.feed("\x1b[?3h", &resp);
-    try std.testing.expect(g.deccolm);
-    resp.clearRetainingCapacity();
-    try g.feed("\x1b[?3$p", &resp);
-    try std.testing.expect(std.mem.indexOf(u8, resp.items, "\x1b[?3;1$y") != null);
-    try g.feed("\x1b[?3l", &resp);
-    try std.testing.expect(!g.deccolm);
-}
 
-test "SGR-pixels mouse mode is tracked and reported" {
-    const g = try Grid.init(std.testing.allocator, 4, 2);
-    defer g.deinit();
-    var resp = std.ArrayList(u8).empty;
-    defer resp.deinit(std.testing.allocator);
-    try g.feed("\x1b[?1016h", &resp);
-    try std.testing.expect(g.mouse_pixels);
-    resp.clearRetainingCapacity();
-    try g.feed("\x1b[?1016$p", &resp);
-    try std.testing.expect(std.mem.indexOf(u8, resp.items, "\x1b[?1016;1$y") != null);
-    try g.feed("\x1b[?1016l", &resp);
-    try std.testing.expect(!g.mouse_pixels);
-}
 
-test "DECSCNM is tracked and reported" {
-    const g = try Grid.init(std.testing.allocator, 4, 2);
-    defer g.deinit();
-    var resp = std.ArrayList(u8).empty;
-    defer resp.deinit(std.testing.allocator);
-    try g.feed("\x1b[?5h", &resp);
-    try std.testing.expect(g.reverse_video);
-    resp.clearRetainingCapacity();
-    try g.feed("\x1b[?5$p", &resp);
-    try std.testing.expect(std.mem.indexOf(u8, resp.items, "\x1b[?5;1$y") != null);
-    try g.feed("\x1b[?5l", &resp);
-    try std.testing.expect(!g.reverse_video);
-}
 
-test "alternate scroll mode is tracked and reported" {
-    const g = try Grid.init(std.testing.allocator, 10, 4);
-    defer g.deinit();
-    var resp = std.ArrayList(u8).empty;
-    defer resp.deinit(std.testing.allocator);
-    try g.feed("\x1b[?1007h", &resp);
-    try std.testing.expect(g.alt_scroll);
-    resp.clearRetainingCapacity();
-    try g.feed("\x1b[?1007$p", &resp); // DECRQM
-    try std.testing.expect(std.mem.indexOf(u8, resp.items, "\x1b[?1007;1$y") != null);
-    try g.feed("\x1b[?1007l", &resp);
-    try std.testing.expect(!g.alt_scroll);
-}
 
 test "OSC 4 palette set, query and reset" {
     const g = try Grid.init(std.testing.allocator, 10, 4);
@@ -4320,5 +4216,33 @@ test "fuzz: history lines keep wide-char pairs across resizes" {
                 }
             }
         }
+    }
+}
+
+test "DEC private modes are tracked and reported" {
+    const g = try Grid.init(std.testing.allocator, 4, 2);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(std.testing.allocator);
+    const cases = [_]struct { mode: u16, get: *const fn (*Grid) bool }{
+        .{ .mode = 3, .get = struct { fn f(gr: *Grid) bool { return gr.deccolm; } }.f },
+        .{ .mode = 5, .get = struct { fn f(gr: *Grid) bool { return gr.reverse_video; } }.f },
+        .{ .mode = 69, .get = struct { fn f(gr: *Grid) bool { return gr.dec_lrmm; } }.f },
+        .{ .mode = 1007, .get = struct { fn f(gr: *Grid) bool { return gr.alt_scroll; } }.f },
+        .{ .mode = 1016, .get = struct { fn f(gr: *Grid) bool { return gr.mouse_pixels; } }.f },
+        .{ .mode = 1034, .get = struct { fn f(gr: *Grid) bool { return gr.meta_sends_esc; } }.f },
+        .{ .mode = 1042, .get = struct { fn f(gr: *Grid) bool { return gr.bell_control; } }.f },
+        .{ .mode = 2031, .get = struct { fn f(gr: *Grid) bool { return gr.color_scheme_notify; } }.f },
+    };
+    for (cases) |cs| {
+        var buf: [16]u8 = undefined;
+        var want: [32]u8 = undefined;
+        try g.feed(std.fmt.bufPrint(&buf, "\x1b[?{d}h", .{cs.mode}) catch unreachable, &resp);
+        try std.testing.expect(cs.get(g));
+        resp.clearRetainingCapacity();
+        try g.feed(std.fmt.bufPrint(&buf, "\x1b[?{d}$p", .{cs.mode}) catch unreachable, &resp);
+        try std.testing.expect(std.mem.indexOf(u8, resp.items, std.fmt.bufPrint(&want, "\x1b[?{d};1$y", .{cs.mode}) catch unreachable) != null);
+        try g.feed(std.fmt.bufPrint(&buf, "\x1b[?{d}l", .{cs.mode}) catch unreachable, &resp);
+        try std.testing.expect(!cs.get(g));
     }
 }
