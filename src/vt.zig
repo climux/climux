@@ -36,12 +36,20 @@ pub fn cpWidth(cp: u21) u2 {
 /// One graphics/image command, protocol-agnostic (kitty today, sixel and
 /// others later). `ESC _ G key=value,... ; payload ESC \` is the kitty form.
 pub const GraphicsCmd = struct {
-    action: u8 = 0,
-    id: u32 = 0,
-    cols: u16 = 0,
-    rows: u16 = 0,
-    format: u8 = 0,
-    more: bool = false,
+    action: u8 = 0, // a
+    id: u32 = 0, // i
+    placement: u32 = 0, // p
+    cols: u16 = 0, // c
+    rows: u16 = 0, // r
+    src_w: u16 = 0, // s
+    src_h: u16 = 0, // v
+    x_off: u16 = 0, // x
+    y_off: u16 = 0, // y
+    z: i32 = 0, // z
+    format: u8 = 0, // f
+    quiet: u8 = 0, // q
+    more: bool = false, // m
+    no_cursor: bool = false, // C
 };
 
 /// Parse a `key=value,...` graphics header (kitty syntax); null when malformed.
@@ -55,14 +63,25 @@ pub fn parseGraphicsHeader(header: []const u8) ?GraphicsCmd {
             cmd.action = kv[2];
             continue;
         }
+        if (kv[0] == 'z') { // z-index may be negative
+            cmd.z = std.fmt.parseInt(i32, kv[2..], 10) catch return null;
+            continue;
+        }
         const v = std.fmt.parseInt(u32, kv[2..], 10) catch return null;
         switch (kv[0]) {
             'i' => cmd.id = v,
+            'p' => cmd.placement = v,
             'c' => cmd.cols = std.math.cast(u16, v) orelse return null,
             'r' => cmd.rows = std.math.cast(u16, v) orelse return null,
+            's' => cmd.src_w = std.math.cast(u16, v) orelse return null,
+            'v' => cmd.src_h = std.math.cast(u16, v) orelse return null,
+            'x' => cmd.x_off = std.math.cast(u16, v) orelse return null,
+            'y' => cmd.y_off = std.math.cast(u16, v) orelse return null,
             'f' => cmd.format = std.math.cast(u8, v) orelse return null,
+            'q' => cmd.quiet = std.math.cast(u8, v) orelse return null,
             'm' => cmd.more = v == 1,
-            else => {}, // s, v, t, p, x, y, z, q, C ... not modelled yet
+            'C' => cmd.no_cursor = v == 1,
+            else => {}, // t (medium), and future keys
         }
     }
     return cmd;
@@ -510,6 +529,7 @@ pub const Grid = struct {
     cursor_blink: bool = true, // ?12
     osc_buf: [1024]u8 = undefined,
     osc_len: usize = 0,
+    apc_state: u8 = 0, // 0 none, 1 APC started, 2 graphics header (kitty `ESC _ G`)
     dcs_buf: [128]u8 = undefined,
     dcs_len: usize = 0,
     tab_stops: []bool = &.{},
@@ -1853,6 +1873,19 @@ pub const Grid = struct {
         return null;
     }
 
+    /// Kitty graphics: answer capability queries (we cannot display images yet),
+    /// and ignore everything else without storing the payload.
+    fn graphicsReply(g: *Grid, resp: *std.ArrayList(u8), alloc: std.mem.Allocator) !void {
+        const semi = std.mem.indexOfScalar(u8, g.dcs_buf[0..g.dcs_len], ';') orelse g.dcs_len;
+        const cmd = parseGraphicsHeader(g.dcs_buf[0..semi]) orelse return;
+        if (cmd.action != 'q') return; // only queries need an answer
+        var tmp: [64]u8 = undefined;
+        const s = if (cmd.id != 0)
+            (std.fmt.bufPrint(&tmp, "\x1b_Gi={d};ENOTSUP\x1b\\", .{cmd.id}) catch return)
+        else
+            (std.fmt.bufPrint(&tmp, "\x1b_G;ENOTSUP\x1b\\", .{}) catch return);
+        try resp.appendSlice(alloc, s);
+    }
     fn dcsReply(g: *Grid, resp: *std.ArrayList(u8), alloc: std.mem.Allocator) !void {
         const p = g.dcs_buf[0..g.dcs_len];
         // DECRQSS cursor style (DECSCUSR): payload "$q q"
@@ -1951,7 +1984,7 @@ pub const Grid = struct {
                     switch (b) {
                         '[' => { g.state = .csi; g.csi_len = 0; g.csi_private = false; g.csi_special = false; g.csi_dollar = false; g.csi_space = false; },
                         ']' => { g.state = .osc; g.osc_len = 0; },
-                        'P', 'X', '^', '_' => { g.state = .dcs; g.dcs_len = 0; },
+                        'P', 'X', '^', '_' => { g.state = .dcs; g.dcs_len = 0;  g.apc_state = if (b == '_') 1 else 0; },
                         '(', ')' => { g.charset_target = if (b == '(') 0 else 1; g.state = .esc_charset; },
                         '*', '+', '-', '.', '/' => g.state = .esc_skip,
                         '#' => g.state = .hash_skip,
@@ -1998,13 +2031,25 @@ pub const Grid = struct {
                     g.state = .ground;
                 },
                 .dcs => {
-                    if (b == 0x1B) g.state = .dcs_esc else if (g.dcs_len < g.dcs_buf.len) {
+                    if (b == 0x1B) {
+                        g.state = .dcs_esc;
+                    } else if (g.apc_state == 1) {
+                        if (b == 'G') {
+                            g.apc_state = 2; // kitty graphics command
+                        } else {
+                            g.apc_state = 0;
+                            if (g.dcs_len < g.dcs_buf.len) { g.dcs_buf[g.dcs_len] = b; g.dcs_len += 1; }
+                        }
+                    } else if (g.dcs_len < g.dcs_buf.len) {
                         g.dcs_buf[g.dcs_len] = b;
                         g.dcs_len += 1;
                     }
                 },
                 .dcs_esc => {
-                    if (b == '\\') g.dcsReply(resp, alloc) catch {};
+                    if (b == '\\') {
+                        if (g.apc_state == 2) g.graphicsReply(resp, alloc) catch {} else g.dcsReply(resp, alloc) catch {};
+                    }
+                    g.apc_state = 0;
                     g.state = .ground;
                 },
                 .csi => {
@@ -4290,9 +4335,33 @@ test "parseGraphicsHeader reads the common keys" {
     try std.testing.expectEqual(@as(u16, 1), cmd.rows);
     try std.testing.expectEqual(@as(u8, 24), cmd.format);
     try std.testing.expect(cmd.more);
+    const pos = parseGraphicsHeader("a=p,i=3,p=4,x=5,y=6,z=-2,s=10,v=20,q=1,C=1").?;
+    try std.testing.expectEqual(@as(u32, 3), pos.id);
+    try std.testing.expectEqual(@as(u32, 4), pos.placement);
+    try std.testing.expectEqual(@as(u16, 5), pos.x_off);
+    try std.testing.expectEqual(@as(u16, 6), pos.y_off);
+    try std.testing.expectEqual(@as(i32, -2), pos.z);
+    try std.testing.expectEqual(@as(u16, 10), pos.src_w);
+    try std.testing.expectEqual(@as(u16, 20), pos.src_h);
+    try std.testing.expectEqual(@as(u8, 1), pos.quiet);
+    try std.testing.expect(pos.no_cursor);
     try std.testing.expectEqual(@as(u8, 0), parseGraphicsHeader("").?.action); // empty = defaults
     try std.testing.expect(parseGraphicsHeader("mystery") == null);
     try std.testing.expect(parseGraphicsHeader("a=") == null); // action needs a value
     try std.testing.expect(parseGraphicsHeader("i=x") == null); // non-numeric
     try std.testing.expect(parseGraphicsHeader("c=70000") == null); // out of u16
+}
+
+test "APC graphics query is answered and payloads ignored" {
+    const g = try Grid.init(std.testing.allocator, 4, 2);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(std.testing.allocator);
+    try g.feed("\x1b_Ga=q,i=7;\x1b\\", &resp);
+    try std.testing.expectEqualStrings("\x1b_Gi=7;ENOTSUP\x1b\\", resp.items);
+    resp.clearRetainingCapacity();
+    try g.feed("\x1b_Ga=T,i=7;AAAA\x1b\\", &resp); // display: dropped, no reply
+    try std.testing.expectEqual(@as(usize, 0), resp.items.len);
+    try g.feed("\x1b_Ga=q;\x1b\\", &resp); // no id
+    try std.testing.expectEqualStrings("\x1b_G;ENOTSUP\x1b\\", resp.items);
 }
