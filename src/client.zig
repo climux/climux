@@ -293,6 +293,9 @@ fn freeSnapshot(alloc: std.mem.Allocator, s: protocol.Snapshot) void {
         if (p.saved_main) |sm| alloc.free(sm);
         for (p.links) |lnk| alloc.free(lnk);
         if (p.links.len > 0) alloc.free(p.links);
+        if (p.images.len > 0) alloc.free(p.images);
+        for (p.image_data) |imd| alloc.free(imd.data);
+        if (p.image_data.len > 0) alloc.free(p.image_data);
     }
     alloc.free(s.panes);
     if (s.window_names.len > 0) alloc.free(s.window_names);
@@ -493,6 +496,87 @@ fn drawPaneRows(out: *std.ArrayList(u8), alloc: std.mem.Allocator, p: PaneState,
     if (last_link != 0) try out.appendSlice(alloc, "\x1b]8;;\x07");
 }
 
+/// Best-effort: does the outer terminal speak the kitty graphics protocol?
+/// A synchronous query mid-render is not possible, so this is env-based.
+fn outerKittyImages() bool {
+    if (getenv("KITTY_WINDOW_ID") != null) return true;
+    const term = if (getenv("TERM")) |t| std.mem.span(t) else "";
+    for ([_][]const u8{ "kitty", "ghostty", "wezterm", "foot" }) |n| {
+        if (std.mem.indexOf(u8, term, n) != null) return true;
+    }
+    const tp = if (getenv("TERM_PROGRAM")) |t| std.mem.span(t) else "";
+    return std.mem.eql(u8, tp, "WezTerm") or std.mem.eql(u8, tp, "ghostty") or std.mem.eql(u8, tp, "foot") or std.mem.eql(u8, tp, "kitty");
+}
+
+/// Re-emit one stored image at the cursor, chunked at kitty's 4096-byte limit.
+fn emitKittyImage(out: *std.ArrayList(u8), alloc: std.mem.Allocator, d: vt.ImageData, cols: u16, rows: u16) !void {
+    if (d.data.len == 0) return;
+    const iid: u32 = if (d.id != 0) d.id else 1; // shortcut: id-less images share one slot
+    var off: usize = 0;
+    var first = true;
+    while (off < d.data.len) {
+        const n = @min(@as(usize, 4096), d.data.len - off);
+        const more = off + n < d.data.len;
+        if (first) {
+            var hdr: [128]u8 = undefined;
+            const h = try std.fmt.bufPrint(&hdr, "\x1b_Ga=T,f={d},s={d},v={d},i={d},p=1,c={d},r={d},q=2,C=1{s};", .{ d.format, d.src_w, d.src_h, iid, cols, rows, if (more) ",m=1" else "" });
+            try out.appendSlice(alloc, h);
+            first = false;
+        } else {
+            try out.appendSlice(alloc, if (more) "\x1b_Gm=1;" else "\x1b_Gm=0;");
+        }
+        try out.appendSlice(alloc, d.data[off..][0..n]);
+        try out.appendSlice(alloc, "\x1b\\");
+        off += n;
+    }
+}
+
+/// Draw pane images over the just-written rows, clipped to each pane rect.
+/// Without an image protocol, leave a visible placeholder instead.
+fn drawImages(cl: *Client, out: *std.ArrayList(u8), yoff: u16, kitty: bool) !void {
+    const alloc = cl.alloc;
+    var any = false;
+    for (cl.panes.items) |p| {
+        if (p.grid.images.items.len > 0) any = true;
+    }
+    if (!any) return;
+    if (!kitty) {
+        for (cl.panes.items) |p| {
+            for (p.grid.images.items) |im| {
+                if (im.line >= p.h or im.col >= p.w) continue;
+                var pos: [32]u8 = undefined;
+                const ps = std.fmt.bufPrint(&pos, "\x1b[{d};{d}H", .{ p.y + @as(u16, @intCast(im.line)) + 1 + yoff, p.x + im.col + 1 }) catch continue;
+                try out.appendSlice(alloc, ps);
+                const label = "[img]";
+                const n = @min(label.len, p.w - im.col);
+                try out.appendSlice(alloc, "\x1b[7m");
+                try out.appendSlice(alloc, label[0..n]);
+                try out.appendSlice(alloc, "\x1b[0m");
+            }
+        }
+        return;
+    }
+    try out.appendSlice(alloc, "\x1b_Ga=d,d=A\x1b\\"); // drop the previous frame's placements
+    for (cl.panes.items) |p| {
+        for (p.grid.images.items) |im| {
+            if (im.line >= p.h or im.col >= p.w) continue;
+            const cols = @min(im.cols, p.w - im.col);
+            const rows = @min(im.rows, p.h - @as(u16, @intCast(im.line)));
+            if (cols == 0 or rows == 0) continue;
+            const data = blk: {
+                for (p.grid.image_data.items) |imd| {
+                    if (imd.id == im.id) break :blk imd;
+                }
+                continue;
+            };
+            var pos: [32]u8 = undefined;
+            const ps = std.fmt.bufPrint(&pos, "\x1b[{d};{d}H", .{ p.y + @as(u16, @intCast(im.line)) + 1 + yoff, p.x + im.col + 1 }) catch continue;
+            try out.appendSlice(alloc, ps);
+            try emitKittyImage(out, alloc, data, cols, rows);
+        }
+    }
+}
+
 test "drawPaneRows: CUP origin, SGR dedupe, padding" {
     const a = std.testing.allocator;
     const g = try vt.Grid.init(a, 4, 2);
@@ -516,6 +600,32 @@ test "drawPaneRows: CUP origin, SGR dedupe, padding" {
     // plain cells get reset only (no color code); rows padded to p.w
     try std.testing.expect(std.mem.indexOf(u8, out.items, "\x1b[3;3H\x1b[0m    \x1b[0m  ") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.items, "ZZ\x1b[0m  \x1b[3;3H") != null);
+}
+
+test "drawImages clips to the pane and chunks the payload" {
+    const a = std.testing.allocator;
+    const g = try vt.Grid.init(a, 4, 2);
+    defer g.deinit();
+    const data = try a.alloc(u8, 4097);
+    @memset(data, 'A');
+    try g.image_data.append(a, .{ .id = 9, .format = 100, .src_w = 8, .src_h = 16, .data = data });
+    try g.images.append(a, .{ .id = 9, .line = 1, .col = 1, .cols = 3, .rows = 1 });
+    try g.images.append(a, .{ .id = 9, .line = 1, .col = 3, .cols = 3, .rows = 1 }); // starts outside w=3
+    var cl = Client{ .alloc = a };
+    defer cl.panes.deinit(a);
+    try cl.panes.append(a, .{ .id = 1, .x = 2, .y = 1, .w = 3, .h = 2, .active = true, .grid = g });
+    var out = std.ArrayList(u8).empty;
+    defer out.deinit(a);
+    try drawImages(&cl, &out, 0, true);
+    try std.testing.expect(std.mem.startsWith(u8, out.items, "\x1b_Ga=d,d=A\x1b\\"));
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "\x1b[3;4H") != null); // pane y+row, x+col
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "\x1b_Ga=T,f=100,s=8,v=16,i=9,p=1,c=2,r=1,q=2,C=1,m=1;") != null); // clipped, chunk 1
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "\x1b_Gm=0;") != null); // last chunk
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.items, "\x1b_Ga=T"));
+    out.clearRetainingCapacity();
+    try drawImages(&cl, &out, 0, false); // no image protocol: placeholder
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "\x1b[3;4H\x1b[7m[i\x1b[0m") != null); // clipped to 2 cells
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.items, "[i"));
 }
 
 test "tab start keeps the active tab visible" {
@@ -2120,6 +2230,7 @@ const Client = struct {
     copy_mode: bool = false,
     copy_input: CopyInput = .{},
     motion_on: bool = false, // outer terminal any-motion (1003) reporting state
+    outer_images: ?bool = null, // outer terminal speaks kitty graphics (lazy)
     mouse: bool = true,
     theme: []const u8 = "dark",
     pane_border_status: u8 = 1,
@@ -2609,6 +2720,12 @@ fn statusPad(avail: usize, label_len: usize, show: usize) usize {
         const yoff: u16 = if (self.status_top) 1 else 0;
         try out.appendSlice(self.alloc, "\x1b[?25l\x1b[2J\x1b[H\x1b[0m");
         for (self.panes.items) |p| try drawPaneRows(&out, self.alloc, p, yoff);
+        const outer_images = self.outer_images orelse blk: {
+            const v = outerKittyImages();
+            self.outer_images = v;
+            break :blk v;
+        };
+        if (outer_images) try drawImages(self, &out, yoff, true) else try drawImages(self, &out, yoff, false);
         // borders in uncovered gaps (pane-border-lines/style + indicators)
         var tmp: [32]u8 = undefined;
         const bchars = struct {
@@ -3273,6 +3390,15 @@ fn statusPad(avail: usize, label_len: usize, show: usize) usize {
             }
             for (g.links.items) |lnk| self.alloc.free(lnk);
             g.links.clearRetainingCapacity();
+            g.images.clearRetainingCapacity();
+            for (sp.images) |im| g.images.append(g.alloc, im) catch {};
+            for (g.image_data.items) |imd| self.alloc.free(imd.data);
+            g.image_data.clearRetainingCapacity();
+            for (sp.image_data) |imd| {
+                const dup = try self.alloc.dupe(u8, imd.data);
+                errdefer self.alloc.free(dup);
+                try g.image_data.append(g.alloc, .{ .id = imd.id, .format = imd.format, .src_w = imd.src_w, .src_h = imd.src_h, .data = dup });
+            }
             for (sp.links) |lnk| {
                 const dup = try self.alloc.dupe(u8, lnk);
                 errdefer self.alloc.free(dup);
@@ -3415,6 +3541,8 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
     // Bracketed paste from outer terminal so pane apps (nvim etc.) keep formatting.
     pty.writeAllRaw(1, "\x1b[?2004h") catch {};
     defer pty.writeAllRaw(1, "\x1b[?2004l") catch {};
+    // Drop kitty image placements so they don't outlive the client.
+    defer if (outerKittyImages()) pty.writeAllRaw(1, "\x1b_Ga=d,d=A\x1b\\") catch {};
 
     var cl = Client{ .alloc = alloc, .name = try alloc.dupe(u8, ""), .prefix_byte = cfg.prefix, .mouse = cfg.mouse, .base_index = cfg.base_index, .theme = cfg.theme, .pane_border_status = cfg.pane_border_status, .status_top = cfg.status_position == 1, .status_left = cfg.status_left, .status_right = cfg.status_right, .status_interval = cfg.status_interval, .visual_bell = cfg.visual_bell, .binds = cfg.binds, .root_binds = cfg.root_binds, .copy_binds = cfg.copy_binds };
     cl.readonly = readonly;

@@ -878,6 +878,11 @@ pub const Server = struct {
         defer placed.deinit(s.alloc);
         var snaps = std.ArrayList(protocol.PaneSnap).empty;
         defer snaps.deinit(s.alloc);
+        // Visible image placements, rebased to grid rows; kept contiguous so
+        // the slices stay valid while snaps grows.
+        var img_store = std.ArrayList(vt.ImagePlacement).empty;
+        defer img_store.deinit(s.alloc);
+        try img_store.ensureTotalCapacity(s.alloc, placed.items.len * 32);
         if (sess.windows.items.len > 0) {
             const win = sess.windows.items[@min(sess.active_win, sess.windows.items.len - 1)];
             for (placed.items) |pl| {
@@ -885,6 +890,12 @@ pub const Server = struct {
                 const g = pane.grid;
                 const hlen: usize = if (g.history) |h| h.len else 0;
                 const off: usize = if (sess.copy) |cp| if (cp.pane == pl.id) @min(cp.offset, hlen) else 0 else 0;
+                const img_start = img_store.items.len;
+                const top: usize = hlen - @min(off, hlen);
+                for (g.images.items) |im| {
+                    if (im.line < top or im.line >= top + g.rows) continue;
+                    img_store.appendAssumeCapacity(.{ .id = im.id, .line = im.line - top, .col = im.col, .cols = im.cols, .rows = im.rows });
+                }
                 var cells: []vt.Cell = g.cells;
                 if (off > 0) {
                     s.view_scratch.clearRetainingCapacity();
@@ -947,6 +958,8 @@ pub const Server = struct {
                     .cursor_blink = g.cursor_blink,
                     .palette = g.palette,
                     .kitty_flags = g.kitty_kbd_flags,
+                    .images = img_store.items[img_start..],
+                    .image_data = g.image_data.items,
                     .dead = pane.dead,
                 });
             }

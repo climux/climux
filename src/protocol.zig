@@ -297,6 +297,8 @@ pub const PaneSnap = struct {
     cursor_blink: bool = true, // ?12
     palette: [256]u32 = [_]u32{0} ** 256, // OSC 4 overrides (0 = terminal default)
     kitty_flags: u16 = 0, // kitty keyboard protocol flags the app asked for
+    images: []const vt.ImagePlacement = &.{}, // kitty graphics placements (line = visible row)
+    image_data: []const vt.ImageData = &.{}, // image payloads by id
     dead: bool = false,
 };
 
@@ -399,6 +401,23 @@ pub fn snapshotPayloadInto(alloc: std.mem.Allocator, b: *std.ArrayList(u8), s: S
             try w32(b, alloc, pc);
         }
         try w16(b, alloc, p.kitty_flags);
+        try w16(b, alloc, @intCast(p.images.len));
+        for (p.images) |im| {
+            try w32(b, alloc, im.id);
+            try w32(b, alloc, @intCast(im.line));
+            try w16(b, alloc, im.col);
+            try w16(b, alloc, im.cols);
+            try w16(b, alloc, im.rows);
+        }
+        try w16(b, alloc, @intCast(p.image_data.len));
+        for (p.image_data) |imd| {
+            try w32(b, alloc, imd.id);
+            try b.append(alloc, imd.format);
+            try w16(b, alloc, imd.src_w);
+            try w16(b, alloc, imd.src_h);
+            try w32(b, alloc, @intCast(imd.data.len));
+            try b.appendSlice(alloc, imd.data);
+        }
     }
     const cwd = s.cwd[0..@min(s.cwd.len, std.math.maxInt(u16))];
     try w16(b, alloc, @intCast(cwd.len)); try b.appendSlice(alloc, cwd);
@@ -450,6 +469,9 @@ pub fn parseSnapshot(alloc: std.mem.Allocator, p: []const u8) !Snapshot {
             if (pp.saved_main) |sm| alloc.free(sm);
             for (pp.links) |lnk| alloc.free(lnk);
             if (pp.links.len > 0) alloc.free(pp.links);
+            if (pp.images.len > 0) alloc.free(pp.images);
+            for (pp.image_data) |imd| alloc.free(imd.data);
+            if (pp.image_data.len > 0) alloc.free(pp.image_data);
         }
         alloc.free(panes);
     }
@@ -529,6 +551,45 @@ pub fn parseSnapshot(alloc: std.mem.Allocator, p: []const u8) !Snapshot {
             }
         }
         if (r.i + 2 <= r.p.len) panes[i].kitty_flags = try r.rd16();
+        if (r.i + 2 <= r.p.len) {
+            const ic = try r.rd16();
+            if (@as(usize, ic) > (r.p.len - r.i) / 13) return error.BadFrame; // don't allocate a claimed count
+            const arr = try alloc.alloc(vt.ImagePlacement, ic);
+            errdefer alloc.free(arr);
+            for (0..ic) |ii| {
+                arr[ii] = .{
+                    .id = try r.rd32(),
+                    .line = try r.rd32(),
+                    .col = try r.rd16(),
+                    .cols = try r.rd16(),
+                    .rows = try r.rd16(),
+                };
+            }
+            panes[i].images = arr;
+        }
+        if (r.i + 2 <= r.p.len) {
+            const ic = try r.rd16();
+            if (@as(usize, ic) > (r.p.len - r.i) / 13) return error.BadFrame; // 12 fixed bytes + >=1 payload
+            const arr = try alloc.alloc(vt.ImageData, ic);
+            var got: usize = 0;
+            errdefer {
+                for (arr[0..got]) |imd| alloc.free(imd.data);
+                alloc.free(arr);
+            }
+            for (0..ic) |ii| {
+                const iid = try r.rd32();
+                const fmt = try r.rd8();
+                const sw = try r.rd16();
+                const sh = try r.rd16();
+                const len = try r.rd32();
+                if (len > r.p.len - r.i or len > vt.image_cap) return error.BadFrame;
+                const data = try alloc.dupe(u8, r.p[r.i..][0..len]);
+                r.i += len;
+                arr[ii] = .{ .id = iid, .format = fmt, .src_w = sw, .src_h = sh, .data = data };
+                got = ii + 1;
+            }
+            panes[i].image_data = arr;
+        }
     }
     var cwd: []const u8 = "";
     if (r.i + 2 <= r.p.len) {
@@ -695,6 +756,11 @@ test "snapshot round-trip" {
             .id = 8, .x = 0, .y = 0, .w = 2, .h = 1, .active = false, .curx = 0, .cury = 0, .grid_cols = 2, .grid_rows = 1, .cells = &cells, .copy_offset = 5,
         },
     };
+    var imgs = [_]vt.ImagePlacement{.{ .id = 5, .line = 3, .col = 2, .cols = 4, .rows = 1 }};
+    panes[0].images = &imgs;
+    var img_payload = [_]u8{ 'Q', 'U', 'J', 'D' };
+    var imgd = [_]vt.ImageData{.{ .id = 5, .format = 100, .src_w = 8, .src_h = 16, .data = &img_payload }};
+    panes[0].image_data = &imgd;
     panes[0].palette[1] = vt.rgbColor(255, 0, 0);
     panes[0].palette[9] = vt.rgbColor(0, 128, 0);
     const wnames = [_][]const u8{"main"};
@@ -709,6 +775,9 @@ test "snapshot round-trip" {
             if (p.saved_main) |sm| a.free(sm);
             for (p.links) |lnk| a.free(lnk);
             if (p.links.len > 0) a.free(p.links);
+            if (p.images.len > 0) a.free(p.images);
+            for (p.image_data) |imd| a.free(imd.data);
+            if (p.image_data.len > 0) a.free(p.image_data);
         }
         a.free(back.panes);
         if (back.window_names.len > 0) a.free(back.window_names);
@@ -751,6 +820,13 @@ test "snapshot round-trip" {
     try std.testing.expectEqual(vt.rgbColor(255, 0, 0), back.panes[0].palette[1]);
     try std.testing.expectEqual(vt.rgbColor(0, 128, 0), back.panes[0].palette[9]);
     try std.testing.expectEqual(@as(u32, 0), back.panes[0].palette[2]);
+    try std.testing.expectEqual(@as(usize, 1), back.panes[0].images.len);
+    try std.testing.expectEqual(@as(u32, 5), back.panes[0].images[0].id);
+    try std.testing.expectEqual(@as(usize, 3), back.panes[0].images[0].line);
+    try std.testing.expectEqual(@as(u16, 4), back.panes[0].images[0].cols);
+    try std.testing.expectEqual(@as(usize, 1), back.panes[0].image_data.len);
+    try std.testing.expectEqual(@as(u8, 100), back.panes[0].image_data[0].format);
+    try std.testing.expectEqualStrings("QUJD", back.panes[0].image_data[0].data);
 }
 
 test "parseSnapshot clamps out-of-range cell codepoints" {
@@ -773,6 +849,9 @@ test "parseSnapshot clamps out-of-range cell codepoints" {
             if (p.saved_main) |sm| a.free(sm);
             for (p.links) |lnk| a.free(lnk);
             if (p.links.len > 0) a.free(p.links);
+            if (p.images.len > 0) a.free(p.images);
+            for (p.image_data) |imd| a.free(imd.data);
+            if (p.image_data.len > 0) a.free(p.image_data);
         }
         a.free(back.panes);
         if (back.window_names.len > 0) a.free(back.window_names);
@@ -848,6 +927,9 @@ test "snapshot writes one window name per window" {
             if (p.saved_main) |sm| a.free(sm);
             for (p.links) |lnk| a.free(lnk);
             if (p.links.len > 0) a.free(p.links);
+            if (p.images.len > 0) a.free(p.images);
+            for (p.image_data) |imd| a.free(imd.data);
+            if (p.image_data.len > 0) a.free(p.image_data);
         }
         a.free(back.panes);
         if (back.window_names.len > 0) a.free(back.window_names);
@@ -883,6 +965,9 @@ test "snapshot truncates over-long hyperlinks" {
             if (p.saved_main) |sm| a.free(sm);
             for (p.links) |lnk| a.free(lnk);
             if (p.links.len > 0) a.free(p.links);
+            if (p.images.len > 0) a.free(p.images);
+            for (p.image_data) |imd| a.free(imd.data);
+            if (p.image_data.len > 0) a.free(p.image_data);
         }
         a.free(back.panes);
         if (back.window_names.len > 0) a.free(back.window_names);
@@ -915,6 +1000,9 @@ test "snapshot truncates an over-long pane title" {
             if (p.saved_main) |sm| a.free(sm);
             for (p.links) |lnk| a.free(lnk);
             if (p.links.len > 0) a.free(p.links);
+            if (p.images.len > 0) a.free(p.images);
+            for (p.image_data) |imd| a.free(imd.data);
+            if (p.image_data.len > 0) a.free(p.image_data);
         }
         a.free(back.panes);
         if (back.window_names.len > 0) a.free(back.window_names);
@@ -943,6 +1031,9 @@ test "parseSnapshot clamps rows and cols" {
             if (p.saved_main) |sm| a.free(sm);
             for (p.links) |lnk| a.free(lnk);
             if (p.links.len > 0) a.free(p.links);
+            if (p.images.len > 0) a.free(p.images);
+            for (p.image_data) |imd| a.free(imd.data);
+            if (p.image_data.len > 0) a.free(p.image_data);
         }
         a.free(back.panes);
         if (back.window_names.len > 0) a.free(back.window_names);
@@ -971,6 +1062,9 @@ test "parseSnapshot clamps cursor and scroll region to the grid" {
             if (p.saved_main) |sm| a.free(sm);
             for (p.links) |lnk| a.free(lnk);
             if (p.links.len > 0) a.free(p.links);
+            if (p.images.len > 0) a.free(p.images);
+            for (p.image_data) |imd| a.free(imd.data);
+            if (p.image_data.len > 0) a.free(p.image_data);
         }
         a.free(back.panes);
         if (back.window_names.len > 0) a.free(back.window_names);
@@ -1000,6 +1094,9 @@ test "snapshot copy_view linear round-trip" {
             if (p.saved_main) |sm| a.free(sm);
             for (p.links) |lnk| a.free(lnk);
             if (p.links.len > 0) a.free(p.links);
+            if (p.images.len > 0) a.free(p.images);
+            for (p.image_data) |imd| a.free(imd.data);
+            if (p.image_data.len > 0) a.free(p.image_data);
         }
         a.free(back.panes);
         if (back.window_names.len > 0) a.free(back.window_names);
@@ -1036,6 +1133,9 @@ test "every truncated snapshot payload fails cleanly" {
             if (p.saved_main) |sm| a.free(sm);
             for (p.links) |lnk| a.free(lnk);
             if (p.links.len > 0) a.free(p.links);
+            if (p.images.len > 0) a.free(p.images);
+            for (p.image_data) |imd| a.free(imd.data);
+            if (p.image_data.len > 0) a.free(p.image_data);
         }
         a.free(back.panes);
         if (back.window_names.len > 0) a.free(back.window_names);
