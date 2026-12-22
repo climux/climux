@@ -4666,6 +4666,21 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                             continue;
                         }
                     }
+                    if (cl.menu_kind == .windows and byte == 0x18) { // Ctrl-X: kill the selected window
+                        if (cl.menu) |menu| {
+                            if (menu.selected < menu.items.len) {
+                                if (windowIndexFromLabel(menu.items[menu.selected].label, cl.base_index)) |wn| {
+                                    var kp: [3]u8 = undefined;
+                                    kp[0] = @intFromEnum(protocol.Action.kill_window);
+                                    std.mem.writeInt(u16, kp[1..3], wn, .little);
+                                    sendFrame(alloc, fd, .action, &kp) catch {};
+                                }
+                            }
+                        }
+                        cl.clearMenu();
+                        cl.drawAll() catch {};
+                        continue;
+                    }
                     if (cl.menu_input.feed(byte)) |cmd| {
                         switch (cmd) {
                             .up => {
