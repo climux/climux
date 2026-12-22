@@ -518,6 +518,7 @@ pub const Grid = struct {
     deccolm: bool = false, // ?3 132-column mode (tracked, not applied)
     palette: [256]u32 = [_]u32{0} ** 256, // OSC 4 overrides (0 = terminal default)
     images: std.ArrayList(ImagePlacement) = .empty, // kitty graphics placements
+    saved_images: ?[]ImagePlacement = null, // main-screen placements while in alt screen
     image_data: std.ArrayList(ImageData) = .empty, // payloads by id
     gfx_payload: std.ArrayList(u8) = .empty, // payload of the APC/DCS in flight
     gfx_in_payload: bool = false,
@@ -597,6 +598,7 @@ pub const Grid = struct {
         for (g.links.items) |s| g.alloc.free(s);
         g.links.deinit(g.alloc);
         g.images.deinit(g.alloc);
+        if (g.saved_images) |im| g.alloc.free(im);
         for (g.image_data.items) |imd| g.alloc.free(imd.data);
         g.image_data.deinit(g.alloc);
         g.gfx_payload.deinit(g.alloc);
@@ -1095,6 +1097,9 @@ pub const Grid = struct {
         if (save_cursor) { g.alt_cx = g.cx; g.alt_cy = g.cy; }
         @memset(g.cells, .{});
         @memset(g.row_wrap, false);
+        if (g.saved_images) |old| g.alloc.free(old);
+        g.saved_images = try g.alloc.dupe(ImagePlacement, g.images.items);
+        g.images.clearRetainingCapacity();
         g.alt = true;
         g.cx = 0; g.cy = 0; g.pending_wrap = false;
         g.scroll_top = 0; g.scroll_bottom = g.rows - 1;
@@ -1112,6 +1117,12 @@ pub const Grid = struct {
             g.alloc.free(rw);
             g.saved_row_wrap = null;
         } else @memset(g.row_wrap, false);
+        g.images.clearRetainingCapacity();
+        if (g.saved_images) |s| {
+            g.images.appendSlice(g.alloc, s) catch {};
+            g.alloc.free(s);
+            g.saved_images = null;
+        }
         g.alt = false;
         if (restore_cursor) { g.cx = @min(g.cols - 1, g.alt_cx); g.cy = @min(g.rows - 1, g.alt_cy); }
         g.pending_wrap = false;
@@ -1167,6 +1178,7 @@ pub const Grid = struct {
         for (g.links.items) |s| g.alloc.free(s);
         g.links.clearRetainingCapacity();
         g.clearImages();
+        if (g.saved_images) |im| { g.alloc.free(im); g.saved_images = null; }
         for (g.title_stack.items) |t| g.alloc.free(t);
         g.title_stack.clearRetainingCapacity();
         g.cur_link = 0;
@@ -4604,6 +4616,22 @@ test "image placements anchor to the monotonic line counter" {
     try std.testing.expectEqual(@as(usize, @intCast(h.total)) + g.cy, g.images.items[0].line);
     try g.feed("\r\nf\r\ng\r\nh", &resp); // the anchored line scrolls off
     try std.testing.expect(g.images.items[0].line < g.history.?.total);
+}
+
+test "alt screen keeps image placements separate" {
+    const g = try Grid.init(std.testing.allocator, 8, 2);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(std.testing.allocator);
+    try g.feed("\x1b_Ga=T,i=1,c=1,r=1;AAAA\x1b\\", &resp);
+    try std.testing.expectEqual(@as(usize, 1), g.images.items.len);
+    try g.feed("\x1b[?1049h", &resp); // alt screen starts with no placements
+    try std.testing.expectEqual(@as(usize, 0), g.images.items.len);
+    try g.feed("\x1b_Ga=T,i=2,c=1,r=1;BBBB\x1b\\", &resp);
+    try std.testing.expectEqual(@as(usize, 1), g.images.items.len);
+    try g.feed("\x1b[?1049l", &resp); // main-screen placements come back
+    try std.testing.expectEqual(@as(usize, 1), g.images.items.len);
+    try std.testing.expectEqual(@as(u32, 1), g.images.items[0].id);
 }
 
 test "id-less images get distinct synthetic ids" {
