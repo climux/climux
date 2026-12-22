@@ -430,6 +430,21 @@ fn windowIndexFromLabel(label: []const u8, base_index: u16) ?u16 {
 /// Cached output of one `#(...)` status command.
 const StatusCmd = struct { cmd: []u8, out: []u8 };
 
+/// Walk history (newest first) from idx until an entry contains query; updates target+cursor.
+fn histStep(history: anytype, query: []const u8, idx: *usize, target: *std.ArrayList(u8), cursor: *usize, alloc: std.mem.Allocator) void {
+    if (query.len == 0) return;
+    while (idx.* < history.len) {
+        const h: []const u8 = history[history.len - 1 - idx.*];
+        if (std.mem.indexOf(u8, h, query) != null) {
+            target.clearRetainingCapacity();
+            target.appendSlice(alloc, h) catch {};
+            cursor.* = target.items.len;
+            return;
+        }
+        idx.* += 1;
+    }
+}
+
 /// First line of a command's output, without the trailing CR.
 fn statusFirstLine(s: []const u8) []const u8 {
     const line = s[0 .. std.mem.indexOfScalar(u8, s, '\n') orelse s.len];
@@ -2893,17 +2908,18 @@ fn statusPad(avail: usize, label_len: usize, show: usize) usize {
 
     /// Show the newest history entry (at/older than hist_idx) containing hist_query.
     fn histSearchStep(self: *Client, alloc: std.mem.Allocator) void {
-        if (self.hist_query.items.len == 0) return;
-        while (self.hist_idx < self.command_history.items.len) {
-            const h = self.command_history.items[self.command_history.items.len - 1 - self.hist_idx];
-            if (std.mem.indexOf(u8, h, self.hist_query.items) != null) {
-                self.command_query.clearRetainingCapacity();
-                self.command_query.appendSlice(alloc, h) catch {};
-                self.command_cursor = self.command_query.items.len;
-                return;
-            }
-            self.hist_idx += 1;
-        }
+        histStep(self.command_history.items, self.hist_query.items, &self.hist_idx, &self.command_query, &self.command_cursor, alloc);
+    }
+
+    fn searchHistStep(self: *Client, alloc: std.mem.Allocator) void {
+        histStep(self.search_history.items, self.hist_query.items, &self.hist_idx, &self.search_query, &self.search_cursor, alloc);
+    }
+
+    fn searchHistCancel(self: *Client, alloc: std.mem.Allocator) void {
+        self.hist_search = false;
+        self.search_query.clearRetainingCapacity();
+        self.search_query.appendSlice(alloc, self.hist_saved.items) catch {};
+        self.search_cursor = self.search_query.items.len;
     }
 
     fn histSearchCancel(self: *Client, alloc: std.mem.Allocator) void {
@@ -3437,13 +3453,19 @@ fn statusPad(avail: usize, label_len: usize, show: usize) usize {
         try out.appendSlice(self.alloc, "\x1b[0m");
         if (self.search_mode) {
             const msg = "\x1b[0;1m";
-            const prefix_ch: u8 = if (self.search_reverse) '?' else '/';
-            const sr = std.fmt.bufPrint(&tmp, "\x1b[{d};1H{s}{c}", .{ srow, msg, prefix_ch }) catch "";
+            var pbuf: [192]u8 = undefined;
+            const prompt: []const u8 = if (self.hist_search)
+                (std.fmt.bufPrint(&pbuf, "(reverse-i-search)`{s}': ", .{self.hist_query.items}) catch "(reverse-i-search): ")
+            else
+                (std.fmt.bufPrint(&pbuf, "{c}", .{@as(u8, if (self.search_reverse) '?' else '/')}) catch "?");
+            const sr = std.fmt.bufPrint(&tmp, "\x1b[{d};1H{s}", .{ srow, msg }) catch "";
             try out.appendSlice(self.alloc, sr);
-            var qend: usize = @min(self.search_query.items.len, self.cols -| 1);
+            try out.appendSlice(self.alloc, prompt);
+            const pw = utf8Cols(prompt);
+            var qend: usize = @min(self.search_query.items.len, self.cols -| pw);
             while (qend > 0 and qend < self.search_query.items.len and (self.search_query.items[qend] & 0xC0) == 0x80) qend -= 1;
             try out.appendSlice(self.alloc, self.search_query.items[0..qend]);
-            var used: usize = 1 + utf8Cols(self.search_query.items[0..qend]);
+            var used: usize = pw + utf8Cols(self.search_query.items[0..qend]);
             if (self.search_active) {
                 var mbuf: [32]u8 = undefined;
                 const ms = if (self.search_matches == 0) "  [no matches]" else std.fmt.bufPrint(&mbuf, "  [{d} matches]", .{self.search_matches}) catch "  [matches]";
@@ -3518,7 +3540,12 @@ fn statusPad(avail: usize, label_len: usize, show: usize) usize {
             var qend: usize = @min(self.search_query.items.len, self.cols -| 1);
             while (qend > 0 and qend < self.search_query.items.len and (self.search_query.items[qend] & 0xC0) == 0x80) qend -= 1;
             const sc = @min(self.search_cursor, qend);
-            const cur_col: u16 = @intCast(@min(2 + utf8Cols(self.search_query.items[0..sc]), @as(usize, self.cols)));
+            var hpbuf: [192]u8 = undefined;
+            const pw: usize = if (self.hist_search)
+                (utf8Cols(std.fmt.bufPrint(&hpbuf, "(reverse-i-search)`{s}': ", .{self.hist_query.items}) catch "(reverse-i-search): "))
+            else
+                1;
+            const cur_col: u16 = @intCast(@min(pw + 1 + utf8Cols(self.search_query.items[0..sc]), @as(usize, self.cols)));
             const cs = std.fmt.bufPrint(&tmp, "\x1b[{d};{d}H\x1b[?25h", .{ srow, cur_col }) catch "";
             try out.appendSlice(self.alloc, cs);
         } else if (self.rename_mode) {
@@ -4573,10 +4600,42 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                         }
                         continue;
                     }
+                    if (cl.hist_search) {
+                        if (byte == 0x12) { // Ctrl-R again: older match
+                            cl.hist_idx += 1;
+                            cl.searchHistStep(alloc);
+                            if (cl.search_query.items.len > 0) sendSearch(alloc, fd, cl.searchDirBits(), cl.search_query.items) catch {} else { cl.search_active = false; cl.search_matches = 0; }
+                            cl.drawAll() catch {};
+                            continue;
+                        } else if (byte == 0x7f or byte == 0x08) {
+                            if (cl.hist_query.items.len > 0) {
+                                const np = prevCp(cl.hist_query.items, cl.hist_query.items.len);
+                                cl.hist_query.shrinkRetainingCapacity(np);
+                                cl.hist_idx = 0;
+                                cl.searchHistStep(alloc);
+                            }
+                            if (cl.search_query.items.len > 0) sendSearch(alloc, fd, cl.searchDirBits(), cl.search_query.items) catch {} else { cl.search_active = false; cl.search_matches = 0; }
+                            cl.drawAll() catch {};
+                            continue;
+                        } else if (byte >= 0x20 and byte < 0x7f) {
+                            cl.hist_query.append(alloc, byte) catch {};
+                            cl.hist_idx = 0;
+                            cl.searchHistStep(alloc);
+                            if (cl.search_query.items.len > 0) sendSearch(alloc, fd, cl.searchDirBits(), cl.search_query.items) catch {} else { cl.search_active = false; cl.search_matches = 0; }
+                            cl.drawAll() catch {};
+                            continue;
+                        } else if (byte == 0x1b) {
+                            cl.searchHistCancel(alloc);
+                            if (cl.search_query.items.len > 0) sendSearch(alloc, fd, cl.searchDirBits(), cl.search_query.items) catch {} else { cl.search_active = false; cl.search_matches = 0; }
+                        } else {
+                            cl.hist_search = false; // accept the match and handle the key normally
+                        }
+                    }
                     switch (byte) {
                         0x1b => { cl.search_esc = 1; },
                         0x03, 0x07 => {
                             cl.search_mode = false;
+                            cl.hist_search = false;
                             cl.drawAll() catch {};
                         },
                         0x04 => { // Ctrl-D: delete at cursor, or cancel when empty
@@ -4596,6 +4655,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                                 cl.copy_input = .{};
                             }
                             cl.search_mode = false;
+                            cl.hist_search = false;
                             cl.drawAll() catch {};
                         },
                         0x01 => { // Ctrl-A home
@@ -4626,6 +4686,17 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                             if (cl.search_query.items.len > 0) {
                                 cl.search_query.clearRetainingCapacity();
                                 cl.search_cursor = 0;
+                                cl.drawAll() catch {};
+                            }
+                        },
+                        0x12 => { // Ctrl-R reverse history search
+                            if (cl.search_history.items.len > 0) {
+                                cl.hist_saved.clearRetainingCapacity();
+                                cl.hist_saved.appendSlice(alloc, cl.search_query.items) catch {};
+                                cl.hist_query.clearRetainingCapacity();
+                                cl.hist_idx = 0;
+                                cl.hist_search = true;
+                                cl.searchHistStep(alloc);
                                 cl.drawAll() catch {};
                             }
                         },
@@ -4823,7 +4894,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                 }
                 if (cl.copy_mode) {
                     if (byte == '/' or byte == '?') {
-                        cl.search_mode = true; cl.search_cursor = cl.search_query.items.len;
+                        cl.search_mode = true; cl.search_cursor = cl.search_query.items.len; cl.hist_search = false;
                         cl.search_reverse = byte == '?';
                         cl.drawAll() catch {};
                         continue;
@@ -4925,7 +4996,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                                 break :outer;
                             },
                             .search => {
-                                cl.search_mode = true; cl.search_cursor = cl.search_query.items.len;
+                                cl.search_mode = true; cl.search_cursor = cl.search_query.items.len; cl.hist_search = false;
                                 cl.search_reverse = false;
                                 cl.drawAll() catch {};
                             },
@@ -5038,7 +5109,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                         },
                         ']' => try actions.append(alloc, @intFromEnum(protocol.Action.paste_buffer)),
                         '/' => {
-                            cl.search_mode = true; cl.search_cursor = cl.search_query.items.len;
+                            cl.search_mode = true; cl.search_cursor = cl.search_query.items.len; cl.hist_search = false;
                             cl.search_reverse = false;
                             cl.drawAll() catch {};
                         },
@@ -5067,7 +5138,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                             exit_msg = "";
                             break :outer;
                         },
-                        .search => { cl.search_mode = true; cl.search_cursor = cl.search_query.items.len; cl.search_reverse = false; cl.drawAll() catch {}; },
+                        .search => { cl.search_mode = true; cl.search_cursor = cl.search_query.items.len; cl.search_reverse = false; cl.hist_search = false; cl.drawAll() catch {}; },
                         .command => { cl.command_mode = true; cl.command_query.clearRetainingCapacity(); cl.command_query.appendSlice(alloc, cl.last_command.items) catch {}; cl.drawAll() catch {}; },
                         .session_menu => { cl.openSessionMenu(sock_path, 1, cl.rows) catch {}; cl.drawAll() catch {}; },
                         .pane_pick => { cl.pane_pick_mode = true; cl.pane_pick_val = 0; cl.pane_pick_len = 0; cl.drawAll() catch {}; },

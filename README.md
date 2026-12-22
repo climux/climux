@@ -96,7 +96,7 @@ Prefix is `Ctrl-A` (change with `climux config set prefix C-b`).
 
 Line editing: `Ctrl-A`/`Ctrl-E` home/end, `Ctrl-K`/`Ctrl-U` kill to end/start, `Ctrl-W` delete word, `Tab` completes the command. `Ctrl-P`/`Ctrl-N` recall older/newer commands, and `Ctrl-R` starts a reverse history search (type to narrow, `Ctrl-R` again for an older match, `Enter` accepts, `Esc` cancels).
 
-`choose-session` and `choose-window` open the session and window pickers from the prompt (same as `prefix+s` / `prefix+w`). In a picker, type to filter, arrows move, `Enter` selects, `Esc` closes.
+`choose-session` and `choose-window` open the session and window pickers from the prompt (same as `prefix+s` / `prefix+w`). In a picker, type to filter, arrows move, `Enter` selects, `Esc` closes; in the window picker `Ctrl-X` kills the selected window.
 
 ## Mouse
 
@@ -130,7 +130,7 @@ Useful keys:
 - `bind_*` / `unbind` for prefix bindings (`climux config bind -n KEY ACTION` for the no-prefix table, `-T copy-mode` for copy mode), `env_*` to inject env into panes
 - `climux config set -a status-left TEXT` appends instead of replacing
 
-Status tokens: `#S` session, `#W` window, `#I` index, `#P` pane, `#T` title, `#H` host / `#h` short host, `#F/#D` cwd/path, `#C` attached clients, `##` literal `#`. Long forms work too: `#{session_name}`, `#{window_name}`, `#{pane_current_path}`, ...
+Status tokens: `#S` session, `#W` window, `#I` index, `#P` pane, `#T` title, `#H` host / `#h` short host, `#F/#D` cwd/path, `#C` attached clients, `##` literal `#`. Long forms work too: `#{session_name}`, `#{window_name}`, `#{pane_current_path}`, ... `#(cmd)` runs a shell command and shows its first line, refreshed every `status-interval` (e.g. `status-right=#(date +%H:%M) #H`).
 
 Resize: `prefix + H/J/K/L` (repeatable within 500ms, no re-prefix) or Shift+arrows. Mouse drag on a border resizes splits.
 
