@@ -33,6 +33,41 @@ pub fn cpWidth(cp: u21) u2 {
         return 1;
 }
 
+/// One graphics/image command, protocol-agnostic (kitty today, sixel and
+/// others later). `ESC _ G key=value,... ; payload ESC \` is the kitty form.
+pub const GraphicsCmd = struct {
+    action: u8 = 0,
+    id: u32 = 0,
+    cols: u16 = 0,
+    rows: u16 = 0,
+    format: u8 = 0,
+    more: bool = false,
+};
+
+/// Parse a `key=value,...` graphics header (kitty syntax); null when malformed.
+pub fn parseGraphicsHeader(header: []const u8) ?GraphicsCmd {
+    var cmd = GraphicsCmd{};
+    var it = std.mem.splitScalar(u8, header, ',');
+    while (it.next()) |kv| {
+        if (kv.len == 0) continue;
+        if (kv.len < 3 or kv[1] != '=') return null;
+        if (kv[0] == 'a') { // action is a letter (T, q, d, ...)
+            cmd.action = kv[2];
+            continue;
+        }
+        const v = std.fmt.parseInt(u32, kv[2..], 10) catch return null;
+        switch (kv[0]) {
+            'i' => cmd.id = v,
+            'c' => cmd.cols = std.math.cast(u16, v) orelse return null,
+            'r' => cmd.rows = std.math.cast(u16, v) orelse return null,
+            'f' => cmd.format = std.math.cast(u8, v) orelse return null,
+            'm' => cmd.more = v == 1,
+            else => {}, // s, v, t, p, x, y, z, q, C ... not modelled yet
+        }
+    }
+    return cmd;
+}
+
 /// Repair wide-char halves left without their partner in one line.
 fn repairLine(cells: []Cell) void {
     var x: usize = 0;
@@ -4245,4 +4280,19 @@ test "DEC private modes are tracked and reported" {
         try g.feed(std.fmt.bufPrint(&buf, "\x1b[?{d}l", .{cs.mode}) catch unreachable, &resp);
         try std.testing.expect(!cs.get(g));
     }
+}
+
+test "parseGraphicsHeader reads the common keys" {
+    const cmd = parseGraphicsHeader("a=T,f=24,s=2,v=2,c=2,r=1,i=7,m=1").?;
+    try std.testing.expectEqual(@as(u8, 'T'), cmd.action);
+    try std.testing.expectEqual(@as(u32, 7), cmd.id);
+    try std.testing.expectEqual(@as(u16, 2), cmd.cols);
+    try std.testing.expectEqual(@as(u16, 1), cmd.rows);
+    try std.testing.expectEqual(@as(u8, 24), cmd.format);
+    try std.testing.expect(cmd.more);
+    try std.testing.expectEqual(@as(u8, 0), parseGraphicsHeader("").?.action); // empty = defaults
+    try std.testing.expect(parseGraphicsHeader("mystery") == null);
+    try std.testing.expect(parseGraphicsHeader("a=") == null); // action needs a value
+    try std.testing.expect(parseGraphicsHeader("i=x") == null); // non-numeric
+    try std.testing.expect(parseGraphicsHeader("c=70000") == null); // out of u16
 }
