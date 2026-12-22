@@ -891,7 +891,7 @@ pub const Server = struct {
                 const hlen: usize = if (g.history) |h| h.len else 0;
                 const off: usize = if (sess.copy) |cp| if (cp.pane == pl.id) @min(cp.offset, hlen) else 0 else 0;
                 const img_start = img_store.items.len;
-                const top: usize = hlen - @min(off, hlen);
+                const top: usize = (if (g.history) |h| @as(usize, @intCast(h.total)) else 0) - @min(off, hlen);
                 for (g.images.items) |im| {
                     if (im.line < top or im.line >= top + g.rows) continue;
                     img_store.appendAssumeCapacity(.{ .id = im.id, .line = im.line - top, .col = im.col, .cols = im.cols, .rows = im.rows });

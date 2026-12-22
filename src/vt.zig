@@ -1915,11 +1915,13 @@ pub const Grid = struct {
         const payload = g.gfx_payload.items;
         switch (cmd.action) {
             'q' => {
+                // The grid can hold and replay images; whether the outer
+                // terminal draws them is a client concern (placeholder if not).
                 var tmp: [64]u8 = undefined;
                 const s = if (cmd.id != 0)
-                    (std.fmt.bufPrint(&tmp, "\x1b_Gi={d};ENOTSUP\x1b\\", .{cmd.id}) catch return)
+                    (std.fmt.bufPrint(&tmp, "\x1b_Gi={d};OK\x1b\\", .{cmd.id}) catch return)
                 else
-                    (std.fmt.bufPrint(&tmp, "\x1b_G;ENOTSUP\x1b\\", .{}) catch return);
+                    (std.fmt.bufPrint(&tmp, "\x1b_G;OK\x1b\\", .{}) catch return);
                 try resp.appendSlice(alloc, s);
             },
             't', 'T' => {
@@ -1980,7 +1982,9 @@ pub const Grid = struct {
         g.image_data.append(g.alloc, .{ .id = cmd.id, .format = cmd.format, .src_w = cmd.src_w, .src_h = cmd.src_h, .partial = cmd.more, .data = dup }) catch g.alloc.free(dup);
     }
     fn placeImage(g: *Grid, cmd: GraphicsCmd) void {
-        const hlen: usize = if (g.history) |h| h.len else 0;
+        // Anchor to the monotonic line number (total pushed), not the retained
+        // history length: ids then survive history drops and scroll with content.
+        const base: usize = if (g.history) |h| @intCast(h.total) else 0;
         // No cell size here: guess a 8x16 cell from the source pixels when the
         // app omitted c/r (kitty would use the real font metrics).
         const cols: u16 = if (cmd.cols != 0) cmd.cols else @max(cmd.src_w / 8, 1);
@@ -1988,7 +1992,7 @@ pub const Grid = struct {
         if (g.images.items.len >= 32) _ = g.images.orderedRemove(0); // bound memory
         g.images.append(g.alloc, .{
             .id = cmd.id,
-            .line = hlen + g.cy,
+            .line = base + g.cy,
             .col = @intCast(@min(g.cx, g.cols - 1)),
             .cols = @min(cols, g.cols),
             .rows = @min(rows, g.rows),
@@ -4472,13 +4476,29 @@ test "parseGraphicsHeader reads the common keys" {
     try std.testing.expect(parseGraphicsHeader("c=70000") == null); // out of u16
 }
 
+test "image placements anchor to the monotonic line counter" {
+    const g = try Grid.init(std.testing.allocator, 4, 2);
+    defer g.deinit();
+    g.history_limit = 2;
+    try g.enableHistory();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(std.testing.allocator);
+    try g.feed("a\r\nb\r\nc\r\nd\r\ne", &resp); // scroll past the 2-line ring
+    const h = &g.history.?;
+    try std.testing.expect(h.total > h.len); // oldest lines were dropped
+    try g.feed("\x1b_Ga=T,i=3,c=1,r=1;AAAA\x1b\\", &resp);
+    try std.testing.expectEqual(@as(usize, @intCast(h.total)) + g.cy, g.images.items[0].line);
+    try g.feed("\r\nf\r\ng\r\nh", &resp); // the anchored line scrolls off
+    try std.testing.expect(g.images.items[0].line < g.history.?.total);
+}
+
 test "APC graphics query is answered and payloads stored" {
     const g = try Grid.init(std.testing.allocator, 4, 2);
     defer g.deinit();
     var resp = std.ArrayList(u8).empty;
     defer resp.deinit(std.testing.allocator);
     try g.feed("\x1b_Ga=q,i=7;\x1b\\", &resp);
-    try std.testing.expectEqualStrings("\x1b_Gi=7;ENOTSUP\x1b\\", resp.items);
+    try std.testing.expectEqualStrings("\x1b_Gi=7;OK\x1b\\", resp.items);
     resp.clearRetainingCapacity();
     try g.feed("\x1b_Ga=t,i=7,f=100,s=8,v=16;AAAA\x1b\\", &resp); // transmit only, no reply
     try std.testing.expectEqual(@as(usize, 0), resp.items.len);
@@ -4490,7 +4510,7 @@ test "APC graphics query is answered and payloads stored" {
     try g.feed("\x1b_Ga=t,i=7,m=0;CC\x1b\\", &resp); // chunk 2 finishes
     try std.testing.expectEqualStrings("AAAABBBBCC", g.image_data.items[0].data);
     try g.feed("\x1b_Ga=q;\x1b\\", &resp); // no id
-    try std.testing.expectEqualStrings("\x1b_G;ENOTSUP\x1b\\", resp.items);
+    try std.testing.expectEqualStrings("\x1b_G;OK\x1b\\", resp.items);
     try g.feed("\x1b_Ga=T,i=1,c=4,r=2;DDDD\x1b\\", &resp); // display: placed
     try std.testing.expectEqual(@as(usize, 1), g.images.items.len);
     try std.testing.expectEqual(@as(u32, 1), g.images.items[0].id);
