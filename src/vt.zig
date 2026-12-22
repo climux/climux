@@ -1934,9 +1934,18 @@ pub const Grid = struct {
                 try resp.appendSlice(alloc, s);
             },
             't', 'T' => {
-                g.gfx_last_id = cmd.id;
-                g.storeImage(cmd, payload);
-                if (cmd.action == 'T' and !cmd.more) g.placeImage(cmd);
+                var c2 = cmd;
+                if (c2.id == 0) {
+                    // id-less images: mint one, but keep appending to a partial transmission
+                    var continuing = false;
+                    for (g.image_data.items) |imd| {
+                        if (imd.id == g.gfx_last_id and imd.partial) continuing = true;
+                    }
+                    c2.id = if (continuing) g.gfx_last_id else g.nextGfxId();
+                    g.gfx_last_id = c2.id;
+                } else g.gfx_last_id = c2.id;
+                g.storeImage(c2, payload);
+                if (c2.action == 'T' and !c2.more) g.placeImage(c2);
             },
             'p' => g.placeImage(cmd),
             0 => if (payload.len > 0) g.storeImage(cmd, payload), // continuation chunk (m=1/m=0 only)
@@ -1978,14 +1987,18 @@ pub const Grid = struct {
         }
         return .{ .w = if (vals[2] > 0) vals[2] else 8, .h = if (vals[3] > 0) vals[3] else 16 };
     }
+    fn nextGfxId(g: *Grid) u32 {
+        const id = g.gfx_next_id;
+        g.gfx_next_id +%= 1;
+        if (g.gfx_next_id == 0) g.gfx_next_id = 1;
+        return id;
+    }
     /// Keep the sixel payload under a synthetic id and place it at the cursor.
     fn sixelReply(g: *Grid) void {
         const payload = g.gfx_payload.items;
         if (payload.len == 0) return;
         const dims = sixelSize(payload);
-        const id = g.gfx_next_id;
-        g.gfx_next_id +%= 1;
-        if (g.gfx_next_id == 0) g.gfx_next_id = 1;
+        const id = g.nextGfxId();
         const cmd = GraphicsCmd{
             .action = 't',
             .id = id,
@@ -4591,6 +4604,19 @@ test "image placements anchor to the monotonic line counter" {
     try std.testing.expectEqual(@as(usize, @intCast(h.total)) + g.cy, g.images.items[0].line);
     try g.feed("\r\nf\r\ng\r\nh", &resp); // the anchored line scrolls off
     try std.testing.expect(g.images.items[0].line < g.history.?.total);
+}
+
+test "id-less images get distinct synthetic ids" {
+    const g = try Grid.init(std.testing.allocator, 4, 2);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(std.testing.allocator);
+    try g.feed("\x1b_Ga=T,c=1,r=1;AAAA\x1b\\", &resp);
+    try g.feed("\x1b_Ga=T,c=1,r=1;BBBB\x1b\\", &resp);
+    try std.testing.expectEqual(@as(usize, 2), g.image_data.items.len);
+    try std.testing.expect(g.image_data.items[0].id != g.image_data.items[1].id);
+    try std.testing.expectEqual(@as(usize, 2), g.images.items.len);
+    try std.testing.expect(g.images.items[0].id != g.images.items[1].id);
 }
 
 test "APC graphics query is answered and payloads stored" {
