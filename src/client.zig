@@ -427,6 +427,15 @@ fn windowIndexFromLabel(label: []const u8, base_index: u16) ?u16 {
     return if (n >= base_index) n - base_index else n;
 }
 
+/// Cached output of one `#(...)` status command.
+const StatusCmd = struct { cmd: []u8, out: []u8 };
+
+/// First line of a command's output, without the trailing CR.
+fn statusFirstLine(s: []const u8) []const u8 {
+    const line = s[0 .. std.mem.indexOfScalar(u8, s, '\n') orelse s.len];
+    return std.mem.trimEnd(u8, line, "\r");
+}
+
 /// Append the part of `text` that fits in the remaining columns (on a UTF-8 boundary).
 fn appendClipped(out: *std.ArrayList(u8), alloc: std.mem.Allocator, text: []const u8, col_used: *usize, cols: usize) !void {
     const avail = cols -| col_used.*;
@@ -842,6 +851,13 @@ test "reverse history search walks older matches" {
     cl.hist_idx += 1;
     cl.histSearchStep(a); // no older match: keeps the last one
     try std.testing.expectEqualStrings("split", cl.command_query.items);
+}
+
+test "status command output keeps only the first line" {
+    try std.testing.expectEqualStrings("hi there", statusFirstLine("hi there\nsecond\n"));
+    try std.testing.expectEqualStrings("crlf", statusFirstLine("crlf\r\nx"));
+    try std.testing.expectEqualStrings("", statusFirstLine(""));
+    try std.testing.expectEqualStrings("one", statusFirstLine("one"));
 }
 
 test "windowIndexFromLabel parses tab labels" {
@@ -2366,6 +2382,7 @@ const Client = struct {
     status_left: []const u8 = "",
     status_right: []const u8 = "",
     status_interval: u16 = 15,
+    status_cmds: std.ArrayList(StatusCmd) = .empty, // `#(...)` output, refreshed per status-interval
     readonly: bool = false,
     got_snapshot: bool = false,
     visual_bell: bool = false, // flash the status row instead of BEL
@@ -2568,6 +2585,42 @@ fn utf8Cols(s: []const u8) usize {
         return w;
     }
 
+    fn statusCmdOut(self: *const Client, cmd: []const u8) ?[]const u8 {
+        for (self.status_cmds.items) |e| if (std.mem.eql(u8, e.cmd, cmd)) return e.out;
+        return null;
+    }
+
+    /// Run (or re-run) every `#(...)` command in the status templates. Drawing
+    /// only reads the cache, so a slow command can never block the UI mid-frame.
+    fn refreshStatusCmds(self: *Client, io: std.Io) void {
+        for ([_][]const u8{ self.status_left, self.status_right }) |tpl| {
+            var i: usize = 0;
+            while (i + 1 < tpl.len) : (i += 1) {
+                if (tpl[i] != '#' or tpl[i + 1] != '(') continue;
+                const j = std.mem.indexOfScalarPos(u8, tpl, i + 2, ')') orelse break;
+                const cmd = tpl[i + 2 .. j];
+                if (cmd.len > 0 and self.statusCmdOut(cmd) == null) {
+                    const cmd_dup = self.alloc.dupe(u8, cmd) catch return;
+                    const o = self.alloc.dupe(u8, "") catch { self.alloc.free(cmd_dup); return; };
+                    self.status_cmds.append(self.alloc, .{ .cmd = cmd_dup, .out = o }) catch { self.alloc.free(cmd_dup); self.alloc.free(o); return; };
+                }
+                i = j;
+            }
+        }
+        for (self.status_cmds.items) |*e| {
+            const res = std.process.run(self.alloc, io, .{
+                .argv = &.{ "/bin/sh", "-c", e.cmd },
+                .stdout_limit = .limited(4096),
+                .stderr_limit = .limited(1024),
+            }) catch continue;
+            defer self.alloc.free(res.stdout);
+            defer self.alloc.free(res.stderr);
+            const copy = self.alloc.dupe(u8, statusFirstLine(res.stdout)) catch continue;
+            self.alloc.free(e.out);
+            e.out = copy;
+        }
+    }
+
     fn statusLeftWidth(self: *const Client) usize {
         if (self.status_left.len == 0) return utf8Cols(self.name) + 3; // "[name] "
         var w: usize = 0;
@@ -2575,6 +2628,13 @@ fn utf8Cols(s: []const u8) usize {
         while (i < self.status_left.len) {
             if (i + 1 < self.status_left.len and self.status_left[i] == '#') {
                 const tok = self.status_left[i + 1];
+                if (tok == '(') {
+                    if (std.mem.indexOfScalarPos(u8, self.status_left, i + 2, ')')) |j| {
+                        if (self.statusCmdOut(self.status_left[i + 2 .. j])) |o| w += utf8Cols(o);
+                        i = j + 1;
+                        continue;
+                    }
+                }
                 if (tok == 'S') { w += utf8Cols(self.name); i += 2; continue; }
                 if (tok == 'C') { var cb0: [8]u8 = undefined; const cs0: []const u8 = std.fmt.bufPrint(&cb0, "{d}", .{self.clients}) catch "0"; w += cs0.len; i += 2; continue; }
                 if (tok == 'W') { const wname: []const u8 = if (self.win < self.win_names.items.len) self.win_names.items[self.win] else ""; w += utf8Cols(wname); i += 2; continue; }
@@ -3073,6 +3133,13 @@ fn statusPad(avail: usize, label_len: usize, show: usize) usize {
             while (i < self.status_left.len and col_used < self.cols) {
                 if (i + 1 < self.status_left.len and self.status_left[i] == '#') {
                     const tok = self.status_left[i + 1];
+                    if (tok == '(') {
+                        if (std.mem.indexOfScalarPos(u8, self.status_left, i + 2, ')')) |j| {
+                            if (self.statusCmdOut(self.status_left[i + 2 .. j])) |o| try appendClipped(&out, self.alloc, o, &col_used, self.cols);
+                            i = j + 1;
+                            continue;
+                        }
+                    }
                     if (tok == 'S') {
                         try appendClipped(&out, self.alloc, self.name, &col_used, self.cols);
                         i += 2;
@@ -3230,6 +3297,17 @@ fn statusPad(avail: usize, label_len: usize, show: usize) usize {
             while (i < right_src.len and rlen < rbuf.len) {
                 if (i + 1 < right_src.len and right_src[i] == '#') {
                     const tok = right_src[i + 1];
+                    if (tok == '(') {
+                        if (std.mem.indexOfScalarPos(u8, right_src, i + 2, ')')) |j| {
+                            if (self.statusCmdOut(right_src[i + 2 .. j])) |o| {
+                                const n = @min(o.len, rbuf.len - rlen);
+                                @memcpy(rbuf[rlen..][0..n], o[0..n]);
+                                rlen += n;
+                            }
+                            i = j + 1;
+                            continue;
+                        }
+                    }
                     if (tok == 'S') {
                         const n = @min(self.name.len, rbuf.len - rlen);
                         @memcpy(rbuf[rlen..][0..n], self.name[0..n]);
@@ -3756,6 +3834,8 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
         cl.paste_buf.deinit(alloc);
         cl.mouse_carry.deinit(alloc);
         cl.draw_buf.deinit(alloc);
+        for (cl.status_cmds.items) |e| { alloc.free(e.cmd); alloc.free(e.out); }
+        cl.status_cmds.deinit(alloc);
     }
     var inbuf = std.ArrayList(u8).empty;
     defer inbuf.deinit(alloc);
@@ -3765,6 +3845,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
     var stdinbuf: [8192]u8 = undefined;
     var exit_msg: ?[]const u8 = null;
     defer if (exit_msg) |m| alloc.free(m); // "" is a no-op in Allocator.free
+    cl.refreshStatusCmds(io);
 
     outer: while (exit_msg == null) {
         var pfds = [_]std.posix.pollfd{
@@ -3777,6 +3858,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
         const prc = std.posix.poll(&pfds, timeout_ms) catch continue;
         if (prc == 0) {
             if (cl.prefix and cl.prefix_repeat) { cl.prefix = false; cl.prefix_repeat = false; }
+            if (cl.status_interval != 0) cl.refreshStatusCmds(io);
             if (cl.got_snapshot) cl.drawAll() catch {};
             continue;
         }
