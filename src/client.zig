@@ -417,6 +417,16 @@ fn nextCp(buf: []const u8, i: usize) usize {
     return j;
 }
 
+/// Recover the window index from a status tab label like " 2:vim!Z ".
+fn windowIndexFromLabel(label: []const u8, base_index: u16) ?u16 {
+    const t = std.mem.trimStart(u8, label, " ");
+    var i: usize = 0;
+    while (i < t.len and std.ascii.isDigit(t[i])) i += 1;
+    if (i == 0) return null;
+    const n = std.fmt.parseInt(u16, t[0..i], 10) catch return null;
+    return if (n >= base_index) n - base_index else n;
+}
+
 fn containsIgnoreCase(hay: []const u8, needle: []const u8) bool {
     if (needle.len == 0) return true;
     if (needle.len > hay.len) return false;
@@ -798,6 +808,37 @@ test "command history recalls older commands" {
     }
     try std.testing.expectEqual(max_prompt_history, cl.command_history.items.len); // capped
     try std.testing.expectEqualStrings("c10", cl.command_history.items[0]);
+}
+
+test "reverse history search walks older matches" {
+    const a = std.testing.allocator;
+    var cl = Client{ .alloc = a };
+    defer {
+        for (cl.command_history.items) |h| a.free(h);
+        cl.command_history.deinit(a);
+        cl.command_query.deinit(a);
+        cl.hist_query.deinit(a);
+        cl.hist_saved.deinit(a);
+    }
+    cl.pushCommandHistory(a, "split");
+    cl.pushCommandHistory(a, "new-window");
+    cl.pushCommandHistory(a, "split-h");
+    cl.hist_query.appendSlice(a, "split") catch {};
+    cl.histSearchRestart(a);
+    try std.testing.expectEqualStrings("split-h", cl.command_query.items);
+    cl.hist_idx += 1;
+    cl.histSearchStep(a);
+    try std.testing.expectEqualStrings("split", cl.command_query.items);
+    cl.hist_idx += 1;
+    cl.histSearchStep(a); // no older match: keeps the last one
+    try std.testing.expectEqualStrings("split", cl.command_query.items);
+}
+
+test "windowIndexFromLabel parses tab labels" {
+    try std.testing.expectEqual(@as(?u16, 0), windowIndexFromLabel(" 0:bash ", 0));
+    try std.testing.expectEqual(@as(?u16, 2), windowIndexFromLabel(" 3:vim!Z ", 1));
+    try std.testing.expectEqual(@as(?u16, 1), windowIndexFromLabel(" 1# ", 0)); // unnamed window
+    try std.testing.expectEqual(@as(?u16, null), windowIndexFromLabel("no digits", 0));
 }
 
 test "search history recalls older queries" {
@@ -2241,7 +2282,7 @@ const help_lines = [_][]const u8{
     " H/J/K/L resize (repeatable) ",
     " z zoom  o rotate  space lay ",
     " [ copy  ] paste  / search   ",
-    " : cmd  q panes  s/w sessions",
+    " : cmd  q panes  s sessions  w windows",
     " ! break  {/} swap  ; last-p ",
     " d detach  R respawn  x/&kill",
     " Ctrl-L redraw  mouse: click ",
@@ -2323,7 +2364,7 @@ const Client = struct {
     early_err: ?[]u8 = null,
     menu: ?Menu = null,
     menu_input: MenuInput = .{},
-    menu_kind: enum { none, actions, sessions, window_tab, buffers } = .none,
+    menu_kind: enum { none, actions, sessions, windows, window_tab, buffers } = .none,
     menu_window: u16 = 0,
     menu_owned_items: std.ArrayList(MenuItem) = .empty,
     menu_owned_labels: std.ArrayList([]u8) = .empty,
@@ -2363,6 +2404,10 @@ const Client = struct {
     command_query: std.ArrayList(u8) = .empty,
     command_cursor: usize = 0, // edit position inside command_query
     last_command: std.ArrayList(u8) = .empty,
+    hist_search: bool = false,
+    hist_query: std.ArrayList(u8) = .empty,
+    hist_saved: std.ArrayList(u8) = .empty,
+    hist_idx: usize = 0,
 
     paste_capturing: bool = false,
     paste_state: u8 = 0,
@@ -2449,6 +2494,25 @@ const Client = struct {
         }
         self.menu_input = .{};
         self.menu_kind = .sessions;
+    }
+
+    /// Window chooser: one filtered row per window, Enter selects.
+    fn openWindowMenu(self: *Client, anchor_x: u16, anchor_y: u16) !void {
+        self.clearMenu();
+        if (self.win_count == 0) return;
+        var tbuf: [96]u8 = undefined;
+        for (0..@as(usize, self.win_count)) |wi| {
+            const t = self.tabText(@intCast(wi), &tbuf);
+            const dup = try self.alloc.dupe(u8, t);
+            errdefer self.alloc.free(dup);
+            try self.menu_owned_labels.append(self.alloc, dup);
+        }
+        self.menu = .{ .items = &.{}, .selected = 0, .x = anchor_x, .y = anchor_y };
+        self.menu_filter.clearRetainingCapacity();
+        self.filterSessionMenu();
+        if (self.win < self.menu.?.items.len) self.menu.?.selected = self.win;
+        self.menu_input = .{};
+        self.menu_kind = .windows;
     }
 
     /// #h: hostname up to the first dot (tmux short form).
@@ -2750,6 +2814,33 @@ fn statusPad(avail: usize, label_len: usize, show: usize) usize {
         }
         self.command_cursor = self.command_query.items.len;
         return true;
+    }
+
+    fn histSearchRestart(self: *Client, alloc: std.mem.Allocator) void {
+        self.hist_idx = 0;
+        self.histSearchStep(alloc);
+    }
+
+    /// Show the newest history entry (at/older than hist_idx) containing hist_query.
+    fn histSearchStep(self: *Client, alloc: std.mem.Allocator) void {
+        if (self.hist_query.items.len == 0) return;
+        while (self.hist_idx < self.command_history.items.len) {
+            const h = self.command_history.items[self.command_history.items.len - 1 - self.hist_idx];
+            if (std.mem.indexOf(u8, h, self.hist_query.items) != null) {
+                self.command_query.clearRetainingCapacity();
+                self.command_query.appendSlice(alloc, h) catch {};
+                self.command_cursor = self.command_query.items.len;
+                return;
+            }
+            self.hist_idx += 1;
+        }
+    }
+
+    fn histSearchCancel(self: *Client, alloc: std.mem.Allocator) void {
+        self.hist_search = false;
+        self.command_query.clearRetainingCapacity();
+        self.command_query.appendSlice(alloc, self.hist_saved.items) catch {};
+        self.command_cursor = self.command_query.items.len;
     }
 
     fn searchDirBits(self: *Client) u8 {
@@ -3309,11 +3400,18 @@ fn statusPad(avail: usize, label_len: usize, show: usize) usize {
             try out.appendSlice(self.alloc, "\x1b[0m");
         } else if (self.command_mode) {
             const msg = "\x1b[0;1m";
-            const sr = std.fmt.bufPrint(&tmp, "\x1b[{d};1H{s}:", .{ srow, msg }) catch "";
+            const sr = std.fmt.bufPrint(&tmp, "\x1b[{d};1H{s}", .{ srow, msg }) catch "";
             try out.appendSlice(self.alloc, sr);
+            var hpbuf: [192]u8 = undefined;
+            const prompt: []const u8 = if (self.hist_search)
+                (std.fmt.bufPrint(&hpbuf, "(reverse-i-search)`{s}': ", .{self.hist_query.items}) catch "(reverse-i-search): ")
+            else
+                ":";
+            try out.appendSlice(self.alloc, prompt);
             const cv = self.commandView();
-            try out.appendSlice(self.alloc, self.command_query.items[cv.start..cv.end]);
-            const used: usize = 1 + utf8Cols(self.command_query.items[cv.start..cv.end]);
+            const shown = self.command_query.items[cv.start..cv.end];
+            try out.appendSlice(self.alloc, shown);
+            const used: usize = utf8Cols(prompt) + utf8Cols(shown);
             if (used < self.cols) for (used..self.cols) |_| try out.append(self.alloc, ' ');
             try out.appendSlice(self.alloc, "\x1b[0m");
         } else if (self.confirm_mode) {
@@ -3360,7 +3458,12 @@ fn statusPad(avail: usize, label_len: usize, show: usize) usize {
         } else if (self.command_mode) {
             const cv = self.commandView();
             const cc = @min(self.command_cursor, cv.end);
-            const cur_col: u16 = @intCast(@min(2 + utf8Cols(self.command_query.items[cv.start..cc]), @as(usize, self.cols)));
+            var hpbuf: [192]u8 = undefined;
+            const pw: usize = if (self.hist_search)
+                utf8Cols(std.fmt.bufPrint(&hpbuf, "(reverse-i-search)`{s}': ", .{self.hist_query.items}) catch "(reverse-i-search): ")
+            else
+                1;
+            const cur_col: u16 = @intCast(@min(pw + 1 + utf8Cols(self.command_query.items[cv.start..cc]), @as(usize, self.cols)));
             const cs = std.fmt.bufPrint(&tmp, "\x1b[{d};{d}H\x1b[?25h", .{ srow, cur_col }) catch "";
             try out.appendSlice(self.alloc, cs);
         } else if (self.confirm_mode) {
@@ -3649,6 +3752,8 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
         for (cl.command_history.items) |h| alloc.free(h);
         cl.command_history.deinit(alloc);
         cl.last_command.deinit(alloc);
+        cl.hist_query.deinit(alloc);
+        cl.hist_saved.deinit(alloc);
         cl.paste_buf.deinit(alloc);
         cl.mouse_carry.deinit(alloc);
         cl.draw_buf.deinit(alloc);
@@ -3743,6 +3848,19 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                                         exit_msg = "";
                                         break :outer;
                                     }
+                                    cl.drawAll() catch {};
+                                } else if (cl.menu_kind == .windows) {
+                                    if (cl.menu) |menu| {
+                                        if (idx < menu.items.len) {
+                                            if (windowIndexFromLabel(menu.items[idx].label, cl.base_index)) |wn| {
+                                                var p: [3]u8 = undefined;
+                                                p[0] = @intFromEnum(protocol.Action.select_window);
+                                                std.mem.writeInt(u16, p[1..3], wn, .little);
+                                                sendFrame(alloc, fd, .action, &p) catch {};
+                                            }
+                                        }
+                                    }
+                                    cl.clearMenu();
                                     cl.drawAll() catch {};
                                 } else if (cl.menu_kind == .window_tab) {
                                     const win_idx = cl.menu_window;
@@ -4059,15 +4177,44 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                         }
                         continue;
                     }
+                    if (cl.hist_search) {
+                        if (byte == 0x12) { // Ctrl-R again: older match
+                            cl.hist_idx += 1;
+                            cl.histSearchStep(alloc);
+                            cl.drawAll() catch {};
+                            continue;
+                        } else if (byte == 0x7f or byte == 0x08) {
+                            if (cl.hist_query.items.len > 0) {
+                                const np = prevCp(cl.hist_query.items, cl.hist_query.items.len);
+                                cl.hist_query.shrinkRetainingCapacity(np);
+                                cl.histSearchRestart(alloc);
+                            }
+                            cl.drawAll() catch {};
+                            continue;
+                        } else if (byte >= 0x20 and byte < 0x7f) {
+                            cl.hist_query.append(alloc, byte) catch {};
+                            cl.histSearchRestart(alloc);
+                            cl.drawAll() catch {};
+                            continue;
+                        } else if (byte == 0x1b) {
+                            cl.histSearchCancel(alloc); // then fall through to normal ESC handling
+                        } else if (byte == '\r' or byte == '\n') {
+                            cl.hist_search = false; // accept the match and submit it
+                        } else {
+                            cl.hist_search = false; // accept the match, handle the key normally
+                        }
+                    }
                     switch (byte) {
                         0x1b => { cl.command_esc = 1; },
                         0x03, 0x07 => {
                             cl.command_mode = false;
+                            cl.hist_search = false;
                             cl.drawAll() catch {};
                         },
                         0x04 => { // Ctrl-D: delete at cursor, or cancel when empty
                             if (cl.command_query.items.len == 0) {
                                 cl.command_mode = false;
+                                cl.hist_search = false;
                             } else {
                                 cl.cmdDeleteAt();
                             }
@@ -4077,6 +4224,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                             const line = cl.command_query.items;
                             if (line.len == 0) {
                                 cl.command_mode = false;
+                                cl.hist_search = false;
                                 cl.drawAll() catch {};
                                 continue;
                             }
@@ -4102,6 +4250,11 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                             }
                             if (std.mem.eql(u8, line, "choose-session") or std.mem.eql(u8, line, "choose-tree") or std.mem.eql(u8, line, "sessions") or std.mem.eql(u8, line, "list-sessions") or std.mem.eql(u8, line, "ls")) {
                                 cl.openSessionMenu(sock_path, 1, cl.rows) catch {};
+                                cl.drawAll() catch {};
+                                continue;
+                            }
+                            if (std.mem.eql(u8, line, "choose-window") or std.mem.eql(u8, line, "choosew")) {
+                                cl.openWindowMenu(1, cl.rows) catch {};
                                 cl.drawAll() catch {};
                                 continue;
                             }
@@ -4154,6 +4307,21 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                         },
                         0x10 => { // Ctrl-P older command
                             if (cl.recallCommand(alloc, true)) cl.drawAll() catch {};
+                        },
+                        0x12 => { // Ctrl-R reverse history search
+                            if (cl.command_history.items.len > 0) {
+                                if (!cl.hist_search) {
+                                    cl.hist_saved.clearRetainingCapacity();
+                                    cl.hist_saved.appendSlice(alloc, cl.command_query.items) catch {};
+                                    cl.hist_query.clearRetainingCapacity();
+                                    cl.hist_idx = 0;
+                                    cl.hist_search = true;
+                                } else {
+                                    cl.hist_idx += 1;
+                                }
+                                cl.histSearchStep(alloc);
+                                cl.drawAll() catch {};
+                            }
                         },
                         0x0e => { // Ctrl-N newer command, else clear the line
                             if (!cl.recallCommand(alloc, false) and cl.command_query.items.len > 0) {
@@ -4387,7 +4555,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                     continue;
                 }
                 if (cl.menu != null) {
-                    if (cl.menu_kind == .sessions and cl.menu_input.state == .normal) { // type to filter, but never mid escape sequence
+                    if ((cl.menu_kind == .sessions or cl.menu_kind == .windows) and cl.menu_input.state == .normal) { // type to filter, but never mid escape sequence
                         if (byte == 0x7f or byte == 0x08) {
                             if (cl.menu_filter.items.len > 0) {
                                 var fi: usize = cl.menu_filter.items.len - 1;
@@ -4469,6 +4637,17 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                                             sendFrame(alloc, fd, .detach, "") catch {};
                                             exit_msg = "";
                                             break :outer;
+                                        }
+                                        cl.drawAll() catch {};
+                                    } else if (cl.menu_kind == .windows) {
+                                        const lbl = if (idx < menu.items.len) menu.items[idx].label else "";
+                                        const wn = windowIndexFromLabel(lbl, cl.base_index);
+                                        cl.clearMenu();
+                                        if (wn) |widx| {
+                                            var p: [3]u8 = undefined;
+                                            p[0] = @intFromEnum(protocol.Action.select_window);
+                                            std.mem.writeInt(u16, p[1..3], widx, .little);
+                                            sendFrame(alloc, fd, .action, &p) catch {};
                                         }
                                         cl.drawAll() catch {};
                                     } else if (cl.menu_kind == .buffers) {
@@ -4698,8 +4877,12 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                         ' ' => try actions.append(alloc, @intFromEnum(protocol.Action.layout_next)),
                         'o' => try actions.append(alloc, @intFromEnum(protocol.Action.rotate_panes)),
                         'R' => try actions.append(alloc, @intFromEnum(protocol.Action.respawn_pane)),
-                        's', 'w' => {
+                        's' => {
                             cl.openSessionMenu(sock_path, 1, cl.rows) catch {};
+                            cl.drawAll() catch {};
+                        },
+                        'w' => {
+                            cl.openWindowMenu(1, cl.rows) catch {};
                             cl.drawAll() catch {};
                         },
                         '=' => {

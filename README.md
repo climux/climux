@@ -68,6 +68,7 @@ Prefix is `Ctrl-A` (change with `climux config set prefix C-b`).
 | `H J K L` or Shift+arrows | resize pane |
 | `c` | new window |
 | `n` / `p` / `Tab` | next / previous window |
+| `s` / `w` | session / window picker (type to filter) |
 | `0-9` | select window |
 | `,` / `$` | rename window / session |
 | `.` | move window to session |
@@ -92,6 +93,8 @@ Prefix is `Ctrl-A` (change with `climux config set prefix C-b`).
 ### Command prompt
 
 `:` runs a climux command without typing `climux`: e.g. `split -h`, `new-window -n work`, `rename-session dev`, `resize-pane -L 5`, `move-window -t other`.
+
+Line editing: `Ctrl-A`/`Ctrl-E` home/end, `Ctrl-K`/`Ctrl-U` kill to end/start, `Ctrl-W` delete word, `Tab` completes the command. `Ctrl-P`/`Ctrl-N` recall older/newer commands, and `Ctrl-R` starts a reverse history search (type to narrow, `Ctrl-R` again for an older match, `Enter` accepts, `Esc` cancels).
 
 ## Mouse
 
