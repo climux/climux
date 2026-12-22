@@ -275,14 +275,14 @@ pub fn parseHello(p: []const u8) !Hello {
 // name_len u16 + name, then per pane: id u32, x u16, y u16, w u16, h u16,
 // active u8, curx u16, cury u16, gcols u16, grows u16,
 // cur_fg u16, cur_bg u16, cur_attrs u8, scroll_top u16, scroll_bottom u16,
-// saved_cx u16, saved_cy u16, alt u8, pending_wrap u8, copy_offset u16,
+// saved_cx u16, saved_cy u16, alt u8, pending_wrap u8, copy_offset u32,
 // has_saved u8, [saved_main cells if has_saved], cells[grows*gcols]
 // each cell: cp u32, fg u16, bg u16, attrs u8 (9 bytes, little-endian).
 // copy_offset: 0 = live; > 0 = cells are the copy-mode viewport, that many
 // lines back from the bottom (the client suppresses pane_output meanwhile).
 pub const PaneSnap = struct {
     id: u32, x: u16, y: u16, w: u16, h: u16, active: bool, curx: u16, cury: u16,
-    grid_cols: u16, grid_rows: u16, cells: []vt.Cell, copy_offset: u16 = 0,
+    grid_cols: u16, grid_rows: u16, cells: []vt.Cell, copy_offset: u32 = 0,
     mouse_mode: u8 = 0, // vt.mouse_* bits: what the pane app asked for
     bracketed_paste: bool = false,
     cur_fg: u32 = vt.default_color, cur_bg: u32 = vt.default_color, cur_attrs: u8 = 0,
@@ -359,7 +359,7 @@ pub fn snapshotPayloadInto(alloc: std.mem.Allocator, b: *std.ArrayList(u8), s: S
         try w16(b, alloc, p.scroll_top); try w16(b, alloc, p.scroll_bottom);
         try w16(b, alloc, p.saved_cx); try w16(b, alloc, p.saved_cy);
         try b.append(alloc, @intFromBool(p.alt)); try b.append(alloc, @intFromBool(p.pending_wrap));
-        try w16(b, alloc, p.copy_offset);
+        try w32(b, alloc, p.copy_offset);
         try b.append(alloc, p.mouse_mode);
         try b.append(alloc, @intFromBool(p.bracketed_paste));
         try b.append(alloc, @intFromBool(p.saved_main != null));
@@ -500,7 +500,7 @@ pub fn parseSnapshot(alloc: std.mem.Allocator, p: []const u8) !Snapshot {
         const scroll_top = try r.rd16(); const scroll_bottom = try r.rd16();
         const saved_cx = try r.rd16(); const saved_cy = try r.rd16();
         const alt = (try r.rd8()) != 0; const pending_wrap = (try r.rd8()) != 0;
-        const copy_offset = try r.rd16();
+        const copy_offset = try r.rd32();
         const mouse_mode = try r.rd8();
         const bracketed_paste = (try r.rd8()) != 0;
         const has_saved = (try r.rd8()) != 0;
@@ -804,8 +804,8 @@ test "snapshot round-trip" {
     try std.testing.expectEqual(@as(u21, 'x'), back.panes[0].cells[0].cp);
     try std.testing.expectEqual(@as(u32, 9), back.panes[0].cells[0].fg);
     try std.testing.expectEqual(@as(u8, 1), back.panes[0].cells[0].attrs);
-    try std.testing.expectEqual(@as(u16, 0), back.panes[0].copy_offset); // default preserved
-    try std.testing.expectEqual(@as(u16, 5), back.panes[1].copy_offset); // nonzero preserved
+    try std.testing.expectEqual(@as(u32, 0), back.panes[0].copy_offset); // default preserved
+    try std.testing.expectEqual(@as(u32, 5), back.panes[1].copy_offset); // nonzero preserved
     try std.testing.expectEqual(@as(u8, 0b101), back.panes[0].mouse_mode);
     try std.testing.expectEqual(@as(u8, 0), back.panes[1].mouse_mode); // default preserved
     try std.testing.expect(back.panes[0].copy_view != null);
@@ -845,8 +845,8 @@ test "parseSnapshot clamps out-of-range cell codepoints" {
     const snap = Snapshot{ .cols = 1, .rows = 1, .active_win = 0, .win_count = 1, .name = "s", .panes = &panes, .cwd = "" };
     const payload = try snapshotPayload(a, snap);
     defer a.free(payload);
-    // header (12) + name "s" (1) + fixed pane fields (45) = first cell
-    const cell0 = 58;
+    // header (12) + name "s" (1) + fixed pane fields (47) = first cell
+    const cell0 = 60;
     std.mem.writeInt(u32, payload[cell0..][0..4], 0xFFFFFFFF, .little); // first cell's cp
     const back = try parseSnapshot(a, payload);
     defer {

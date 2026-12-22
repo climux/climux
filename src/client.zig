@@ -273,7 +273,7 @@ const PaneState = struct {
     h: u16,
     active: bool,
     grid: *vt.Grid,
-    copy_offset: u16 = 0, // > 0: cells are the copy-mode viewport, suppress output
+    copy_offset: u32 = 0, // > 0: cells are the copy-mode viewport, suppress output
     copy_view: ?protocol.CopyView = null, // selection rect + copy cursor (viewport coords)
     mouse_mode: u8 = 0, // app-requested mouse tracking bits (vt.mouse_*)
     bracketed_paste: bool = false,
@@ -427,6 +427,15 @@ fn windowIndexFromLabel(label: []const u8, base_index: u16) ?u16 {
     return if (n >= base_index) n - base_index else n;
 }
 
+/// Append the part of `text` that fits in the remaining columns (on a UTF-8 boundary).
+fn appendClipped(out: *std.ArrayList(u8), alloc: std.mem.Allocator, text: []const u8, col_used: *usize, cols: usize) !void {
+    const avail = cols -| col_used.*;
+    var take: usize = @min(text.len, avail);
+    while (take > 0 and take < text.len and (text[take] & 0xC0) == 0x80) take -= 1;
+    try out.appendSlice(alloc, text[0..take]);
+    col_used.* += take;
+}
+
 fn containsIgnoreCase(hay: []const u8, needle: []const u8) bool {
     if (needle.len == 0) return true;
     if (needle.len > hay.len) return false;
@@ -450,6 +459,7 @@ fn drawPaneRows(out: *std.ArrayList(u8), alloc: std.mem.Allocator, p: PaneState,
         const gw: usize = @min(p.grid.cols, p.w);
         for (0..gw) |dx| {
             var cell = p.grid.cellAt(dx, dy);
+            if (cell.cp == 0 and dx > 0) continue; // wide-char continuation: the lead already covers 2 columns
             if (p.copy_view) |sv| {
                 if (dy >= sv.sel_row_start and dy <= sv.sel_row_end) {
                     const in_sel = if (!sv.linear)
@@ -2961,13 +2971,10 @@ fn statusPad(avail: usize, label_len: usize, show: usize) usize {
                     (std.fmt.bufPrint(&tbuf, " {d}{s}{s}{s} ", .{ p.id, indicator, z, cm }) catch continue);
                 var maxb: usize = @min(label.len, @as(usize, p.w));
                 while (maxb > 0 and maxb < label.len and (label[maxb] & 0xC0) == 0x80) maxb -= 1;
-                var ti2: usize = 0;
-                while (ti2 < maxb) : (ti2 += 1) {
-                    const sx = std.fmt.bufPrint(&tmp, "\x1b[{d};{d}H", .{ by + 1 + yoff, p.x + 1 + @as(u16, @intCast(ti2)) }) catch break;
-                    try out.appendSlice(self.alloc, sx);
-                    try out.appendSlice(self.alloc, if (p.active) "\x1b[0;1;32m" else "\x1b[0;90m");
-                    try out.append(self.alloc, label[ti2]);
-                }
+                const sx = std.fmt.bufPrint(&tmp, "\x1b[{d};{d}H", .{ by + 1 + yoff, p.x + 1 }) catch continue;
+                try out.appendSlice(self.alloc, sx);
+                try out.appendSlice(self.alloc, if (p.active) "\x1b[0;1;32m" else "\x1b[0;90m");
+                try out.appendSlice(self.alloc, label[0..maxb]);
             }
         }
         for (self.panes.items) |p| {
@@ -3063,65 +3070,56 @@ fn statusPad(avail: usize, label_len: usize, show: usize) usize {
         var col_used: usize = 0;
         if (self.status_left.len > 0) {
             var i: usize = 0;
-            while (i < self.status_left.len) {
+            while (i < self.status_left.len and col_used < self.cols) {
                 if (i + 1 < self.status_left.len and self.status_left[i] == '#') {
                     const tok = self.status_left[i + 1];
                     if (tok == 'S') {
-                        try out.appendSlice(self.alloc, self.name);
-                        col_used += self.name.len;
+                        try appendClipped(&out, self.alloc, self.name, &col_used, self.cols);
                         i += 2;
                         continue;
                     } else if (tok == 'C') {
                         var cb1: [8]u8 = undefined;
                         const cs1: []const u8 = std.fmt.bufPrint(&cb1, "{d}", .{self.clients}) catch "0";
-                        try out.appendSlice(self.alloc, cs1);
-                        col_used += cs1.len;
+                        try appendClipped(&out, self.alloc, cs1, &col_used, self.cols);
                         i += 2;
                         continue;
                     } else if (tok == 'W') {
                         const wname: []const u8 = if (self.win < self.win_names.items.len) self.win_names.items[self.win] else "";
-                        try out.appendSlice(self.alloc, wname);
-                        col_used += wname.len;
+                        try appendClipped(&out, self.alloc, wname, &col_used, self.cols);
                         i += 2;
                         continue;
                     } else if (tok == 'I') {
                         var ibuf: [8]u8 = undefined;
                         const is = std.fmt.bufPrint(&ibuf, "{d}", .{self.win + self.base_index}) catch "0";
-                        try out.appendSlice(self.alloc, is);
-                        col_used += is.len;
+                        try appendClipped(&out, self.alloc, is, &col_used, self.cols);
                         i += 2;
                         continue;
                     } else if (tok == 'P') {
                         var pbuf: [8]u8 = undefined;
                         const pid: u32 = if (self.activePane()) |ap| ap.id else 0;
                         const ps = std.fmt.bufPrint(&pbuf, "{d}", .{pid}) catch "0";
-                        try out.appendSlice(self.alloc, ps);
-                        col_used += ps.len;
+                        try appendClipped(&out, self.alloc, ps, &col_used, self.cols);
                         i += 2;
                         continue;
                     } else if (tok == 'H' or tok == 'h') {
                         var hbuf: [64]u8 = undefined;
                         const hn = hostName(&hbuf);
                         const shown = if (tok == 'h') hostShort(hn) else hn;
-                        try out.appendSlice(self.alloc, shown);
-                        col_used += shown.len;
+                        try appendClipped(&out, self.alloc, shown, &col_used, self.cols);
                         i += 2;
                         continue;
                     } else if (tok == 'F') {
-                        try out.appendSlice(self.alloc, self.cwd);
-                        col_used += self.cwd.len;
+                        try appendClipped(&out, self.alloc, self.cwd, &col_used, self.cols);
                         i += 2;
                         continue;
                     } else if (tok == 'D') {
                         const d = if (std.mem.lastIndexOfScalar(u8, self.cwd, '/')) |ix| self.cwd[ix + 1 ..] else self.cwd;
-                        try out.appendSlice(self.alloc, d);
-                        col_used += d.len;
+                        try appendClipped(&out, self.alloc, d, &col_used, self.cols);
                         i += 2;
                         continue;
                     } else if (tok == 'T') {
                         const tt = if (self.activePane()) |ap| ap.title else "";
-                        try out.appendSlice(self.alloc, tt);
-                        col_used += tt.len;
+                        try appendClipped(&out, self.alloc, tt, &col_used, self.cols);
                         i += 2;
                         continue;
                     } else if (tok == '#') {
@@ -3137,8 +3135,7 @@ fn statusPad(avail: usize, label_len: usize, show: usize) usize {
             }
         } else {
             const name_text = std.fmt.bufPrint(&line, "[{s}] ", .{self.name}) catch "[?] ";
-            try out.appendSlice(self.alloc, name_text);
-            col_used = name_text.len;
+            try appendClipped(&out, self.alloc, name_text, &col_used, self.cols);
         }
         if (col_used >= self.cols) {
             // left side overflowed: put an ellipsis in the last column and stop
@@ -3154,21 +3151,20 @@ fn statusPad(avail: usize, label_len: usize, show: usize) usize {
             const t = self.tabText(widx, &tbuf);
             if (widx == self.win) {
                 try out.appendSlice(self.alloc, "\x1b[0m");
-                try out.appendSlice(self.alloc, t);
+                try appendClipped(&out, self.alloc, t, &col_used, self.cols);
                 try out.appendSlice(self.alloc, "\x1b[0;7m");
             } else {
-                try out.appendSlice(self.alloc, t);
+                try appendClipped(&out, self.alloc, t, &col_used, self.cols);
             }
-            col_used += t.len;
             if (col_used >= self.cols) break;
         }
         // + tab
-        if (col_used < self.cols) {
+        if (col_used + 3 <= self.cols) {
             const plus = " + ";
             try out.appendSlice(self.alloc, plus);
             col_used += plus.len;
         }
-        var copy_off: u16 = 0;
+        var copy_off: u32 = 0;
         var copy_sel = false;
         var copy_cr: u16 = 0;
         var copy_cc: u16 = 0;
@@ -3481,7 +3477,8 @@ fn statusPad(avail: usize, label_len: usize, show: usize) usize {
             const yoff: u16 = if (self.status_top) 1 else 0;
             try out.appendSlice(self.alloc, "\x1b[?25l");
             try drawPaneRows(&out, self.alloc, p, yoff);
-            try cursorSeq(&out, self.alloc, p, yoff);
+            const is_active = if (self.activePane()) |ap| ap.id == p.id else false;
+            if (is_active) try cursorSeq(&out, self.alloc, p, yoff);
             try pty.writeAllRaw(1, out.items);
             return;
         }
@@ -3642,6 +3639,8 @@ fn flushPaste(cl: *Client, alloc: std.mem.Allocator, fd: i32) void {
         for (payload) |b| { if (b >= 0x20 and b != 0x7f) cl.cmdInsert(alloc, b); }
         cl.drawAll() catch {};
     } else if (cl.menu == null and !cl.help_mode and !cl.confirm_mode and !cl.copy_mode and !cl.pane_pick_mode) {
+        cl.prefix = false; // a paste cancels a pending prefix
+        cl.prefix_repeat = false;
         if (cl.readonly) {
             // readonly: do not forward input
         } else {
@@ -3884,6 +3883,18 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                                         }
                                         cl.rename_cursor = cl.rename_query.items.len;
                                     }
+                                    cl.drawAll() catch {};
+                                } else if (cl.menu_kind == .buffers) {
+                                    if (cl.menu) |menu| {
+                                        if (idx < menu.items.len) {
+                                            const label = menu.items[idx].label;
+                                            const colon = std.mem.indexOfScalar(u8, label, ':') orelse label.len;
+                                            const bn = std.fmt.parseInt(u8, label[0..colon], 10) catch 0;
+                                            const pb = [_]u8{ @intFromEnum(protocol.Action.paste_buffer_n), bn };
+                                            sendFrame(alloc, fd, .action, &pb) catch {};
+                                        }
+                                    }
+                                    cl.clearMenu();
                                     cl.drawAll() catch {};
                                 } else if (cl.menu) |*menu| {
                                     if (resolveMenuItem(menu, idx)) |res| {
@@ -5047,7 +5058,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                                 if (p.id == pid) {
                                     // A copy-mode viewport owns this pane until a live
                                     // snapshot arrives; feeding output would corrupt it.
-                                    if (p.copy_offset > 0) break;
+                                    if (p.copy_offset > 0 or p.copy_view != null) break;
                                     resp_buf.clearRetainingCapacity();
                                     // resp (DSR replies) already written to the PTY by the server; ignore here.
                                     p.grid.feed(payload[4..], &resp_buf) catch {};

@@ -1100,6 +1100,8 @@ pub const Server = struct {
         for (sess.windows.items, 0..) |w, i| {
             if (w == win) {
                 const last = sess.windows.items.len - 1;
+                // swapRemove moves the last window into slot i: remap pointers to it
+                if (sess.active_win == last and i != last) sess.active_win = i;
                 if (sess.last_win == last and i != last) sess.last_win = i;
                 if (sess.last_win == i) sess.last_win = if (sess.active_win != i) sess.active_win else 0;
                 _ = sess.windows.swapRemove(i);
@@ -1852,6 +1854,7 @@ pub const Server = struct {
 
     fn hitPane(s: *Server, sess: *Session, x: u16, y: u16) ?*Pane {
         const win = activeWindow(sess) orelse return null;
+        if (win.zoomed) return s.findPane(win.active_pane); // hidden panes keep stale rects
         for (s.panes.items) |p| {
             if (p.session != sess or p.window != win) continue;
             const x0: u32 = p.rect.x;
@@ -1899,6 +1902,7 @@ pub const Server = struct {
             s.sendSnapshot(sess) catch {};
             return;
         }
+        defer s.alloc.free(text);
         pushBuffer(sess, s.alloc, text);
         for (s.clients.items) |cl| {
             if (!attachedTo(cl, sess)) continue;
@@ -2762,7 +2766,7 @@ pub const Server = struct {
                     },
                     .group_session => {
                         const t = s.resolveTarget(if (h.name.len > 0) h.name else "default") orelse { s.sendText(cl.fd, .err, "no such session"); cl.close_after = true; return; };
-                        if (h.dir.len > 0 and !validSessionName(h.dir)) { s.sendText(cl.fd, .err, "bad group name"); cl.close_after = true; return; }
+                        if (h.dir.len > 0 and (!validSessionName(h.dir) or h.dir.len > 64)) { s.sendText(cl.fd, .err, "bad group name"); cl.close_after = true; return; }
                         const grp = s.alloc.dupe(u8, h.dir) catch { s.sendText(cl.fd, .err, "out of memory"); cl.close_after = true; return; };
                         if (t.sess.group.len > 0) s.alloc.free(t.sess.group);
                         t.sess.group = grp;
@@ -3368,6 +3372,8 @@ pub const Server = struct {
                     const cwd: ?[]const u8 = if (sp.cwd.len > 0) sp.cwd else null;
                     const grid_cols = if (sp.grid_cols == 0) sess.cols else sp.grid_cols;
                     const grid_rows = if (sp.grid_rows == 0) sess.rows else sp.grid_rows;
+                    // spawn under the saved id so CLIMUX_PANE matches the restored pane
+                    if (sp.id > 0) s.next_pane = sp.id;
                     const pane = s.newPaneWithCwd(sess, win, grid_cols, grid_rows, cwd) catch {
                         std.debug.print("climux: restore: could not respawn pane {d}\n", .{sp.id});
                         continue;
@@ -4623,13 +4629,13 @@ test "integration: copy-mode scroll composes history viewport and anchors on out
     try sendAction(alloc, fd, .copy_mode);
     const live = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
     defer freeSnapshot(alloc, live);
-    try std.testing.expectEqual(@as(u16, 0), live.panes[0].copy_offset);
+    try std.testing.expectEqual(@as(u32, 0), live.panes[0].copy_offset);
 
     // copy_up moves the cursor inside the viewport; the view follows only once
     // the cursor reaches the top edge.
     try sendAction(alloc, fd, .copy_up);
     snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
-    try std.testing.expectEqual(@as(u16, 0), snap.panes[0].copy_offset);
+    try std.testing.expectEqual(@as(u32, 0), snap.panes[0].copy_offset);
     freeSnapshot(alloc, snap);
     var followed = false;
     for (0..40) |_| {
@@ -4644,7 +4650,7 @@ test "integration: copy-mode scroll composes history viewport and anchors on out
     // Page up adds the pane row count; home goes to the oldest, end returns live.
     try sendAction(alloc, fd, .copy_page_up);
     snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
-    try std.testing.expectEqual(@as(u16, 25), snap.panes[0].copy_offset);
+    try std.testing.expectEqual(@as(u32, 25), snap.panes[0].copy_offset);
     freeSnapshot(alloc, snap);
     try sendAction(alloc, fd, .copy_home);
     snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
@@ -4652,7 +4658,7 @@ test "integration: copy-mode scroll composes history viewport and anchors on out
     freeSnapshot(alloc, snap);
     try sendAction(alloc, fd, .copy_end);
     snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
-    try std.testing.expectEqual(@as(u16, 0), snap.panes[0].copy_offset);
+    try std.testing.expectEqual(@as(u32, 0), snap.panes[0].copy_offset);
     freeSnapshot(alloc, snap);
 
     // Scrolled back while output arrives: the offset anchors with the new lines
@@ -4671,7 +4677,7 @@ test "integration: copy-mode scroll composes history viewport and anchors on out
     // Exit drops copy state and restores live cells.
     try sendAction(alloc, fd, .copy_exit);
     snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
-    try std.testing.expectEqual(@as(u16, 0), snap.panes[0].copy_offset);
+    try std.testing.expectEqual(@as(u32, 0), snap.panes[0].copy_offset);
     freeSnapshot(alloc, snap);
 }
 
@@ -4734,7 +4740,7 @@ test "integration: copy-mode selection yank sends clipboard and exits" {
     try std.testing.expectEqualStrings(expected, clip.payload);
 
     snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
-    try std.testing.expectEqual(@as(u16, 0), snap.panes[0].copy_offset);
+    try std.testing.expectEqual(@as(u32, 0), snap.panes[0].copy_offset);
     try std.testing.expect(snap.panes[0].copy_view == null);
     freeSnapshot(alloc, snap);
 
@@ -4849,7 +4855,7 @@ test "integration: copy_search_next no-ops without prior search" {
     try sendAction(alloc, fd, .copy_search_prev);
     try sendAction(alloc, fd, .copy_exit);
     snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
-    try std.testing.expectEqual(@as(u16, 0), snap.panes[0].copy_offset);
+    try std.testing.expectEqual(@as(u32, 0), snap.panes[0].copy_offset);
     freeSnapshot(alloc, snap);
 }
 
@@ -5109,7 +5115,7 @@ test "integration: mouse wheel scrolls, drag selects and yanks" {
     defer alloc.free(clip.payload);
     try std.testing.expect(clip.payload.len > 0);
     snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
-    try std.testing.expectEqual(@as(u16, 0), snap.panes[0].copy_offset);
+    try std.testing.expectEqual(@as(u32, 0), snap.panes[0].copy_offset);
     try std.testing.expect(snap.panes[0].copy_view == null);
     freeSnapshot(alloc, snap);
 }
@@ -5138,7 +5144,7 @@ test "integration: clear_history resets copy mode" {
     freeSnapshot(alloc, snap);
     try sendAction(alloc, fd, .clear_history);
     snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
-    try std.testing.expectEqual(@as(u16, 0), snap.panes[0].copy_offset);
+    try std.testing.expectEqual(@as(u32, 0), snap.panes[0].copy_offset);
     try std.testing.expect(snap.panes[0].copy_view == null);
     freeSnapshot(alloc, snap);
 }
@@ -5555,7 +5561,7 @@ test "integration: wheel does not enter copy mode on alt screen" {
     // alt screen has no history: wheel should no-op. Server should still answer next action.
     try sendAction(alloc, fd, .copy_exit);
     snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
-    try std.testing.expectEqual(@as(u16, 0), snap.panes[0].copy_offset);
+    try std.testing.expectEqual(@as(u32, 0), snap.panes[0].copy_offset);
     freeSnapshot(alloc, snap);
 }
 

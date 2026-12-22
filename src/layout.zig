@@ -582,7 +582,7 @@ fn buildChain(alloc: std.mem.Allocator, ids: []const u32, vertical: bool) error{
     const n = try alloc.create(Node);
     // give left 1/N of remaining
     const n_total: u16 = @intCast(ids.len);
-    const ratio: u16 = @intCast(@max(@as(u32, 100), @min(@as(u32, 900), @as(u32, 1000) / n_total)));
+    const ratio: u16 = @intCast(@max(@as(u32, 1), @min(@as(u32, 900), @as(u32, 1000) / n_total)));
     n.* = .{ .kind = .{ .split = .{ .vertical = vertical, .ratio = ratio, .left = left, .right = right } } };
     return n;
 }
@@ -590,20 +590,22 @@ fn buildChain(alloc: std.mem.Allocator, ids: []const u32, vertical: bool) error{
 pub fn buildEvenH(alloc: std.mem.Allocator, ids: []const u32) error{OutOfMemory}!*Node { return buildChain(alloc, ids, true); }
 pub fn buildEvenV(alloc: std.mem.Allocator, ids: []const u32) error{OutOfMemory}!*Node { return buildChain(alloc, ids, false); }
 
+/// main pane across the top, the rest side by side below (tmux main-horizontal).
 pub fn buildMainH(alloc: std.mem.Allocator, ids: []const u32) error{OutOfMemory}!*Node {
-    if (ids.len <= 1) return Node.leaf(alloc, if (ids.len == 1) ids[0] else 0);
-    const main = try Node.leaf(alloc, ids[0]);
-    const rest = try buildChain(alloc, ids[1..], false);
-    const n = try alloc.create(Node);
-    n.* = .{ .kind = .{ .split = .{ .vertical = true, .ratio = 500, .left = main, .right = rest } } };
-    return n;
-}
-pub fn buildMainV(alloc: std.mem.Allocator, ids: []const u32) error{OutOfMemory}!*Node {
     if (ids.len <= 1) return Node.leaf(alloc, if (ids.len == 1) ids[0] else 0);
     const main = try Node.leaf(alloc, ids[0]);
     const rest = try buildChain(alloc, ids[1..], true);
     const n = try alloc.create(Node);
     n.* = .{ .kind = .{ .split = .{ .vertical = false, .ratio = 500, .left = main, .right = rest } } };
+    return n;
+}
+/// main pane on the left, the rest stacked on the right (tmux main-vertical).
+pub fn buildMainV(alloc: std.mem.Allocator, ids: []const u32) error{OutOfMemory}!*Node {
+    if (ids.len <= 1) return Node.leaf(alloc, if (ids.len == 1) ids[0] else 0);
+    const main = try Node.leaf(alloc, ids[0]);
+    const rest = try buildChain(alloc, ids[1..], false);
+    const n = try alloc.create(Node);
+    n.* = .{ .kind = .{ .split = .{ .vertical = true, .ratio = 500, .left = main, .right = rest } } };
     return n;
 }
 

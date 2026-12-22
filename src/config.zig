@@ -560,6 +560,8 @@ fn mergedContent(alloc: std.mem.Allocator, io: std.Io, content: []const u8, dept
     while (lines.next()) |line| {
         const src_path = if (std.mem.startsWith(u8, line, "source-file=")) line["source-file=".len..]
         else if (std.mem.startsWith(u8, line, "source=")) line["source=".len..]
+        else if (std.mem.startsWith(u8, line, "source-file ")) std.mem.trim(u8, line["source-file ".len..], " \t")
+        else if (std.mem.startsWith(u8, line, "source ")) std.mem.trim(u8, line["source ".len..], " \t")
         else null;
         if (src_path) |p| {
             if (p.len > 0) {

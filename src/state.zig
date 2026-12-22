@@ -119,9 +119,9 @@ pub fn encode(alloc: std.mem.Allocator, snap: Snapshot) ![]u8 {
         if (sess.name.len > max_name) return error.NameTooLong;
         try putU16(&out, alloc, @intCast(sess.name.len));
         try putBytes(&out, alloc, sess.name);
-        const grp = sess.group[0..@min(sess.group.len, max_name)];
-        try putU16(&out, alloc, @intCast(grp.len));
-        try putBytes(&out, alloc, grp);
+        if (sess.group.len > max_name) return error.NameTooLong;
+        try putU16(&out, alloc, @intCast(sess.group.len));
+        try putBytes(&out, alloc, sess.group);
         try putU16(&out, alloc, sess.cols);
         try putU16(&out, alloc, sess.rows);
         try putU16(&out, alloc, sess.active_win);

@@ -82,25 +82,10 @@ pub fn main(init: std.process.Init) void {
     if (args.items.len > 0 and (std.mem.eql(u8, args.items[0], "-h") or std.mem.eql(u8, args.items[0], "--help"))) {
         args.items[0] = "help";
     }
-    // args rejects undeclared single-dash flags, but the pane/window/session
-    // handlers parse their own (-t, -v, -b, -p, -c, -L, ...). Push a "--" so
-    // those flags arrive as positionals. Commands with declared flags skip this.
-    {
-        var has_dd = false;
-        for (args.items) |a| if (std.mem.eql(u8, a, "--")) { has_dd = true; break; };
-        const declared: bool = args.items.len > 0 and (std.mem.eql(u8, args.items[0], "attach") or
-            std.mem.eql(u8, args.items[0], "config") or
-            std.mem.eql(u8, args.items[0], "env") or
-            (args.items.len > 1 and std.mem.eql(u8, args.items[0], "session") and std.mem.eql(u8, args.items[1], "new")));
-        if (!has_dd and !declared) {
-            for (args.items, 0..) |a, i| {
-                if (i > 0 and a.len > 1 and a[0] == '-' and a[1] != '-') {
-                    args.insert(alloc, i, "--") catch oom();
-                    break;
-                }
-            }
-        }
-    }
+    // args rejects undeclared flags, but the pane/window/session handlers parse
+    // their own (-t, -v, -b, -p, -c, -L, --save, ...). Push a "--" so those flags
+    // arrive as positionals. Commands with declared flags skip this.
+    injectFlagsSep(alloc, &args);
     const items = args.items;
 
     // config-like commands: edit/show config file. Never touch socket/server.
@@ -197,6 +182,24 @@ pub fn main(init: std.process.Init) void {
 fn shellFromEnv(env: *std.process.Environ.Map) []const u8 {
     const v = env.get("SHELL") orelse "/bin/bash";
     return if (v.len > 0) v else "/bin/bash";
+}
+
+/// Insert "--" before the first handler-owned option so `args` stops parsing it.
+fn injectFlagsSep(alloc: std.mem.Allocator, items: *std.ArrayList([]const u8)) void {
+    var has_dd = false;
+    for (items.items) |a| if (std.mem.eql(u8, a, "--")) { has_dd = true; break; };
+    const declared: bool = items.items.len > 0 and (std.mem.eql(u8, items.items[0], "attach") or
+        std.mem.eql(u8, items.items[0], "config") or
+        std.mem.eql(u8, items.items[0], "env") or
+        (items.items.len > 1 and std.mem.eql(u8, items.items[0], "session") and std.mem.eql(u8, items.items[1], "new")));
+    if (has_dd or declared) return;
+    for (items.items, 0..) |a, i| {
+        // --help stays a real flag; every other option belongs to the handler
+        if (i > 0 and a.len > 1 and a[0] == '-' and !std.mem.eql(u8, a, "--help")) {
+            items.insert(alloc, i, "--") catch oom();
+            return;
+        }
+    }
 }
 
 fn oom() noreturn {
@@ -439,8 +442,12 @@ fn runIfShell(ctx: *cli.Context) !u8 {
     if (n == 0) return 0;
     a.if_depth += 1;
     defer a.if_depth -= 1;
+    var branch_args = std.ArrayList([]const u8).empty;
+    defer branch_args.deinit(a.alloc);
+    branch_args.appendSlice(a.alloc, toks[0..n]) catch return 1;
+    injectFlagsSep(a.alloc, &branch_args); // same rewrite as the top-level path
     var diag: cli.Diag = .{};
-    return try root.executeOpts(a.alloc, toks[0..n], .{ .userdata = @ptrCast(a), .diag = &diag });
+    return try root.executeOpts(a.alloc, branch_args.items, .{ .userdata = @ptrCast(a), .diag = &diag });
 }
 
 fn runShell(ctx: *cli.Context) !u8 {

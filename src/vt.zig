@@ -68,6 +68,10 @@ pub fn parseGraphicsHeader(header: []const u8) ?GraphicsCmd {
             cmd.z = std.fmt.parseInt(i32, kv[2..], 10) catch return null;
             continue;
         }
+        switch (kv[0]) {
+            'i', 'p', 'c', 'r', 's', 'v', 'x', 'y', 'f', 'q', 'm', 'C' => {},
+            else => continue, // t (medium) and future keys: ignore
+        }
         const v = std.fmt.parseInt(u32, kv[2..], 10) catch return null;
         switch (kv[0]) {
             'i' => cmd.id = v,
@@ -493,6 +497,16 @@ pub const Grid = struct {
     saved_cursor_blink: bool = true,
     alt_cx: usize = 0, // alt-screen enter slot, independent of DECSC and CSI s
     alt_cy: usize = 0,
+    alt_fg: u32 = default_color,
+    alt_bg: u32 = default_color,
+    alt_ul: u32 = default_color,
+    alt_attrs: u8 = 0,
+    alt_ul_style: u8 = 0,
+    alt_autowrap: bool = true,
+    alt_origin: bool = false,
+    alt_g0_line_drawing: bool = false,
+    alt_g1_line_drawing: bool = false,
+    alt_g1_active: bool = false,
     cx: usize = 0,
     cy: usize = 0,
     cur_fg: u32 = default_color,
@@ -1002,6 +1016,8 @@ pub const Grid = struct {
         // Wide char at last column: wrap/clear last col then place.
         if (w == 2 and g.cx + 1 >= g.cols) {
             if (g.autowrap) {
+                // the cell we are about to overwrite may be a continuation: drop its lead
+                if (g.cx > 0 and g.cells[g.cy * g.cols + g.cx].cp == 0) g.cells[g.cy * g.cols + g.cx - 1] = g.blank();
                 g.cells[g.cy * g.cols + g.cx] = .{ .cp = ' ', .fg = g.cur_fg, .bg = g.cur_bg, .ul = g.cur_ul, .attrs = attrs, .ul_style = g.cur_ul_style, .link = g.cur_link };
                 g.row_wrap[g.cy] = true;
                 g.cx = 0;
@@ -1012,10 +1028,10 @@ pub const Grid = struct {
                 return;
             }
         }
-        if (g.irm and w == 1) {
+        if (g.irm and w <= 2) {
             const base = g.cy * g.cols;
-            if (g.cx + 1 < g.cols) std.mem.copyBackwards(Cell, g.cells[base + g.cx + 1 .. base + g.cols], g.cells[base + g.cx .. base + g.cols - 1]);
-            g.cells[base + g.cx] = g.blank();
+            if (g.cx + w < g.cols) std.mem.copyBackwards(Cell, g.cells[base + g.cx + w .. base + g.cols], g.cells[base + g.cx .. base + g.cols - w]);
+            for (0..w) |k| g.cells[base + g.cx + k] = g.blank();
         }
         // Overwriting a wide-char continuation clears the orphaned lead.
         if (g.cx > 0 and g.cells[g.cy * g.cols + g.cx].cp == 0) g.cells[g.cy * g.cols + g.cx - 1] = g.blank();
@@ -1049,6 +1065,9 @@ pub const Grid = struct {
         if (!selective) return g.eraseRange(from, to_excl);
         const to = @min(to_excl, g.cells.len);
         const start = @min(from, to);
+        // keep wide pairs whole at the boundaries unless the surviving half is protected
+        if (start > 0 and start < g.cells.len and g.cells[start].cp == 0 and g.cells[start - 1].cp != 0 and (g.cells[start - 1].attrs & attr_protected) == 0) g.cells[start - 1] = g.blank();
+        if (to > 0 and to < g.cells.len and g.cells[to - 1].cp != 0 and g.cells[to].cp == 0 and (g.cells[to - 1].attrs & attr_protected) == 0) g.cells[to] = g.blank();
         for (start..to) |i| {
             if (g.cells[i].attrs & attr_protected == 0) g.cells[i] = g.blank();
         }
@@ -1098,7 +1117,13 @@ pub const Grid = struct {
         g.saved_main = s;
         if (g.saved_row_wrap) |oldrw| g.alloc.free(oldrw);
         g.saved_row_wrap = rw;
-        if (save_cursor) { g.alt_cx = g.cx; g.alt_cy = g.cy; }
+        if (save_cursor) { // ?1049 saves cursor + rendition + charsets in its own slot
+            g.alt_cx = g.cx; g.alt_cy = g.cy;
+            g.alt_fg = g.cur_fg; g.alt_bg = g.cur_bg; g.alt_ul = g.cur_ul;
+            g.alt_attrs = g.cur_attrs; g.alt_ul_style = g.cur_ul_style;
+            g.alt_autowrap = g.autowrap; g.alt_origin = g.origin_mode;
+            g.alt_g0_line_drawing = g.g0_line_drawing; g.alt_g1_line_drawing = g.g1_line_drawing; g.alt_g1_active = g.g1_active;
+        }
         @memset(g.cells, .{});
         @memset(g.row_wrap, false);
         if (g.saved_images) |old| g.alloc.free(old);
@@ -1128,10 +1153,16 @@ pub const Grid = struct {
             g.saved_images = null;
         }
         g.alt = false;
-        if (restore_cursor) { g.cx = @min(g.cols - 1, g.alt_cx); g.cy = @min(g.rows - 1, g.alt_cy); }
         g.pending_wrap = false;
         g.scroll_top = 0; g.scroll_bottom = g.rows - 1;
-        g.origin_mode = false;
+        if (restore_cursor) { // ?1049 restores cursor + rendition + charsets
+            g.cx = @min(g.cols - 1, g.alt_cx); g.cy = @min(g.rows - 1, g.alt_cy);
+            g.cur_fg = g.alt_fg; g.cur_bg = g.alt_bg; g.cur_ul = g.alt_ul;
+            g.cur_attrs = g.alt_attrs; g.cur_ul_style = g.alt_ul_style;
+            g.autowrap = g.alt_autowrap; g.origin_mode = g.alt_origin;
+            g.g0_line_drawing = g.alt_g0_line_drawing; g.g1_line_drawing = g.alt_g1_line_drawing; g.g1_active = g.alt_g1_active;
+            if (g.origin_mode) g.cy = @min(@max(g.cy, g.scroll_top), g.scroll_bottom);
+        } else g.origin_mode = false;
     }
     fn saveCursor(g: *Grid) void {
         g.saved_cx = g.cx; g.saved_cy = g.cy;
@@ -1449,7 +1480,7 @@ pub const Grid = struct {
                         g.cells[base + edge] = g.blank();
                         if (edge > 0) g.cells[base + edge - 1] = g.blank();
                     }
-                    if (g.cells[base + last].cp == 0 and last > 0) { g.cells[base + last - 1] = g.blank(); g.cells[base + last] = g.blank(); }
+                    if (g.cells[base + last].cp == 0 and last > 0 and cpWidth(g.cells[base + last - 1].cp) != 2) { g.cells[base + last - 1] = g.blank(); g.cells[base + last] = g.blank(); }
                 }
                 g.pending_wrap = false;
             },
