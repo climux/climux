@@ -96,6 +96,8 @@ Prefix is `Ctrl-A` (change with `climux config set prefix C-b`).
 
 Line editing: `Ctrl-A`/`Ctrl-E` home/end, `Ctrl-K`/`Ctrl-U` kill to end/start, `Ctrl-W` delete word, `Tab` completes the command. `Ctrl-P`/`Ctrl-N` recall older/newer commands, and `Ctrl-R` starts a reverse history search (type to narrow, `Ctrl-R` again for an older match, `Enter` accepts, `Esc` cancels).
 
+`choose-session` and `choose-window` open the session and window pickers from the prompt (same as `prefix+s` / `prefix+w`). In a picker, type to filter, arrows move, `Enter` selects, `Esc` closes.
+
 ## Mouse
 
 Mouse is on by default. Click focuses panes, wheel scrolls copy mode, drag selects, right-click opens menus, and status tabs are clickable. `Ctrl+click` opens a hyperlink. On the status row, wheel scrolls the window tabs (or switches sessions over the session name), dragging a tab reorders windows, and double-clicking a tab renames it. Hold `Shift` to bypass app mouse tracking and select locally. `copy-on-select` is available:
