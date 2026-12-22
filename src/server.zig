@@ -1437,7 +1437,7 @@ pub const Server = struct {
                 const pane = s.findPane(cp.pane) orelse { sess.copy = null; return; };
                 const g = pane.grid;
                 cp.anchor = cp.cursor;
-                var x: usize = 0;
+                var x: usize = cp.cursor.col;
                 var endc: usize = cp.cursor.col;
                 while (x < g.cols) : (x += 1) {
                     if (isWordCell(absCell(g, cp.cursor.line, x))) endc = x;
@@ -1467,6 +1467,7 @@ pub const Server = struct {
                 if (bracketMatch(pane.grid, cp.cursor)) |p| {
                     cp.cursor = p;
                     cp.want_col = p.col;
+                    s.sendSnapshot(sess) catch {};
                 }
             },
             .copy_line_start, .copy_line_first_nonblank, .copy_line_end, .copy_word_next, .copy_word_prev, .copy_word_end, .copy_big_word_next, .copy_big_word_prev, .copy_big_word_end, .copy_top, .copy_middle, .copy_bottom => {
@@ -1613,6 +1614,9 @@ pub const Server = struct {
                         s.discardPane(p);
                     }
                 }
+                if (win.name.len > 0) s.alloc.free(win.name);
+                layout.freeTree(s.alloc, win.tree);
+                s.alloc.destroy(win);
                 if (sess.windows.items.len == 0) { s.removeSession(sess); return; }
                 if (sess.active_win >= sess.windows.items.len) sess.active_win = sess.windows.items.len - 1;
                 if (sess.last_win >= sess.windows.items.len) sess.last_win = sess.windows.items.len - 1;
@@ -1718,7 +1722,9 @@ pub const Server = struct {
                 layout.collectIds(win.tree, &ids, s.alloc) catch return;
                 if (ids.items.len <= 1) return;
                 win.zoomed = false;
-                win.tree = layout.buildTiled(s.alloc, ids.items) catch return;
+                const nt = layout.buildTiled(s.alloc, ids.items) catch return;
+                layout.freeTree(s.alloc, win.tree);
+                win.tree = nt;
                 win.layout_preset = 0;
                 s.relayout(sess) catch {};
             },
@@ -1734,7 +1740,9 @@ pub const Server = struct {
                     else => .main_v,
                 };
                 win.zoomed = false;
-                win.tree = layout.buildPreset(s.alloc, preset, ids.items) catch return;
+                const nt = layout.buildPreset(s.alloc, preset, ids.items) catch return;
+                layout.freeTree(s.alloc, win.tree);
+                win.tree = nt;
                 win.layout_preset = @intFromEnum(preset);
                 s.relayout(sess) catch {};
             },
@@ -1751,7 +1759,9 @@ pub const Server = struct {
                 win.zoomed = false;
                 const presets = [_]layout.Preset{ .tiled, .even_h, .even_v, .main_h, .main_v };
                 const prev = (@as(usize, win.layout_preset) + presets.len - 1) % presets.len;
-                win.tree = layout.buildPreset(s.alloc, presets[prev], ids.items) catch return;
+                const nt = layout.buildPreset(s.alloc, presets[prev], ids.items) catch return;
+                layout.freeTree(s.alloc, win.tree);
+                win.tree = nt;
                 win.layout_preset = @intCast(prev);
                 s.relayout(sess) catch {};
             },
@@ -1763,7 +1773,9 @@ pub const Server = struct {
                 win.zoomed = false;
                 const presets = [_]layout.Preset{ .tiled, .even_h, .even_v, .main_h, .main_v };
                 const next = ( @as(usize, win.layout_preset) + 1 ) % presets.len;
-                win.tree = layout.buildPreset(s.alloc, presets[next], ids.items) catch return;
+                const nt = layout.buildPreset(s.alloc, presets[next], ids.items) catch return;
+                layout.freeTree(s.alloc, win.tree);
+                win.tree = nt;
                 win.layout_preset = @intCast(next);
                 s.relayout(sess) catch {};
             },
@@ -1876,7 +1888,7 @@ pub const Server = struct {
         const y0 = s0.line -| top_id;
         var y1 = s1.line -| top_id;
         if (y1 >= g.rows) y1 = g.rows - 1;
-        const x0 = @min(if (cp.linewise) 0 else s0.col, if (g.cols > 0) g.cols - 1 else 0);
+        const x0 = @min(if (cp.linewise or s0.line < top_id) 0 else s0.col, if (g.cols > 0) g.cols - 1 else 0);
         const x1 = @min(if (cp.linewise) (if (g.cols > 0) g.cols - 1 else 0) else s1.col, if (g.cols > 0) g.cols - 1 else 0);
         const linear = !cp.linewise and !cp.rect;
         const text = vt.selectionText(g, x0, x1, y0, y1, off, linear) catch return;
@@ -2291,11 +2303,13 @@ pub const Server = struct {
                             } }
                             for (ids.items) |id| {
                                 if (s.findPane(id)) |p| {
-                                    pty.closeFd(p.fd);
-                                    pty.killPid(p.pid, 9);
-                                    for (s.panes.items, 0..) |pp, idx| { if (pp == p) { _ = s.panes.swapRemove(idx); break; } }
+                                    if (t.sess.copy) |cp| { if (cp.pane == p.id) t.sess.copy = null; }
+                                    s.discardPane(p);
                                 }
                             }
+                            if (win.name.len > 0) s.alloc.free(win.name);
+                            layout.freeTree(s.alloc, win.tree);
+                            s.alloc.destroy(win);
                             if (t.sess.windows.items.len == 0) { s.removeSession(t.sess); } else {
                                 if (t.sess.active_win >= t.sess.windows.items.len) t.sess.active_win = t.sess.windows.items.len - 1;
                                 if (t.sess.last_win >= t.sess.windows.items.len) t.sess.last_win = t.sess.windows.items.len - 1;
@@ -2581,7 +2595,9 @@ pub const Server = struct {
                             if (ids.items.len > 0) {
                                 if (layout.presetFromName(layout_name)) |preset| {
                                     win2.zoomed = false;
-                                    win2.tree = layout.buildPreset(s.alloc, preset, ids.items) catch { s.sendText(cl.fd, .err, "layout failed"); cl.close_after = true; return; };
+                                    const nt = layout.buildPreset(s.alloc, preset, ids.items) catch { s.sendText(cl.fd, .err, "layout failed"); cl.close_after = true; return; };
+                                    layout.freeTree(s.alloc, win2.tree);
+                                    win2.tree = nt;
                                     win2.layout_preset = @intFromEnum(preset);
                                     s.relayout(t.sess) catch {};
                                 } else if (layout.parseLayoutString(layout_name, s.alloc)) |tree| {
@@ -3107,7 +3123,9 @@ pub const Server = struct {
                             if (ids.items.len > 0) {
                                 if (layout.presetFromName(layout_name)) |preset| {
                                     win2.zoomed = false;
-                                    win2.tree = layout.buildPreset(s.alloc, preset, ids.items) catch return;
+                                    const nt = layout.buildPreset(s.alloc, preset, ids.items) catch return;
+                                    layout.freeTree(s.alloc, win2.tree);
+                                    win2.tree = nt;
                                     win2.layout_preset = @intFromEnum(preset);
                                     s.relayout(sess) catch {};
                                 } else if (layout.parseLayoutString(layout_name, s.alloc)) |tree| {
@@ -3545,6 +3563,7 @@ pub const Server = struct {
                             };
                             const f = parsed orelse break;
                             const payload = try s.alloc.dupe(u8, f.payload);
+                            defer s.alloc.free(payload);
                             const consumed = f.consumed;
                             const tag = f.tag;
                             cl.buf.replaceRange(s.alloc, 0, consumed, &.{}) catch break;
@@ -3646,7 +3665,7 @@ pub const Server = struct {
             ch.waiters.deinit(s.alloc);
         }
         s.channels.deinit(s.alloc);
-        for (s.panes.items) |p| { pty.closeFd(p.fd); pty.killPid(p.pid, 9); }
+        for (s.panes.items) |p| { pty.closeFd(p.fd); if (p.pid > 0) pty.killPid(p.pid, 9); }
         for (s.clients.items) |cl| pty.closeFd(cl.fd);
         pty.closeFd(listener);
         pty.unlinkPath(sock_path);

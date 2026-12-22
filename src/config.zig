@@ -702,6 +702,11 @@ pub fn read(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Enviro
     if (cfg.status_right.ptr != def.status_right.ptr) cfg.status_right = alloc.dupe(u8, cfg.status_right) catch def.status_right;
     const env_entries = parseEnvEntries(alloc, merged);
     if (env_entries.len > 0) {
+        // replace (not just discard) the setenv-derived entries: name/value are owned dupes
+        for (cfg.env) |e| {
+            alloc.free(e.name);
+            alloc.free(e.value);
+        }
         if (cfg.env.len > 0) alloc.free(cfg.env);
         cfg.env = env_entries; // env_ lines override/extend
     }
@@ -803,9 +808,11 @@ fn bindKeyPrefixLen(line: []const u8) ?usize {
 }
 
 fn isBindKey(key: []const u8) bool {
-    return ((std.mem.startsWith(u8, key, "bind_") or std.mem.startsWith(u8, key, "bind-")) and key.len == 6) or
-        ((std.mem.startsWith(u8, key, "bindn_") or std.mem.startsWith(u8, key, "bindn-")) and key.len == 7) or
-        ((std.mem.startsWith(u8, key, "bindc_") or std.mem.startsWith(u8, key, "bindc-")) and key.len == 7);
+    // only the underscore forms are parsed from the config file; a `bind-` key would
+    // validate but never take effect, so reject it instead.
+    return (std.mem.startsWith(u8, key, "bind_") and key.len == 6) or
+        (std.mem.startsWith(u8, key, "bindn_") and key.len == 7) or
+        (std.mem.startsWith(u8, key, "bindc_") and key.len == 7);
 }
 
 fn bindKeyByte(key: []const u8) u8 {

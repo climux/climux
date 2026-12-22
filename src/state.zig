@@ -79,7 +79,13 @@ pub fn scopedPath(alloc: std.mem.Allocator, base: []const u8, sock_path: []const
         n += 1;
     }
     const dir = std.fs.path.dirname(base) orelse ".";
-    const fname = try std.fmt.allocPrint(alloc, "state-{s}.bin", .{buf[0..n]});
+    // Hash the full socket path: two sockets with the same basename must not share state.
+    var hsh: u64 = 0xcbf29ce484222325;
+    for (sock_path) |ch| {
+        hsh ^= ch;
+        hsh *%= 0x100000001b3;
+    }
+    const fname = try std.fmt.allocPrint(alloc, "state-{s}-{x:0>8}.bin", .{ buf[0..n], @as(u32, @truncate(hsh)) });
     defer alloc.free(fname);
     return std.fs.path.join(alloc, &.{ dir, fname });
 }
@@ -106,7 +112,9 @@ pub fn encode(alloc: std.mem.Allocator, snap: Snapshot) ![]u8 {
     errdefer out.deinit(alloc);
     try putBytes(&out, alloc, magic);
     try putU8(&out, alloc, version);
-    try putU16(&out, alloc, std.math.cast(u16, snap.sessions.len) orelse return error.TooMany);
+    const session_count = std.math.cast(u16, snap.sessions.len) orelse return error.TooMany;
+    if (session_count > max_count) return error.TooMany;
+    try putU16(&out, alloc, session_count);
     for (snap.sessions) |sess| {
         if (sess.name.len > max_name) return error.NameTooLong;
         try putU16(&out, alloc, @intCast(sess.name.len));
@@ -117,7 +125,9 @@ pub fn encode(alloc: std.mem.Allocator, snap: Snapshot) ![]u8 {
         try putU16(&out, alloc, sess.cols);
         try putU16(&out, alloc, sess.rows);
         try putU16(&out, alloc, sess.active_win);
-        try putU16(&out, alloc, std.math.cast(u16, sess.windows.len) orelse return error.TooMany);
+        const window_count = std.math.cast(u16, sess.windows.len) orelse return error.TooMany;
+        if (window_count > max_count) return error.TooMany;
+        try putU16(&out, alloc, window_count);
         for (sess.windows) |win| {
             try putU8(&out, alloc, if (win.zoomed) 1 else 0);
             try putU32(&out, alloc, win.active_pane);
@@ -126,13 +136,16 @@ pub fn encode(alloc: std.mem.Allocator, snap: Snapshot) ![]u8 {
             if (win.name.len > max_name) return error.NameTooLong;
             try putU16(&out, alloc, @intCast(win.name.len));
             try putBytes(&out, alloc, win.name);
-            try putU16(&out, alloc, std.math.cast(u16, win.panes.len) orelse return error.TooMany);
+            const pane_count = std.math.cast(u16, win.panes.len) orelse return error.TooMany;
+            if (pane_count > max_count) return error.TooMany;
+            try putU16(&out, alloc, pane_count);
             for (win.panes) |p| {
                 if (p.cwd.len > 4096) return error.NameTooLong;
                 if (p.hist_cols > max_dim) return error.TooLarge;
                 if (p.hist_cells.len % @max(@as(usize, p.hist_cols), 1) != 0) return error.BadLayout;
                 const hist_len = if (p.hist_cols == 0) 0 else p.hist_cells.len / p.hist_cols;
                 if (hist_len > vt.history_max) return error.TooLarge;
+                if (hist_len > std.math.maxInt(u16)) return error.TooLarge;
                 try putU32(&out, alloc, p.id);
                 try putU16(&out, alloc, p.grid_cols);
                 try putU16(&out, alloc, p.grid_rows);
@@ -450,10 +463,15 @@ test "scopedPath derives a per-socket state file" {
     const a = std.testing.allocator;
     const p = try scopedPath(a, "/home/u/.local/state/climux/state.bin", "/run/user/1000/climux-work-1000.sock");
     defer a.free(p);
-    try std.testing.expectEqualStrings("/home/u/.local/state/climux/state-climux-work-1000.bin", p);
+    try std.testing.expect(std.mem.startsWith(u8, p, "/home/u/.local/state/climux/state-climux-work-1000-"));
+    try std.testing.expect(std.mem.endsWith(u8, p, ".bin"));
     const q = try scopedPath(a, "/s.bin", "/tmp/a b.sock"); // no dir and a sanitized name
     defer a.free(q);
-    try std.testing.expectEqualStrings("/state-a_b.bin", q);
+    try std.testing.expect(std.mem.startsWith(u8, q, "/state-a_b-"));
+    // same basename, different directory: must not collide
+    const r = try scopedPath(a, "/s.bin", "/var/a b.sock");
+    defer a.free(r);
+    try std.testing.expect(!std.mem.eql(u8, q, r));
 }
 
 test "state decode rejects missing/truncated/wrong-magic/wrong-version" {

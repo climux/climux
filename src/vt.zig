@@ -1025,6 +1025,8 @@ pub const Grid = struct {
         g.last_cp = cp;
         if (w == 2) {
             if (g.cx + 1 < g.cols) {
+                // the old lead at cx+1 (if any) is overwritten here: drop its continuation too
+                if (g.cx + 2 < g.cols and g.cells[g.cy * g.cols + g.cx + 2].cp == 0) g.cells[g.cy * g.cols + g.cx + 2] = g.blank();
                 g.cells[g.cy * g.cols + g.cx + 1] = .{ .cp = 0, .fg = g.cur_fg, .bg = g.cur_bg, .ul = g.cur_ul, .attrs = attrs, .ul_style = g.cur_ul_style, .link = g.cur_link };
             }
             if (g.cx + 2 >= g.cols) {
@@ -1060,6 +1062,7 @@ pub const Grid = struct {
     }
 
     fn insertColumns(g: *Grid, n: usize) void {
+        if (g.cy < g.scroll_top or g.cy > g.scroll_bottom) return; // DECIC: no effect outside margins
         const cnt = @min(n, g.cols - g.cx);
         if (cnt == 0) return;
         for (g.scroll_top..g.scroll_bottom + 1) |y| {
@@ -1071,6 +1074,7 @@ pub const Grid = struct {
         g.pending_wrap = false;
     }
     fn deleteColumns(g: *Grid, n: usize) void {
+        if (g.cy < g.scroll_top or g.cy > g.scroll_bottom) return; // DECDC: no effect outside margins
         const cnt = @min(n, g.cols - g.cx);
         if (cnt == 0) return;
         for (g.scroll_top..g.scroll_bottom + 1) |y| {
@@ -1148,7 +1152,7 @@ pub const Grid = struct {
 
     fn softReset(g: *Grid) void {
         // DECSTR: reset modes/attrs/scroll; keep screen content + cursor.
-        g.cur_fg = default_color; g.cur_bg = default_color; g.cur_ul = default_color; g.cur_attrs = 0;
+        g.cur_fg = default_color; g.cur_bg = default_color; g.cur_ul = default_color; g.cur_attrs = 0; g.cur_ul_style = 0;
         g.scroll_top = 0; g.scroll_bottom = g.rows - 1;
         g.pending_wrap = false;
         g.autowrap = true; g.origin_mode = false; g.cursor_visible = true;
@@ -1183,7 +1187,7 @@ pub const Grid = struct {
         g.title_stack.clearRetainingCapacity();
         g.cur_link = 0;
         g.alt = false; g.cx = 0; g.cy = 0;
-        g.cur_fg = default_color; g.cur_bg = default_color; g.cur_ul = default_color; g.cur_attrs = 0;
+        g.cur_fg = default_color; g.cur_bg = default_color; g.cur_ul = default_color; g.cur_attrs = 0; g.cur_ul_style = 0;
         g.scroll_top = 0; g.scroll_bottom = g.rows - 1;
         g.pending_wrap = false;
         g.autowrap = true; g.origin_mode = false; g.cursor_visible = true;
@@ -1497,14 +1501,14 @@ pub const Grid = struct {
                     try resp.appendSlice(alloc, s);
                 } else if (g.csi_len > 0 and g.csi_buf[0] == '=') {
                     // Kitty keyboard set: CSI = flags u
-                    g.kitty_kbd_flags = @intCast(@max(0, paramOr(params, 0, 0)));
+                    g.kitty_kbd_flags = @intCast(@min(@max(0, paramOr(params, 0, 0)), std.math.maxInt(u16)));
                 } else if (g.csi_len > 0 and g.csi_buf[0] == '>') {
                     // Kitty keyboard push: CSI > flags u
                     if (g.kitty_kbd_stack_len < g.kitty_kbd_stack.len) {
                         g.kitty_kbd_stack[g.kitty_kbd_stack_len] = g.kitty_kbd_flags;
                         g.kitty_kbd_stack_len += 1;
                     }
-                    g.kitty_kbd_flags = @intCast(@max(0, paramOr(params, 0, 0)));
+                    g.kitty_kbd_flags = @intCast(@min(@max(0, paramOr(params, 0, 0)), std.math.maxInt(u16)));
                 } else if (g.csi_len > 0 and g.csi_buf[0] == '<') {
                     // Kitty keyboard pop: CSI < n u
                     const n_pop: usize = @intCast(@max(1, paramOr(params, 0, 1)));
@@ -1710,8 +1714,8 @@ pub const Grid = struct {
                 };
                 const s = std.fmt.bufPrint(&tmp, "\x1b[{d};{d}$y", .{ mode, @as(u8, if (set) 1 else 2) }) catch "";
                 try resp.appendSlice(alloc, s);
-            } else if (!g.csi_private and !g.csi_dollar and g.csi_special) {
-                // DECSTR (CSI ! p)
+            } else if (!g.csi_private and !g.csi_dollar and g.csi_len > 0 and g.csi_buf[g.csi_len - 1] == '!') {
+                // DECSTR (CSI ! p) only; other intermediates (e.g. DECSCL "p) are not resets
                 g.softReset();
             },
             '{' => if (!g.csi_private and !g.csi_dollar and g.csi_len > 0 and g.csi_buf[0] == '#') {
@@ -2217,10 +2221,10 @@ pub const Grid = struct {
                         '#' => g.state = .hash_skip,
                         '=', '>' => g.state = .ground, // DECKPAM / DECKPNM (no-op)
                         'c' => { g.resetAll(); g.state = .ground; },
-                        'D' => { g.row_wrap[g.cy] = false; g.linefeed(); g.state = .ground; },
-                        'E' => { g.row_wrap[g.cy] = false; g.cx = 0; g.linefeed(); g.state = .ground; },
+                        'D' => { g.row_wrap[g.cy] = false; g.pending_wrap = false; g.linefeed(); g.state = .ground; },
+                        'E' => { g.row_wrap[g.cy] = false; g.pending_wrap = false; g.cx = 0; g.linefeed(); g.state = .ground; },
                         'H' => { if (g.cx < g.tab_stops.len) g.tab_stops[g.cx] = true; g.state = .ground; },
-                        'M' => { g.reverseIndex(); g.state = .ground; },
+                        'M' => { g.pending_wrap = false; g.reverseIndex(); g.state = .ground; },
                         '7' => { g.saveCursor(); g.state = .ground; },
                         '8' => { g.restoreCursor(); g.state = .ground; },
                         0x20...0x22, 0x24...0x27, 0x2C => { g.esc_intermediate = true; }, // stay in esc until final

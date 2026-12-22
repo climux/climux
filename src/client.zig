@@ -1306,7 +1306,7 @@ fn mouseEvent(raw: u32, x: u32, y: u32, sgr_release: bool) MouseEvent {
 fn sendSearch(alloc: std.mem.Allocator, fd: i32, dir: u8, query: []const u8) !void {
     var p = std.ArrayList(u8).empty;
     defer p.deinit(alloc);
-    try p.append(alloc, dir & 1);
+    try p.append(alloc, dir);
     try p.appendSlice(alloc, query);
     try sendFrame(alloc, fd, .search, p.items);
 }
@@ -1328,6 +1328,15 @@ fn runSelf(alloc: std.mem.Allocator, io: std.Io, argv: []const []const u8) void 
     const res = std.process.run(alloc, io, .{ .argv = list.items }) catch return;
     alloc.free(res.stdout);
     alloc.free(res.stderr);
+}
+
+fn runSelfOnSocket(alloc: std.mem.Allocator, io: std.Io, sock_path: []const u8, argv: []const []const u8) void {
+    var list = std.ArrayList([]const u8).empty;
+    defer list.deinit(alloc);
+    list.append(alloc, "-S") catch return;
+    list.append(alloc, sock_path) catch return;
+    list.appendSlice(alloc, argv) catch return;
+    runSelf(alloc, io, list.items);
 }
 
 fn execCommandLine(alloc: std.mem.Allocator, cl: *Client, io: std.Io, fd: i32, sock_path: []const u8, line: []const u8) !ExecResult {
@@ -1797,27 +1806,27 @@ fn execCommandLine(alloc: std.mem.Allocator, cl: *Client, io: std.Io, fd: i32, s
                 if (t.len == 2) {
                     // kill current session by name via one-shot
                     if (cl.name.len > 0) {
-                        const argv = [_][]const u8{ "session", "kill", cl.name };
+                        const argv = [_][]const u8{ "-S", sock_path, "session", "kill", cl.name };
                         runSelf(alloc, io, &argv);
                     }
                 } else {
-                    runSelf(alloc, io, t);
+                    runSelfOnSocket(alloc, io, sock_path, t);
                 }
                 return .none;
             }
         }
         // session new/list etc: run as climux command
-        runSelf(alloc, io, t);
+        runSelfOnSocket(alloc, io, sock_path, t);
         return .none;
     }
 
     if (std.mem.eql(u8, t[0], "config") or std.mem.eql(u8, t[0], "server")) {
-        runSelf(alloc, io, t);
+        runSelfOnSocket(alloc, io, sock_path, t);
         return .none;
     }
 
     // fallback: try as climux command
-    runSelf(alloc, io, t);
+    runSelfOnSocket(alloc, io, sock_path, t);
     return .none;
 }
 
@@ -2433,7 +2442,7 @@ const Client = struct {
         self.filterSessionMenu();
         // select current session if present
         for (self.menu.?.items, 0..) |mi, i| {
-            if (std.mem.eql(u8, mi.label, self.name)) {
+            if (std.mem.eql(u8, mi.label[0 .. std.mem.indexOfScalar(u8, mi.label, '\t') orelse mi.label.len], self.name)) {
                 self.menu.?.selected = i;
                 break;
             }
@@ -2834,7 +2843,7 @@ fn statusPad(avail: usize, label_len: usize, show: usize) usize {
                 const draw_style: u8 = if (style == 4) 1 else style;
                 const bc = bchars(draw_style);
                 if (l and r and u and d) ch = bc.x else if (l and r) ch = bc.v else if (u and d) ch = bc.h else continue;
-                const s = std.fmt.bufPrint(&tmp, "\x1b[{d};{d}H", .{ y + 1, x + 1 }) catch continue;
+                const s = std.fmt.bufPrint(&tmp, "\x1b[{d};{d}H", .{ y + 1 + yoff, x + 1 }) catch continue;
                 try out.appendSlice(self.alloc, s);
                 try out.appendSlice(self.alloc, borderAccent(self.theme, self.adjacentToActive(x, y)));
                 try out.appendSlice(self.alloc, ch.?);
@@ -2863,7 +2872,7 @@ fn statusPad(avail: usize, label_len: usize, show: usize) usize {
                 while (maxb > 0 and maxb < label.len and (label[maxb] & 0xC0) == 0x80) maxb -= 1;
                 var ti2: usize = 0;
                 while (ti2 < maxb) : (ti2 += 1) {
-                    const sx = std.fmt.bufPrint(&tmp, "\x1b[{d};{d}H", .{ by + 1, p.x + 1 + @as(u16, @intCast(ti2)) }) catch break;
+                    const sx = std.fmt.bufPrint(&tmp, "\x1b[{d};{d}H", .{ by + 1 + yoff, p.x + 1 + @as(u16, @intCast(ti2)) }) catch break;
                     try out.appendSlice(self.alloc, sx);
                     try out.appendSlice(self.alloc, if (p.active) "\x1b[0;1;32m" else "\x1b[0;90m");
                     try out.append(self.alloc, label[ti2]);
@@ -3678,7 +3687,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
             sendFrame(alloc, fd, .resize, &rp) catch {};
         }
         // stdin -> keymap
-        if (pfds[0].revents & std.posix.POLL.IN != 0) {
+        if (pfds[0].revents & (std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR | std.posix.POLL.NVAL) != 0) {
             const n = pty.readFd(0, &stdinbuf) catch 0;
             if (n == 0) {
                 // stdin EOF (headless): detach cleanly instead of spinning
@@ -3719,10 +3728,13 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                             if (cl.menuItemAt(m.ev.x, m.ev.y)) |idx| {
                                 if (cl.menu) |*menu| menu.selected = idx;
                                 if (cl.menu_kind == .sessions) {
-                                    if (idx < cl.menu_owned_labels.items.len) {
-                                        const target = cl.menu_owned_labels.items[idx];
-                                        if (!std.mem.eql(u8, target, cl.name)) {
-                                            switch_to.* = try alloc.dupe(u8, target);
+                                    if (cl.menu) |menu| {
+                                        if (idx < menu.items.len) {
+                                            const full = menu.items[idx].label;
+                                            const target = full[0 .. std.mem.indexOfScalar(u8, full, '\t') orelse full.len];
+                                            if (!std.mem.eql(u8, target, cl.name)) {
+                                                switch_to.* = try alloc.dupe(u8, target);
+                                            }
                                         }
                                     }
                                     cl.clearMenu();
@@ -4146,6 +4158,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                         0x0e => { // Ctrl-N newer command, else clear the line
                             if (!cl.recallCommand(alloc, false) and cl.command_query.items.len > 0) {
                                 cl.command_query.clearRetainingCapacity();
+                                cl.command_cursor = 0;
                             }
                             cl.drawAll() catch {};
                         },
@@ -4236,7 +4249,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                                 }
                             }
                             cl.pane_pick_mode = false;
-                            cl.pane_pick_val = 0; cl.pane_pick_len = 0;
+                            cl.pane_pick_val = 0; cl.pane_pick_len = 0; cl.pane_pick_qlen = 0;
                         }
                         cl.drawAll() catch {};
                         continue;

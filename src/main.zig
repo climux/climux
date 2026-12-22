@@ -89,6 +89,8 @@ pub fn main(init: std.process.Init) void {
         var has_dd = false;
         for (args.items) |a| if (std.mem.eql(u8, a, "--")) { has_dd = true; break; };
         const declared: bool = args.items.len > 0 and (std.mem.eql(u8, args.items[0], "attach") or
+            std.mem.eql(u8, args.items[0], "config") or
+            std.mem.eql(u8, args.items[0], "env") or
             (args.items.len > 1 and std.mem.eql(u8, args.items[0], "session") and std.mem.eql(u8, args.items[1], "new")));
         if (!has_dd and !declared) {
             for (args.items, 0..) |a, i| {
@@ -1080,7 +1082,8 @@ const server_info_cmd = cli.Command{ .name = "info", .about = "Show server versi
 
 fn runServerPath(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
-    std.debug.print("{s}\n", .{a.sock_path});
+    try std.Io.File.stdout().writeStreamingAll(a.init.io, a.sock_path);
+    try std.Io.File.stdout().writeStreamingAll(a.init.io, "\n");
     return 0;
 }
 fn runServerStatus(ctx: *cli.Context) !u8 {

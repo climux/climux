@@ -67,9 +67,17 @@ pub const EnvEntry = struct { name: []const u8, value: []const u8 };
 /// async-signal-safe calls between fork and exec (plan §Pane spawn).
 pub fn spawnPane(alloc: std.mem.Allocator, shell: []const u8, cols: u16, rows: u16, cwd: ?[]const u8, extra_env: []const EnvEntry) !Spawned {
     const shell_z = try alloc.dupeZ(u8, shell);
+    defer alloc.free(shell_z);
     const cwd_z: ?[:0]u8 = if (cwd) |d| (if (d.len > 0) try alloc.dupeZ(u8, d) else null) else null;
+    defer if (cwd_z) |cz| alloc.free(cz);
     // argv: [shell, "-i"? no: interactive shells detect tty; plain argv0 fine]
     const argv = try alloc.alloc(?[*:0]const u8, 2);
+    defer alloc.free(argv);
+    var owned_env = std.ArrayList([:0]u8).empty;
+    defer {
+        for (owned_env.items) |x| alloc.free(x);
+        owned_env.deinit(alloc);
+    }
     argv[0] = shell_z.ptr;
     argv[1] = null;
     // envp: clone environ, set/replace TERM + CLIMUX.
@@ -89,7 +97,12 @@ pub fn spawnPane(alloc: std.mem.Allocator, shell: []const u8, cols: u16, rows: u
     if (!has_climux) try env_list.append(alloc, "CLIMUX=1");
     for (extra_env) |e| {
         const entry = try std.fmt.allocPrintSentinel(alloc, "{s}={s}", .{ e.name, e.value }, 0);
+        owned_env.append(alloc, entry) catch |e2| {
+            alloc.free(entry);
+            return e2;
+        };
         const prefix = try std.fmt.allocPrint(alloc, "{s}=", .{e.name});
+        defer alloc.free(prefix);
         var replaced = false;
         for (env_list.items) |*itv| {
             const s: [*:0]const u8 = @ptrCast(itv.* orelse continue);
