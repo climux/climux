@@ -37,6 +37,7 @@ pub fn cpWidth(cp: u21) u2 {
 /// others later). `ESC _ G key=value,... ; payload ESC \` is the kitty form.
 pub const GraphicsCmd = struct {
     action: u8 = 0, // a
+    delete: u8 = 0, // d: what a delete removes (A = placements, i = image, ...)
     id: u32 = 0, // i
     placement: u32 = 0, // p
     cols: u16 = 0, // c
@@ -59,8 +60,8 @@ pub fn parseGraphicsHeader(header: []const u8) ?GraphicsCmd {
     while (it.next()) |kv| {
         if (kv.len == 0) continue;
         if (kv.len < 3 or kv[1] != '=') return null;
-        if (kv[0] == 'a') { // action is a letter (T, q, d, ...)
-            cmd.action = kv[2];
+        if (kv[0] == 'a' or kv[0] == 'd') { // action/delete are letters (T, q, d, A, ...)
+            if (kv[0] == 'a') cmd.action = kv[2] else cmd.delete = kv[2];
             continue;
         }
         if (kv[0] == 'z') { // z-index may be negative
@@ -91,7 +92,9 @@ pub fn parseGraphicsHeader(header: []const u8) ?GraphicsCmd {
 /// anchored to an absolute line id; the pixels live in `ImageData` by id.
 pub const ImagePlacement = struct {
     id: u32 = 0,
-    line: usize = 0, // absolute line id (history + grid)
+    placement: u32 = 0, // p: a placement of the same image can be shown more than once
+    line: usize = 0, // absolute line id (history + grid); snapshot: visible row
+    hidden: u16 = 0, // rows scrolled off above the viewport (snapshot only)
     col: u16 = 0,
     cols: u16 = 0,
     rows: u16 = 0,
@@ -110,6 +113,7 @@ pub const ImageData = struct {
 
 pub const image_cap: usize = 256 * 1024; // per image
 pub const image_total_cap: usize = 1024 * 1024; // per grid
+pub const sixel_format: u8 = 255; // ImageData.format marker for sixel payloads
 
 /// Repair wide-char halves left without their partner in one line.
 fn repairLine(cells: []Cell) void {
@@ -515,8 +519,11 @@ pub const Grid = struct {
     palette: [256]u32 = [_]u32{0} ** 256, // OSC 4 overrides (0 = terminal default)
     images: std.ArrayList(ImagePlacement) = .empty, // kitty graphics placements
     image_data: std.ArrayList(ImageData) = .empty, // payloads by id
-    gfx_payload: std.ArrayList(u8) = .empty, // payload of the APC in flight
+    gfx_payload: std.ArrayList(u8) = .empty, // payload of the APC/DCS in flight
     gfx_in_payload: bool = false,
+    gfx_last_id: u32 = 0, // id of the last transmission, for header-less chunks
+    sixel: bool = false, // the DCS in flight is a sixel image
+    gfx_next_id: u32 = 1, // synthetic ids for sixel images (they carry none)
     reverse_wrap: bool = false, // ?45 BS at column 0 wraps to the previous line
     protected_mode: bool = false, // DECSCA state for newly written cells
     dec_lrmm: bool = false, // ?69 left/right margin mode (tracked, margins not applied)
@@ -1178,6 +1185,8 @@ pub const Grid = struct {
         g.sgr_stack_len = 0;
         g.modify_other_keys = 0;
         g.kitty_kbd_flags = 0; g.kitty_kbd_stack_len = 0;
+        g.gfx_last_id = 0;
+        g.sixel = false; g.gfx_next_id = 1;
         if (g.clipboard) |c| { g.alloc.free(c); g.clipboard = null; }
         g.osc_len = 0; g.dcs_len = 0;
         g.g0_line_drawing = false; g.g1_line_drawing = false; g.g1_active = false;
@@ -1925,42 +1934,115 @@ pub const Grid = struct {
                 try resp.appendSlice(alloc, s);
             },
             't', 'T' => {
+                g.gfx_last_id = cmd.id;
                 g.storeImage(cmd, payload);
                 if (cmd.action == 'T' and !cmd.more) g.placeImage(cmd);
             },
             'p' => g.placeImage(cmd),
-            'd' => {
-                if (cmd.id == 0) {
-                    g.clearImages();
-                } else {
-                    var i: usize = 0;
-                    while (i < g.images.items.len) {
-                        if (g.images.items[i].id == cmd.id) _ = g.images.swapRemove(i) else i += 1;
+            0 => if (payload.len > 0) g.storeImage(cmd, payload), // continuation chunk (m=1/m=0 only)
+            'd' => switch (cmd.delete) {
+                'A' => g.images.clearRetainingCapacity(), // placements only, keep payloads
+                'i', 'I' => {
+                    g.dropPlacements(cmd.id);
+                    if (cmd.delete == 'i') g.dropData(cmd.id);
+                },
+                'p', 'P' => g.dropPlacementId(cmd.id, cmd.placement),
+                'c' => g.dropAtCursor(),
+                else => {
+                    if (cmd.id == 0) {
+                        g.clearImages();
+                    } else {
+                        g.dropPlacements(cmd.id);
+                        g.dropData(cmd.id);
                     }
-                    i = 0;
-                    while (i < g.image_data.items.len) {
-                        if (g.image_data.items[i].id == cmd.id) {
-                            g.alloc.free(g.image_data.items[i].data);
-                            _ = g.image_data.swapRemove(i);
-                        } else i += 1;
-                    }
-                }
+                },
             },
             else => {},
         }
     }
-    fn clearImages(g: *Grid) void {
-        for (g.image_data.items) |imd| g.alloc.free(imd.data);
+    /// `ESC P <digits/;> q` is sixel; DECRQSS (`$q`) and XTGETTCAP (`+q`) are not.
+    fn sixelParams(h: []const u8) bool {
+        for (h) |ch| if (!(ch >= '0' and ch <= '9') and ch != ';') return false;
+        return true;
+    }
+    /// Raster attributes `"Pan;Pad;Ph;Pv` carry the pixel size; default 1 cell.
+    fn sixelSize(p: []const u8) struct { w: u32, h: u32 } {
+        const q = std.mem.indexOfScalar(u8, p, '"') orelse return .{ .w = 8, .h = 16 };
+        var it = std.mem.splitScalar(u8, p[q + 1 ..], ';');
+        var vals: [4]u32 = .{ 0, 0, 0, 0 };
+        for (&vals) |*v| {
+            const tok = it.next() orelse break;
+            var end: usize = 0;
+            while (end < tok.len and tok[end] >= '0' and tok[end] <= '9') end += 1;
+            v.* = std.fmt.parseInt(u32, tok[0..end], 10) catch 0;
+        }
+        return .{ .w = if (vals[2] > 0) vals[2] else 8, .h = if (vals[3] > 0) vals[3] else 16 };
+    }
+    /// Keep the sixel payload under a synthetic id and place it at the cursor.
+    fn sixelReply(g: *Grid) void {
+        const payload = g.gfx_payload.items;
+        if (payload.len == 0) return;
+        const dims = sixelSize(payload);
+        const id = g.gfx_next_id;
+        g.gfx_next_id +%= 1;
+        if (g.gfx_next_id == 0) g.gfx_next_id = 1;
+        const cmd = GraphicsCmd{
+            .action = 't',
+            .id = id,
+            .format = sixel_format,
+            .src_w = @intCast(@min(dims.w, std.math.maxInt(u16))),
+            .src_h = @intCast(@min(dims.h, std.math.maxInt(u16))),
+            .cols = @intCast(@max(@min(dims.w / 8, g.cols), 1)),
+            .rows = @intCast(@max(@min(dims.h / 16, g.rows), 1)),
+        };
+        g.gfx_last_id = id;
+        g.storeImage(cmd, payload);
+        g.placeImage(cmd);
+    }
+    fn clearImages(g: *Grid) void {        for (g.image_data.items) |imd| g.alloc.free(imd.data);
         g.image_data.clearRetainingCapacity();
         g.images.clearRetainingCapacity();
     }
+    fn dropPlacements(g: *Grid, id: u32) void {
+        var i: usize = 0;
+        while (i < g.images.items.len) {
+            if (g.images.items[i].id == id) _ = g.images.swapRemove(i) else i += 1;
+        }
+    }
+    fn dropData(g: *Grid, id: u32) void {
+        var i: usize = 0;
+        while (i < g.image_data.items.len) {
+            if (g.image_data.items[i].id == id) {
+                g.alloc.free(g.image_data.items[i].data);
+                _ = g.image_data.swapRemove(i);
+            } else i += 1;
+        }
+    }
+    fn dropPlacementId(g: *Grid, id: u32, placement: u32) void {
+        var i: usize = 0;
+        while (i < g.images.items.len) {
+            const im = g.images.items[i];
+            if (im.placement == placement and (id == 0 or im.id == id)) _ = g.images.swapRemove(i) else i += 1;
+        }
+    }
+    fn dropAtCursor(g: *Grid) void {
+        const base: usize = if (g.history) |h| @intCast(h.total) else 0;
+        const col: u16 = @intCast(@min(g.cx, g.cols - 1));
+        var i: usize = 0;
+        while (i < g.images.items.len) {
+            const im = g.images.items[i];
+            if (im.line == base + g.cy and im.col == col) _ = g.images.swapRemove(i) else i += 1;
+        }
+    }
     /// Keep an image payload (chunked transmissions append, others replace).
+    /// Continuation chunks carry no action/id: they belong to `gfx_last_id`.
     fn storeImage(g: *Grid, cmd: GraphicsCmd, payload: []const u8) void {
         if (payload.len == 0) return;
+        const id: u32 = if (cmd.id != 0) cmd.id else if (cmd.action == 0) g.gfx_last_id else 0;
         var total: usize = payload.len;
         for (g.image_data.items, 0..) |imd, i| {
             total += imd.data.len;
-            if (imd.id != cmd.id) continue;
+            if (imd.id != id) continue;
             if ((imd.partial or cmd.more) and imd.data.len + payload.len <= image_cap) {
                 const bigger = g.alloc.realloc(imd.data, imd.data.len + payload.len) catch return;
                 @memcpy(bigger[imd.data.len..], payload);
@@ -1970,7 +2052,7 @@ pub const Grid = struct {
             if (payload.len > image_cap) return;
             const dup = g.alloc.dupe(u8, payload) catch return;
             g.alloc.free(imd.data);
-            g.image_data.items[i] = .{ .id = cmd.id, .format = cmd.format, .src_w = cmd.src_w, .src_h = cmd.src_h, .partial = cmd.more, .data = dup };
+            g.image_data.items[i] = .{ .id = id, .format = cmd.format, .src_w = cmd.src_w, .src_h = cmd.src_h, .partial = cmd.more, .data = dup };
             return;
         }
         if (payload.len > image_cap or total > image_total_cap) return;
@@ -1979,7 +2061,7 @@ pub const Grid = struct {
             _ = g.image_data.orderedRemove(0);
         }
         const dup = g.alloc.dupe(u8, payload) catch return;
-        g.image_data.append(g.alloc, .{ .id = cmd.id, .format = cmd.format, .src_w = cmd.src_w, .src_h = cmd.src_h, .partial = cmd.more, .data = dup }) catch g.alloc.free(dup);
+        g.image_data.append(g.alloc, .{ .id = id, .format = cmd.format, .src_w = cmd.src_w, .src_h = cmd.src_h, .partial = cmd.more, .data = dup }) catch g.alloc.free(dup);
     }
     fn placeImage(g: *Grid, cmd: GraphicsCmd) void {
         // Anchor to the monotonic line number (total pushed), not the retained
@@ -1989,9 +2071,17 @@ pub const Grid = struct {
         // app omitted c/r (kitty would use the real font metrics).
         const cols: u16 = if (cmd.cols != 0) cmd.cols else @max(cmd.src_w / 8, 1);
         const rows: u16 = if (cmd.rows != 0) cmd.rows else @max(cmd.src_h / 16, 1);
+        // Same image + placement id replaces its earlier placement.
+        for (g.images.items) |*old| {
+            if (old.id == cmd.id and old.placement == cmd.placement) {
+                old.* = .{ .id = cmd.id, .placement = cmd.placement, .line = base + g.cy, .col = @intCast(@min(g.cx, g.cols - 1)), .cols = @min(cols, g.cols), .rows = @min(rows, g.rows) };
+                return;
+            }
+        }
         if (g.images.items.len >= 32) _ = g.images.orderedRemove(0); // bound memory
         g.images.append(g.alloc, .{
             .id = cmd.id,
+            .placement = cmd.placement,
             .line = base + g.cy,
             .col = @intCast(@min(g.cx, g.cols - 1)),
             .cols = @min(cols, g.cols),
@@ -2096,7 +2186,7 @@ pub const Grid = struct {
                     switch (b) {
                         '[' => { g.state = .csi; g.csi_len = 0; g.csi_private = false; g.csi_special = false; g.csi_dollar = false; g.csi_space = false; },
                         ']' => { g.state = .osc; g.osc_len = 0; },
-                        'P', 'X', '^', '_' => { g.state = .dcs; g.dcs_len = 0; g.gfx_payload.clearRetainingCapacity(); g.gfx_in_payload = false; g.apc_state = if (b == '_') 1 else 0; },
+                        'P', 'X', '^', '_' => { g.state = .dcs; g.dcs_len = 0; g.gfx_payload.clearRetainingCapacity(); g.gfx_in_payload = false; g.sixel = false; g.apc_state = if (b == '_') 1 else 0; },
                         '(', ')' => { g.charset_target = if (b == '(') 0 else 1; g.state = .esc_charset; },
                         '*', '+', '-', '.', '/' => g.state = .esc_skip,
                         '#' => g.state = .hash_skip,
@@ -2145,6 +2235,8 @@ pub const Grid = struct {
                 .dcs => {
                     if (b == 0x1B) {
                         g.state = .dcs_esc;
+                    } else if (g.sixel) {
+                        if (g.gfx_payload.items.len < image_cap) g.gfx_payload.append(g.alloc, b) catch {};
                     } else if (g.apc_state == 1) {
                         if (b == 'G') {
                             g.apc_state = 2; // kitty graphics command
@@ -2162,6 +2254,9 @@ pub const Grid = struct {
                             g.dcs_buf[g.dcs_len] = b;
                             g.dcs_len += 1;
                         }
+                    } else if (b == 'q' and sixelParams(g.dcs_buf[0..g.dcs_len])) {
+                        g.sixel = true; // ESC P <params> q: sixel image follows
+                        g.gfx_payload.clearRetainingCapacity();
                     } else if (g.dcs_len < g.dcs_buf.len) {
                         g.dcs_buf[g.dcs_len] = b;
                         g.dcs_len += 1;
@@ -2169,8 +2264,13 @@ pub const Grid = struct {
                 },
                 .dcs_esc => {
                     if (b == '\\') {
-                        if (g.apc_state == 2) g.graphicsReply(resp, alloc) catch {} else g.dcsReply(resp, alloc) catch {};
+                        if (g.apc_state == 2) {
+                            g.graphicsReply(resp, alloc) catch {};
+                        } else if (g.sixel) {
+                            g.sixelReply();
+                        } else g.dcsReply(resp, alloc) catch {};
                     }
+                    g.sixel = false;
                     g.gfx_payload.clearRetainingCapacity();
                     g.gfx_in_payload = false;
                     g.apc_state = 0;
@@ -4470,6 +4570,7 @@ test "parseGraphicsHeader reads the common keys" {
     try std.testing.expectEqual(@as(u8, 1), pos.quiet);
     try std.testing.expect(pos.no_cursor);
     try std.testing.expectEqual(@as(u8, 0), parseGraphicsHeader("").?.action); // empty = defaults
+    try std.testing.expectEqual(@as(u8, 'A'), parseGraphicsHeader("a=d,d=A").?.delete); // delete is a letter
     try std.testing.expect(parseGraphicsHeader("mystery") == null);
     try std.testing.expect(parseGraphicsHeader("a=") == null); // action needs a value
     try std.testing.expect(parseGraphicsHeader("i=x") == null); // non-numeric
@@ -4509,6 +4610,13 @@ test "APC graphics query is answered and payloads stored" {
     try g.feed("\x1b_Ga=t,i=7,m=1;BBBB\x1b\\", &resp); // chunk 1 appends
     try g.feed("\x1b_Ga=t,i=7,m=0;CC\x1b\\", &resp); // chunk 2 finishes
     try std.testing.expectEqualStrings("AAAABBBBCC", g.image_data.items[0].data);
+    try g.feed("\x1b_Ga=t,i=9,m=1;DD\x1b\\", &resp);
+    try g.feed("\x1b_Gm=1;EE\x1b\\", &resp); // continuation chunks carry no action/id
+    try std.testing.expectEqual(@as(u32, 9), g.gfx_last_id);
+    try std.testing.expectEqual(@as(usize, 2), g.image_data.items.len);
+    try std.testing.expectEqualSlices(u8, "DDEE", g.image_data.items[1].data);
+    try g.feed("\x1b_Gm=0;FF\x1b\\", &resp);
+    try std.testing.expectEqualSlices(u8, "DDEEFF", g.image_data.items[1].data);
     try g.feed("\x1b_Ga=q;\x1b\\", &resp); // no id
     try std.testing.expectEqualStrings("\x1b_G;OK\x1b\\", resp.items);
     try g.feed("\x1b_Ga=T,i=1,c=4,r=2;DDDD\x1b\\", &resp); // display: placed
@@ -4517,11 +4625,48 @@ test "APC graphics query is answered and payloads stored" {
     try std.testing.expectEqual(@as(u16, 4), g.images.items[0].cols);
     try g.feed("\x1b_Ga=d,i=1;\x1b\\", &resp); // delete by id: placement + payload
     try std.testing.expectEqual(@as(usize, 0), g.images.items.len);
-    try std.testing.expectEqual(@as(usize, 1), g.image_data.items.len); // i=7 stays
+    try std.testing.expectEqual(@as(usize, 2), g.image_data.items.len); // i=7 and i=9 stay
     try g.feed("\x1b_Ga=T,i=2,c=300,r=9;\x1b\\", &resp); // clamped to the grid
     try std.testing.expectEqual(@as(u16, 4), g.images.items[0].cols);
     try std.testing.expectEqual(@as(u16, 2), g.images.items[0].rows);
+    try g.feed("\x1b_Ga=p,i=5,p=1,c=1,r=1;\x1b\\", &resp); // place without payload
+    try g.feed("\x1b_Ga=p,i=5,p=2,c=1,r=1;\x1b\\", &resp);
+    try std.testing.expectEqual(@as(usize, 3), g.images.items.len); // i=2 + two placements of i=5
+    try g.feed("\x1b_Ga=p,i=5,p=1,c=1,r=1;\x1b\\", &resp); // same id+placement replaces
+    try std.testing.expectEqual(@as(usize, 3), g.images.items.len);
+    try g.feed("\x1b_Ga=d,d=p,p=1;\x1b\\", &resp); // placement-level delete
+    try std.testing.expectEqual(@as(usize, 2), g.images.items.len);
+    try g.feed("\x1b_Ga=d,d=c;\x1b\\", &resp); // delete at cursor: all were placed there
+    try std.testing.expectEqual(@as(usize, 0), g.images.items.len);
+    try g.feed("\x1b_Ga=d,d=A;\x1b\\", &resp); // placements only
+    try std.testing.expectEqual(@as(usize, 0), g.images.items.len);
+    try std.testing.expectEqual(@as(usize, 2), g.image_data.items.len); // i=7 and i=9 payloads stay
+    try g.feed("\x1b_Ga=d,d=i,i=7;\x1b\\", &resp); // by id, including the payload
+    try std.testing.expectEqual(@as(usize, 1), g.image_data.items.len);
+    try g.feed("\x1b_Ga=t,i=8;ZZZZ\x1b\\", &resp);
+    try g.feed("\x1b_Ga=d;\x1b\\", &resp); // bare delete: everything
+    try std.testing.expectEqual(@as(usize, 0), g.image_data.items.len);
     _ = try g.resize(2, 1); // reflow drops placements and payloads
     try std.testing.expectEqual(@as(usize, 0), g.images.items.len);
     try std.testing.expectEqual(@as(usize, 0), g.image_data.items.len);
+}
+
+test "sixel DCS stores an image sized from its raster attributes" {
+    const g = try Grid.init(std.testing.allocator, 8, 2);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(std.testing.allocator);
+    try g.feed("\x1bPq\"1;1;16;32#0;2;0;0;0#0~~\x1b\\", &resp);
+    try std.testing.expectEqual(@as(usize, 1), g.image_data.items.len);
+    try std.testing.expectEqual(sixel_format, g.image_data.items[0].format);
+    try std.testing.expectEqual(@as(u16, 16), g.image_data.items[0].src_w);
+    try std.testing.expectEqual(@as(u16, 32), g.image_data.items[0].src_h);
+    try std.testing.expectEqual(@as(usize, 1), g.images.items.len);
+    try std.testing.expectEqual(@as(u16, 2), g.images.items[0].cols); // 16/8
+    try std.testing.expectEqual(@as(u16, 2), g.images.items[0].rows); // 32/16
+    try g.feed("\x1bP0;0;0q#0~\x1b\\", &resp); // params form, no raster attrs: one cell
+    try std.testing.expectEqual(@as(usize, 2), g.image_data.items.len);
+    try std.testing.expectEqual(@as(u16, 1), g.images.items[1].cols);
+    try g.feed("\x1bP$q q\x1b\\", &resp); // DECRQSS is not sixel
+    try std.testing.expectEqual(@as(usize, 2), g.image_data.items.len);
 }

@@ -509,7 +509,7 @@ fn outerKittyImages() bool {
 }
 
 /// Re-emit one stored image at the cursor, chunked at kitty's 4096-byte limit.
-fn emitKittyImage(out: *std.ArrayList(u8), alloc: std.mem.Allocator, d: vt.ImageData, cols: u16, rows: u16) !void {
+fn emitKittyImage(out: *std.ArrayList(u8), alloc: std.mem.Allocator, d: vt.ImageData, cols: u16, rows: u16, pid: u32, crop_y: u32, crop_h: u32) !void {
     if (d.data.len == 0) return;
     const iid: u32 = if (d.id != 0) d.id else 1; // shortcut: id-less images share one slot
     var off: usize = 0;
@@ -518,8 +518,10 @@ fn emitKittyImage(out: *std.ArrayList(u8), alloc: std.mem.Allocator, d: vt.Image
         const n = @min(@as(usize, 4096), d.data.len - off);
         const more = off + n < d.data.len;
         if (first) {
-            var hdr: [128]u8 = undefined;
-            const h = try std.fmt.bufPrint(&hdr, "\x1b_Ga=T,f={d},s={d},v={d},i={d},p=1,c={d},r={d},q=2,C=1{s};", .{ d.format, d.src_w, d.src_h, iid, cols, rows, if (more) ",m=1" else "" });
+            var crop_buf: [48]u8 = undefined;
+            const crop: []const u8 = if (crop_h > 0) (std.fmt.bufPrint(&crop_buf, ",y={d},h={d}", .{ crop_y, crop_h }) catch "") else "";
+            var hdr: [160]u8 = undefined;
+            const h = try std.fmt.bufPrint(&hdr, "\x1b_Ga=T,f={d},s={d},v={d},i={d},p={d},c={d},r={d},q=2,C=1{s}{s};", .{ d.format, d.src_w, d.src_h, iid, pid, cols, rows, crop, if (more) ",m=1" else "" });
             try out.appendSlice(alloc, h);
             first = false;
         } else {
@@ -531,16 +533,25 @@ fn emitKittyImage(out: *std.ArrayList(u8), alloc: std.mem.Allocator, d: vt.Image
     }
 }
 
+/// Best-effort sixel detection (no synchronous DA1 query mid-render).
+fn outerSixel() bool {
+    const term = if (getenv("TERM")) |t| std.mem.span(t) else "";
+    for ([_][]const u8{ "sixel", "mlterm", "foot", "yaft" }) |n| {
+        if (std.mem.indexOf(u8, term, n) != null) return true;
+    }
+    return false;
+}
+
 /// Draw pane images over the just-written rows, clipped to each pane rect.
 /// Without an image protocol, leave a visible placeholder instead.
-fn drawImages(cl: *Client, out: *std.ArrayList(u8), yoff: u16, kitty: bool) !void {
+fn drawImages(cl: *Client, out: *std.ArrayList(u8), yoff: u16, kitty: bool, sixel: bool) !void {
     const alloc = cl.alloc;
     var any = false;
     for (cl.panes.items) |p| {
         if (p.grid.images.items.len > 0) any = true;
     }
     if (!any) return;
-    if (!kitty) {
+    if (!kitty and !sixel) {
         for (cl.panes.items) |p| {
             for (p.grid.images.items) |im| {
                 if (im.line >= p.h or im.col >= p.w) continue;
@@ -556,23 +567,43 @@ fn drawImages(cl: *Client, out: *std.ArrayList(u8), yoff: u16, kitty: bool) !voi
         }
         return;
     }
-    try out.appendSlice(alloc, "\x1b_Ga=d,d=A\x1b\\"); // drop the previous frame's placements
+    if (kitty) try out.appendSlice(alloc, "\x1b_Ga=d,d=A\x1b\\"); // drop the previous frame's placements
     for (cl.panes.items) |p| {
         for (p.grid.images.items) |im| {
             if (im.line >= p.h or im.col >= p.w) continue;
-            const cols = @min(im.cols, p.w - im.col);
-            const rows = @min(im.rows, p.h - @as(u16, @intCast(im.line)));
-            if (cols == 0 or rows == 0) continue;
             const data = blk: {
                 for (p.grid.image_data.items) |imd| {
                     if (imd.id == im.id) break :blk imd;
                 }
                 continue;
             };
+            if (data.data.len == 0) continue;
             var pos: [32]u8 = undefined;
             const ps = std.fmt.bufPrint(&pos, "\x1b[{d};{d}H", .{ p.y + @as(u16, @intCast(im.line)) + 1 + yoff, p.x + im.col + 1 }) catch continue;
-            try out.appendSlice(alloc, ps);
-            try emitKittyImage(out, alloc, data, cols, rows);
+            if (data.format == vt.sixel_format) {
+                if (!sixel or im.hidden > 0) continue;
+                // shortcut: sixel paints over cells and has no delete; a redraw may smear until cleared
+                try out.appendSlice(alloc, ps);
+                try out.appendSlice(alloc, "\x1bPq");
+                try out.appendSlice(alloc, data.data);
+                try out.appendSlice(alloc, "\x1b\\");
+            } else {
+                if (!kitty or im.hidden >= im.rows) continue;
+                const row: u16 = @intCast(im.line);
+                const cols = @min(im.cols, p.w - im.col);
+                const rows = @min(im.rows - im.hidden, p.h - row);
+                if (cols == 0 or rows == 0) continue;
+                var crop_y: u32 = 0;
+                var crop_h: u32 = 0;
+                if (im.hidden > 0) {
+                    if (data.src_h == 0) continue; // no pixel height: cannot crop, skip
+                    const row_px: u32 = data.src_h / im.rows;
+                    crop_y = im.hidden * row_px;
+                    crop_h = rows * row_px;
+                }
+                try out.appendSlice(alloc, ps);
+                try emitKittyImage(out, alloc, data, cols, rows, if (im.placement != 0) im.placement else 1, crop_y, crop_h);
+            }
         }
     }
 }
@@ -616,16 +647,52 @@ test "drawImages clips to the pane and chunks the payload" {
     try cl.panes.append(a, .{ .id = 1, .x = 2, .y = 1, .w = 3, .h = 2, .active = true, .grid = g });
     var out = std.ArrayList(u8).empty;
     defer out.deinit(a);
-    try drawImages(&cl, &out, 0, true);
+    try drawImages(&cl, &out, 0, true, false);
     try std.testing.expect(std.mem.startsWith(u8, out.items, "\x1b_Ga=d,d=A\x1b\\"));
     try std.testing.expect(std.mem.indexOf(u8, out.items, "\x1b[3;4H") != null); // pane y+row, x+col
     try std.testing.expect(std.mem.indexOf(u8, out.items, "\x1b_Ga=T,f=100,s=8,v=16,i=9,p=1,c=2,r=1,q=2,C=1,m=1;") != null); // clipped, chunk 1
     try std.testing.expect(std.mem.indexOf(u8, out.items, "\x1b_Gm=0;") != null); // last chunk
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.items, "\x1b_Ga=T"));
     out.clearRetainingCapacity();
-    try drawImages(&cl, &out, 0, false); // no image protocol: placeholder
+    try drawImages(&cl, &out, 0, false, false); // no image protocol: placeholder
     try std.testing.expect(std.mem.indexOf(u8, out.items, "\x1b[3;4H\x1b[7m[i\x1b[0m") != null); // clipped to 2 cells
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.items, "[i"));
+}
+
+test "drawImages emits sixel payloads only when supported" {
+    const a = std.testing.allocator;
+    const g = try vt.Grid.init(a, 4, 2);
+    defer g.deinit();
+    const data = try a.dupe(u8, "\"1;1;8;16#0;2;0;0;0#0~~");
+    try g.image_data.append(a, .{ .id = 3, .format = vt.sixel_format, .src_w = 8, .src_h = 16, .data = data });
+    try g.images.append(a, .{ .id = 3, .line = 0, .col = 0, .cols = 1, .rows = 1 });
+    var cl = Client{ .alloc = a };
+    defer cl.panes.deinit(a);
+    try cl.panes.append(a, .{ .id = 1, .x = 0, .y = 0, .w = 4, .h = 2, .active = true, .grid = g });
+    var out = std.ArrayList(u8).empty;
+    defer out.deinit(a);
+    try drawImages(&cl, &out, 0, false, true);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "\x1b[1;1H\x1bPq\"1;1;8;16#0;2;0;0;0#0~~\x1b\\") != null);
+    out.clearRetainingCapacity();
+    try drawImages(&cl, &out, 0, true, false); // kitty only: sixel payload is not written
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "\x1bPq") == null);
+}
+
+test "drawImages crops a partially scrolled image" {
+    const a = std.testing.allocator;
+    const g = try vt.Grid.init(a, 4, 3);
+    defer g.deinit();
+    const data = try a.dupe(u8, "AAAA");
+    try g.image_data.append(a, .{ .id = 4, .format = 100, .src_w = 8, .src_h = 32, .data = data });
+    try g.images.append(a, .{ .id = 4, .line = 0, .col = 0, .cols = 2, .rows = 2, .hidden = 1 });
+    var cl = Client{ .alloc = a };
+    defer cl.panes.deinit(a);
+    try cl.panes.append(a, .{ .id = 1, .x = 0, .y = 0, .w = 4, .h = 3, .active = true, .grid = g });
+    var out = std.ArrayList(u8).empty;
+    defer out.deinit(a);
+    try drawImages(&cl, &out, 0, true, false);
+    // one hidden row of two 16px rows: source y=16, h=16, one row shown
+    try std.testing.expect(std.mem.indexOf(u8, out.items, ",c=2,r=1,q=2,C=1,y=16,h=16;") != null);
 }
 
 test "tab start keeps the active tab visible" {
@@ -2231,6 +2298,7 @@ const Client = struct {
     copy_input: CopyInput = .{},
     motion_on: bool = false, // outer terminal any-motion (1003) reporting state
     outer_images: ?bool = null, // outer terminal speaks kitty graphics (lazy)
+    outer_sixel: ?bool = null, // outer terminal speaks sixel (lazy)
     mouse: bool = true,
     theme: []const u8 = "dark",
     pane_border_status: u8 = 1,
@@ -2725,7 +2793,12 @@ fn statusPad(avail: usize, label_len: usize, show: usize) usize {
             self.outer_images = v;
             break :blk v;
         };
-        if (outer_images) try drawImages(self, &out, yoff, true) else try drawImages(self, &out, yoff, false);
+        const outer_sixel = self.outer_sixel orelse blk: {
+            const v = outerSixel();
+            self.outer_sixel = v;
+            break :blk v;
+        };
+        try drawImages(self, &out, yoff, outer_images, outer_sixel);
         // borders in uncovered gaps (pane-border-lines/style + indicators)
         var tmp: [32]u8 = undefined;
         const bchars = struct {

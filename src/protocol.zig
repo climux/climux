@@ -404,10 +404,12 @@ pub fn snapshotPayloadInto(alloc: std.mem.Allocator, b: *std.ArrayList(u8), s: S
         try w16(b, alloc, @intCast(p.images.len));
         for (p.images) |im| {
             try w32(b, alloc, im.id);
+            try w32(b, alloc, im.placement);
             try w32(b, alloc, @intCast(im.line));
             try w16(b, alloc, im.col);
             try w16(b, alloc, im.cols);
             try w16(b, alloc, im.rows);
+            try w16(b, alloc, im.hidden);
         }
         try w16(b, alloc, @intCast(p.image_data.len));
         for (p.image_data) |imd| {
@@ -553,16 +555,18 @@ pub fn parseSnapshot(alloc: std.mem.Allocator, p: []const u8) !Snapshot {
         if (r.i + 2 <= r.p.len) panes[i].kitty_flags = try r.rd16();
         if (r.i + 2 <= r.p.len) {
             const ic = try r.rd16();
-            if (@as(usize, ic) > (r.p.len - r.i) / 13) return error.BadFrame; // don't allocate a claimed count
+            if (@as(usize, ic) > (r.p.len - r.i) / 19) return error.BadFrame; // don't allocate a claimed count
             const arr = try alloc.alloc(vt.ImagePlacement, ic);
             errdefer alloc.free(arr);
             for (0..ic) |ii| {
                 arr[ii] = .{
                     .id = try r.rd32(),
+                    .placement = try r.rd32(),
                     .line = try r.rd32(),
                     .col = try r.rd16(),
                     .cols = try r.rd16(),
                     .rows = try r.rd16(),
+                    .hidden = try r.rd16(),
                 };
             }
             panes[i].images = arr;
@@ -756,7 +760,7 @@ test "snapshot round-trip" {
             .id = 8, .x = 0, .y = 0, .w = 2, .h = 1, .active = false, .curx = 0, .cury = 0, .grid_cols = 2, .grid_rows = 1, .cells = &cells, .copy_offset = 5,
         },
     };
-    var imgs = [_]vt.ImagePlacement{.{ .id = 5, .line = 3, .col = 2, .cols = 4, .rows = 1 }};
+    var imgs = [_]vt.ImagePlacement{.{ .id = 5, .placement = 2, .line = 3, .hidden = 1, .col = 2, .cols = 4, .rows = 1 }};
     panes[0].images = &imgs;
     var img_payload = [_]u8{ 'Q', 'U', 'J', 'D' };
     var imgd = [_]vt.ImageData{.{ .id = 5, .format = 100, .src_w = 8, .src_h = 16, .data = &img_payload }};
@@ -822,7 +826,9 @@ test "snapshot round-trip" {
     try std.testing.expectEqual(@as(u32, 0), back.panes[0].palette[2]);
     try std.testing.expectEqual(@as(usize, 1), back.panes[0].images.len);
     try std.testing.expectEqual(@as(u32, 5), back.panes[0].images[0].id);
+    try std.testing.expectEqual(@as(u32, 2), back.panes[0].images[0].placement);
     try std.testing.expectEqual(@as(usize, 3), back.panes[0].images[0].line);
+    try std.testing.expectEqual(@as(u16, 1), back.panes[0].images[0].hidden);
     try std.testing.expectEqual(@as(u16, 4), back.panes[0].images[0].cols);
     try std.testing.expectEqual(@as(usize, 1), back.panes[0].image_data.len);
     try std.testing.expectEqual(@as(u8, 100), back.panes[0].image_data[0].format);

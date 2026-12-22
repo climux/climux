@@ -893,8 +893,18 @@ pub const Server = struct {
                 const img_start = img_store.items.len;
                 const top: usize = (if (g.history) |h| @as(usize, @intCast(h.total)) else 0) - @min(off, hlen);
                 for (g.images.items) |im| {
-                    if (im.line < top or im.line >= top + g.rows) continue;
-                    img_store.appendAssumeCapacity(.{ .id = im.id, .line = im.line - top, .col = im.col, .cols = im.cols, .rows = im.rows });
+                    var v = im;
+                    v.hidden = 0;
+                    if (im.line < top) {
+                        const hid = top - im.line; // rows scrolled off above: crop
+                        if (hid > std.math.maxInt(u16)) continue;
+                        v.hidden = @intCast(hid);
+                        v.line = 0;
+                    } else {
+                        v.line = im.line - top;
+                        if (v.line >= g.rows) continue;
+                    }
+                    img_store.appendAssumeCapacity(v);
                 }
                 var cells: []vt.Cell = g.cells;
                 if (off > 0) {
