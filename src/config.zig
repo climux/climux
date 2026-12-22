@@ -426,7 +426,8 @@ fn applyKv(cfg: *Config, key: []const u8, v: []const u8) void {
     } else if (std.mem.eql(u8, key, "visual-bell")) {
         if (parseBool(v)) |b| cfg.visual_bell = b;
     } else if (std.mem.eql(u8, key, "history-limit")) {
-        cfg.history_limit = std.math.cast(u32, std.fmt.parseInt(u32, v, 10) catch cfg.history_limit) orelse cfg.history_limit;
+        const n = std.fmt.parseInt(u32, v, 10) catch cfg.history_limit;
+        if (n >= 100 and n <= vt.history_max) cfg.history_limit = n; // same range as `config set`
     } else if (std.mem.eql(u8, key, "base-index")) {
         cfg.base_index = std.fmt.parseInt(u16, v, 10) catch cfg.base_index;
     } else if (std.mem.eql(u8, key, "theme")) {
@@ -1408,6 +1409,12 @@ test "parseOutput: known keys, last wins, unknown ignored, defaults" {
 
     const cfg = parseOutput("foo=bar\nprefix=C-a\nprefix=C-b\n");
     try std.testing.expectEqual(@as(u8, 0x02), cfg.prefix);
+}
+
+test "history-limit from a file stays in the supported range" {
+    try std.testing.expectEqual(@as(u32, 2000), parseOutput("history-limit=4000000000\n").history_limit);
+    try std.testing.expectEqual(@as(u32, 2000), parseOutput("history-limit=5\n").history_limit);
+    try std.testing.expectEqual(@as(u32, 5000), parseOutput("history-limit=5000\n").history_limit);
 }
 
 test "mouse config: parse and validate" {
