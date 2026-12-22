@@ -168,10 +168,10 @@ fn pasteBuffer(s: *Server, sess: *Session, buf: []const u8) void {
         if (p.dead or p.fd < 0) return;
         if (p.grid.bracketed_paste) {
             pty.writeAllRaw(p.fd, "\x1b[200~") catch {};
-            pty.writeAllRaw(p.fd, buf) catch {};
+            pty.writeAllWait(p.fd, buf, 100);
             pty.writeAllRaw(p.fd, "\x1b[201~") catch {};
         } else {
-            pty.writeAllRaw(p.fd, buf) catch {};
+            pty.writeAllWait(p.fd, buf, 100);
         }
     }
 }
@@ -581,6 +581,13 @@ pub const Server = struct {
     channels: std.ArrayList(Channel) = .empty, // wait-for
     io: std.Io = undefined,
 
+    /// Write to a client; on failure (e.g. the send timeout of a stalled peer)
+    /// half-close it so the poll loop drops it instead of leaving a desynced stream.
+    fn sendAll(fd: i32, data: []const u8) void {
+        pty.writeAll(fd, data) catch {
+            _ = std.c.shutdown(fd, std.posix.SHUT.RDWR);
+        };
+    }
     fn sendFrame(_: *Server, fd: i32, tag: Tag, payload: []const u8) void {
         if (payload.len + 1 > protocol.max_frame) return;
         var hdr: [5]u8 = undefined;
@@ -590,10 +597,10 @@ pub const Server = struct {
             var buf: [517]u8 = undefined;
             @memcpy(buf[0..5], &hdr);
             if (payload.len > 0) @memcpy(buf[5..][0..payload.len], payload);
-            pty.writeAll(fd, buf[0 .. 5 + payload.len]) catch {};
+            sendAll(fd, buf[0 .. 5 + payload.len]);
         } else {
-            pty.writeAll(fd, &hdr) catch return;
-            pty.writeAll(fd, payload) catch {};
+            sendAll(fd, &hdr);
+            sendAll(fd, payload);
         }
     }
     fn sendText(s: *Server, fd: i32, tag: Tag, text: []const u8) void {
@@ -2459,7 +2466,7 @@ pub const Server = struct {
                     .send_keys => {
                         const t = s.resolveTarget(h.name) orelse { s.sendText(cl.fd, .err, "no such target"); cl.close_after = true; return; };
                         const p = t.pane orelse { s.sendText(cl.fd, .err, "no such pane"); cl.close_after = true; return; };
-                        if (!p.dead and h.dir.len > 0) pty.writeAllRaw(p.fd, h.dir) catch {};
+                        if (!p.dead and h.dir.len > 0) pty.writeAllWait(p.fd, h.dir, 100);
                         s.sendText(cl.fd, .result, "ok");
                         cl.close_after = true;
                     },
@@ -2785,7 +2792,7 @@ pub const Server = struct {
                         const sess = t.sess;
                         if (h.cmd == .save_buffer) {
                             const buf = bufferAt(sess, 0) orelse { s.sendText(cl.fd, .err, "no buffer"); cl.close_after = true; return; };
-                            const fd2 = std.c.open(cpath.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
+                            const fd2 = std.c.open(cpath.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
                             if (fd2 < 0) { s.sendText(cl.fd, .err, "open failed"); cl.close_after = true; return; }
                             const written = std.c.write(fd2, buf.ptr, buf.len);
                             _ = std.c.close(fd2);
@@ -2860,10 +2867,10 @@ pub const Server = struct {
                         if (activeWindow(sess)) |win| {
                             if (win.sync) {
                                 for (s.panes.items) |p| {
-                                    if (p.session == sess and p.window == win and !p.dead and p.fd >= 0) pty.writeAllRaw(p.fd, payload) catch {};
+                                    if (p.session == sess and p.window == win and !p.dead and p.fd >= 0) pty.writeAllWait(p.fd, payload, 100);
                                 }
                             } else if (s.activePane(sess)) |p| {
-                                if (!p.dead and p.fd >= 0) pty.writeAllRaw(p.fd, payload) catch {};
+                                if (!p.dead and p.fd >= 0) pty.writeAllWait(p.fd, payload, 100);
                             }
                         }
                     }
@@ -3510,6 +3517,7 @@ pub const Server = struct {
                     },
                     1 => {
                         if (pty.acceptUnix(listener)) |fd| {
+                            pty.setSendTimeout(fd, 10); // a stalled client must not wedge the poll loop
                             const cl = s.alloc.create(Client) catch { pty.closeFd(fd); continue; };
                             cl.* = .{ .fd = fd };
                             s.clients.append(s.alloc, cl) catch { pty.closeFd(fd); s.alloc.destroy(cl); };
@@ -3522,7 +3530,11 @@ pub const Server = struct {
                             // still try a read below if IN set; else drop
                             if (revs.items[i] & std.posix.POLL.IN == 0) { s.dropClient(cl); continue; }
                         }
-                        const nr = pty.readFd(fd, &readbuf) catch { s.dropClient(cl); continue; };
+                        const nr = pty.readFd(fd, &readbuf) catch |e| {
+                            if (e == error.WouldBlock) continue;
+                            s.dropClient(cl);
+                            continue;
+                        };
                         if (nr == 0) { s.dropClient(cl); continue; }
                         cl.buf.appendSlice(s.alloc, readbuf[0..nr]) catch { s.dropClient(cl); continue; };
                         while (true) {
@@ -3550,7 +3562,8 @@ pub const Server = struct {
                         var pane: ?*Pane = null;
                         for (s.panes.items) |p| if (p.fd == fd) { pane = p; };
                         const p = pane orelse continue;
-                        const nr = pty.readFd(fd, &readbuf) catch {
+                        const nr = pty.readFd(fd, &readbuf) catch |e| {
+                            if (e == error.WouldBlock) continue;
                             s.destroyPane(p, false);
                             continue;
                         };
@@ -3614,8 +3627,8 @@ pub const Server = struct {
                             std.mem.writeInt(u32, hdr[5..9], p.id, .little);
                             for (s.clients.items) |cl| {
                                 if (!attachedTo(cl, sess)) continue;
-                                pty.writeAll(cl.fd, &hdr) catch continue;
-                                pty.writeAll(cl.fd, data) catch continue;
+                                sendAll(cl.fd, &hdr);
+                                sendAll(cl.fd, data);
                             }
                         }
                     },

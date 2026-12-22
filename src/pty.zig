@@ -27,11 +27,20 @@ extern "c" fn listen(fd: c_int, backlog: c_int) c_int;
 extern "c" fn accept(fd: c_int, addr: ?*std.posix.sockaddr.un, len: ?*std.posix.socklen_t) c_int;
 extern "c" fn connect(fd: c_int, addr: *const std.posix.sockaddr.un, len: std.posix.socklen_t) c_int;
 extern "c" fn chmod(path: [*:0]const u8, mode: u32) c_int;
+extern "c" fn umask(mask: c_uint) c_uint;
+extern "c" fn pipe(fds: *[2]c_int) c_int;
 extern "c" fn getenv(name: [*:0]const u8) ?[*:0]u8;
 extern "c" fn proc_pidinfo(pid: c_int, flavor: c_int, arg: u64, buffer: *anyopaque, buffersize: c_int) c_int;
 
 fn setCloexec(fd: c_int) void {
     _ = std.c.fcntl(fd, @as(c_int, std.posix.F.SETFD), @as(c_int, std.posix.FD_CLOEXEC));
+}
+fn setNonblock(fd: c_int) void {
+    const flags = std.c.fcntl(fd, @as(c_int, std.posix.F.GETFL), @as(c_int, 0));
+    if (flags < 0) return;
+    var o: std.posix.O = @bitCast(@as(u32, @intCast(flags)));
+    o.NONBLOCK = true;
+    _ = std.c.fcntl(fd, @as(c_int, std.posix.F.SETFL), @as(c_int, @bitCast(@as(u32, @bitCast(o)))));
 }
 
 // ioctl request numbers are unsigned long on Darwin; std.c.ioctl takes c_int.
@@ -108,6 +117,7 @@ pub fn spawnPane(alloc: std.mem.Allocator, shell: []const u8, cols: u16, rows: u
         c._exit(127);
     }
     if (pid < 0) return error.ForkFailed;
+    setNonblock(master); // input writes must never wedge the server
     return .{ .pid = pid, .fd = master };
 }
 
@@ -189,6 +199,9 @@ pub fn listenUnix(path: []const u8) !i32 {
     const fd = try openSocket();
     errdefer _ = c.close(fd);
     var sa = sockaddr(path);
+    // Private from the instant bind creates it (chmod alone has a race window).
+    const old_mask = umask(0o077);
+    defer _ = umask(old_mask);
     if (bind(fd, &sa, sockLen(path)) != 0) return error.BindFailed;
     if (listen(fd, 16) != 0) return error.ListenFailed;
     return fd;
@@ -221,6 +234,11 @@ pub fn connectUnix(path: []const u8) !i32 {
 
 // macOS has no MSG_NOSIGNAL; SIGPIPE must be ignored there instead (see ignoreSigpipe).
 const no_signal: c_int = if (@hasDecl(std.posix.MSG, "NOSIGNAL")) std.posix.MSG.NOSIGNAL else 0;
+/// Bound blocking sends so one stalled peer cannot wedge the server forever.
+pub fn setSendTimeout(fd: i32, seconds: isize) void {
+    const tv = std.posix.timeval{ .sec = seconds, .usec = 0 };
+    std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&tv)) catch {};
+}
 pub fn writeAll(fd: i32, data: []const u8) !void {
     var off: usize = 0;
     while (off < data.len) {
@@ -251,10 +269,31 @@ pub fn readFd(fd: i32, buf: []u8) !usize {
     while (true) {
         const n = c.read(fd, buf.ptr, buf.len);
         if (n < 0) {
-            if (std.c.errno(n) == .INTR) continue;
+            const e = std.c.errno(n);
+            if (e == .INTR) continue;
+            if (e == .AGAIN) return error.WouldBlock; // poll said ready but nothing is there
             return error.ReadFailed;
         }
         return @intCast(n);
+    }
+}
+/// Best-effort write to a non-blocking fd: wait up to timeout_ms for room,
+/// then drop the rest so a pane that stops reading cannot wedge the server.
+pub fn writeAllWait(fd: i32, data: []const u8, timeout_ms: i32) void {
+    var off: usize = 0;
+    while (off < data.len) {
+        const n = c.write(fd, data.ptr + off, data.len - off);
+        if (n < 0) {
+            const e = std.c.errno(n);
+            if (e == .INTR) continue;
+            if (e != .AGAIN) return;
+            var pfd = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.OUT, .revents = 0 }};
+            const ready = std.posix.poll(&pfd, timeout_ms) catch return;
+            if (ready == 0) return;
+            continue;
+        }
+        if (n == 0) return;
+        off += @intCast(n);
     }
 }
 
@@ -441,4 +480,32 @@ test "validSocketName edge cases" {
     try std.testing.expect(!validSocketName(&([_]u8{'a'} ** 65)));
     try std.testing.expect(!validSocketName("a\x00b"));
     try std.testing.expect(!validSocketName("a\x7fb"));
+}
+
+test "writeAllWait drops the rest when a pipe is full; readFd reports WouldBlock" {
+    var fds: [2]c_int = undefined;
+    if (pipe(&fds) != 0) return error.SkipZigTest;
+    defer _ = c.close(fds[0]);
+    defer _ = c.close(fds[1]);
+    setNonblock(fds[1]);
+    var chunk: [4096]u8 = @splat('x');
+    var filled: usize = 0;
+    while (true) {
+        const n = c.write(fds[1], &chunk, chunk.len);
+        if (n <= 0) break;
+        filled += @intCast(n);
+    }
+    try std.testing.expect(filled > 0);
+    writeAllWait(fds[1], &chunk, 0); // must give up, not block
+    setNonblock(fds[0]);
+    var drain: [8192]u8 = undefined;
+    var got: usize = 0;
+    while (true) {
+        const n = readFd(fds[0], &drain) catch |e| {
+            try std.testing.expectEqual(error.WouldBlock, e);
+            break;
+        };
+        got += n;
+    }
+    try std.testing.expectEqual(filled, got); // nothing extra was written
 }
