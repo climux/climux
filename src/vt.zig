@@ -4618,6 +4618,23 @@ test "image placements anchor to the monotonic line counter" {
     try std.testing.expect(g.images.items[0].line < g.history.?.total);
 }
 
+test "parser survives arbitrary escape-heavy byte streams" {
+    var prng = std.Random.DefaultPrng.init(0x5eed);
+    const rnd = prng.random();
+    const g = try Grid.init(std.testing.allocator, 20, 5);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(std.testing.allocator);
+    const alphabet = "\x1b[]P_^XGq;#\"\\0123456789mascdrTt=?$+ABC abc~:";
+    var buf: [128]u8 = undefined;
+    for (0..3000) |_| {
+        for (&buf) |*b| b.* = alphabet[rnd.uintLessThan(usize, alphabet.len)];
+        g.feed(&buf, &resp) catch {};
+        resp.clearRetainingCapacity();
+        _ = try g.resize(rnd.intRangeAtMost(usize, 1, 40), rnd.intRangeAtMost(usize, 1, 10));
+    }
+}
+
 test "alt screen keeps image placements separate" {
     const g = try Grid.init(std.testing.allocator, 8, 2);
     defer g.deinit();
