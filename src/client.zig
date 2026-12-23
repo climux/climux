@@ -351,19 +351,45 @@ fn resolvePalette(pal: *const [256]u32, col: u32) u32 {
 }
 
 /// Encode a key for the kitty keyboard protocol when the app enabled
-/// "disambiguate escape codes" (flag 1). True when `b` was encoded.
+/// "disambiguate escape codes" (flag 1) or "report all keys as escape codes"
+/// (flag 8). True when `b` was encoded.
 fn kittyKey(out: *std.ArrayList(u8), alloc: std.mem.Allocator, flags: u16, b: u8, next: ?u8) bool {
-    if (flags & 1 == 0) return false;
+    const disambiguate = flags & 1 != 0;
+    const all_keys = flags & 8 != 0;
+    if (!disambiguate and !all_keys) return false;
     var tmp: [16]u8 = undefined;
     if (b == 0x1b) { // Alt+key, but never the start of a function-key sequence
         const n = next orelse return false;
         if (n == '[' or n == 'O' or n == 0x1b) return false;
-        const s = std.fmt.bufPrint(&tmp, "\x1b[{d};3u", .{n}) catch return false;
+        const base: u16 = switch (n) {
+            0x0d => 13,
+            0x09 => 9,
+            0x7f, 0x08 => 127,
+            else => n,
+        };
+        const s = std.fmt.bufPrint(&tmp, "\x1b[{d};3u", .{base}) catch return false;
+        out.appendSlice(alloc, s) catch return false;
+        return true;
+    }
+    // Unmodified Enter/Tab/Backspace stay legacy bytes unless flag 8 asks for
+    // every key as CSI u (flag 1 only disambiguates them when modified).
+    if (all_keys and (b == 0x0d or b == 0x09 or b == 0x7f or b == 0x08)) {
+        const cp: u16 = switch (b) {
+            0x0d => 13,
+            0x09 => 9,
+            else => 127,
+        };
+        const s = std.fmt.bufPrint(&tmp, "\x1b[{d}u", .{cp}) catch return false;
         out.appendSlice(alloc, s) catch return false;
         return true;
     }
     if (b >= 0x01 and b <= 0x1a and b != '\t' and b != '\r' and b != '\n' and b != 0x08) { // Ctrl+letter
         const s = std.fmt.bufPrint(&tmp, "\x1b[{d};5u", .{@as(u16, b) + 96}) catch return false;
+        out.appendSlice(alloc, s) catch return false;
+        return true;
+    }
+    if (all_keys and b >= 0x20 and b < 0x7f) { // printable ASCII key
+        const s = std.fmt.bufPrint(&tmp, "\x1b[{d}u", .{b}) catch return false;
         out.appendSlice(alloc, s) catch return false;
         return true;
     }
@@ -1264,6 +1290,29 @@ test "kittyKey encodes Ctrl and Alt keys only when enabled" {
     try std.testing.expect(!kittyKey(&out, a, 1, 0x1b, '[')); // arrow sequence stays raw
     try std.testing.expect(!kittyKey(&out, a, 1, '\r', null)); // Enter stays raw
     try std.testing.expect(!kittyKey(&out, a, 1, 'a', null)); // plain key stays raw
+}
+
+test "kittyKey flag 8 reports all ASCII keys and control keys" {
+    const a = std.testing.allocator;
+    var out = std.ArrayList(u8).empty;
+    defer out.deinit(a);
+    // flag 8 alone: printable keys become CSI u, sequences are not encoded here.
+    try std.testing.expect(kittyKey(&out, a, 8, 'a', null));
+    try std.testing.expectEqualStrings("\x1b[97u", out.items);
+    out.clearRetainingCapacity();
+    try std.testing.expect(kittyKey(&out, a, 8, ' ', null));
+    try std.testing.expectEqualStrings("\x1b[32u", out.items);
+    out.clearRetainingCapacity();
+    try std.testing.expect(kittyKey(&out, a, 8, '\r', null)); // Enter as CSI u under flag 8
+    try std.testing.expectEqualStrings("\x1b[13u", out.items);
+    out.clearRetainingCapacity();
+    try std.testing.expect(kittyKey(&out, a, 8, 0x7f, null)); // Backspace
+    try std.testing.expectEqualStrings("\x1b[127u", out.items);
+    out.clearRetainingCapacity();
+    try std.testing.expect(!kittyKey(&out, a, 8, 0x1b, null)); // bare Esc waits for the next byte
+    try std.testing.expectEqual(@as(usize, 0), out.items.len);
+    try std.testing.expect(kittyKey(&out, a, 8, 0x1b, 0x0d)); // Alt+Enter keeps its code point
+    try std.testing.expectEqualStrings("\x1b[13;3u", out.items);
 }
 
 test "linkAt returns the URI under a pane cell" {
@@ -2573,6 +2622,7 @@ const Client = struct {
 
     paste_capturing: bool = false,
     paste_state: u8 = 0,
+    kitty_seq: u8 = 0, // outer-terminal escape sequence in flight: 0 none,1 esc,2 csi,3 ss3,4 osc,5 dcs,6 osc-esc,7 dcs-esc
     paste_tail: [6]u8 = [_]u8{0} ** 6, // rolling tail for the end marker while capped
     paste_buf: std.ArrayList(u8) = .empty,
     mouse_carry: std.ArrayList(u8) = .empty,
@@ -5275,9 +5325,39 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                     cl.drawAll() catch {};
                 } else {
                     const kflags = if (cl.activePane()) |ap| ap.kitty_flags else 0;
-                    if (kittyKey(&fwd, alloc, kflags, byte, if (ki + 1 < kept) keptbuf[ki + 1] else null)) {
-                        if (byte == 0x1b and ki + 1 < kept) ki += 1; // Alt+key consumed both bytes
-                    } else try fwd.append(alloc, byte);
+                    if (cl.kitty_seq != 0) {
+                        // Inside a sequence from the outer terminal: forward raw
+                        // so kitty flag 8 never re-encodes its bytes.
+                        try fwd.append(alloc, byte);
+                        cl.kitty_seq = switch (cl.kitty_seq) {
+                            1 => switch (byte) {
+                                '[' => 2,
+                                'O' => 3,
+                                ']' => 4,
+                                'P' => 5,
+                                else => 0,
+                            },
+                            2, 3 => if (byte >= 0x40 and byte <= 0x7e) 0 else cl.kitty_seq,
+                            4 => switch (byte) {
+                                0x07 => 0,
+                                0x1b => 6,
+                                else => 4,
+                            },
+                            5 => if (byte == 0x1b) 7 else 5,
+                            6 => if (byte == '\\') 0 else 4,
+                            7 => if (byte == '\\') 0 else 5,
+                            else => 0,
+                        };
+                    } else if (byte == 0x1b) {
+                        if (kittyKey(&fwd, alloc, kflags, byte, if (ki + 1 < kept) keptbuf[ki + 1] else null)) {
+                            if (ki + 1 < kept) ki += 1; // Alt+key consumed both bytes
+                        } else {
+                            try fwd.append(alloc, byte);
+                            cl.kitty_seq = 1;
+                        }
+                    } else if (!kittyKey(&fwd, alloc, kflags, byte, null)) {
+                        try fwd.append(alloc, byte);
+                    }
                 }
             }
             if (cl.menu != null) {
