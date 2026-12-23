@@ -1915,6 +1915,28 @@ pub const Server = struct {
         s.sendSnapshot(sess) catch {};
     }
 
+    // Dragging a copy selection above or below its pane scrolls one line per
+    // event and pins the selection cursor to the edge line under the pointer.
+    // Returns true when the event was consumed (pointer vertically outside the
+    // copy pane); false lets the normal in-pane drag path run.
+    fn copyDragAutoscroll(s: *Server, sess: *Session, ev: protocol.MouseEvent) !bool {
+        const cp = if (sess.copy) |*cp| cp else return false;
+        const pane = s.findPane(cp.pane) orelse return false;
+        const g = pane.grid;
+        const rect = pane.rect;
+        if (ev.y >= rect.y and ev.y < rect.y + rect.h) return false;
+        const up = ev.y < rect.y;
+        const hlen: usize = if (g.history) |h| h.len else 0;
+        if (up) cp.offset = @min(cp.offset + 1, hlen) else cp.offset -|= 1;
+        const top_id: usize = hlen - @min(cp.offset, hlen);
+        const bot_id: usize = top_id + (if (g.rows > 0) g.rows - 1 else 0);
+        const col: usize = if (ev.x >= rect.x) @min(ev.x - rect.x, if (g.cols > 0) g.cols - 1 else 0) else 0;
+        cp.cursor = .{ .line = if (up) top_id else bot_id, .col = col };
+        cp.want_col = col;
+        try s.sendSnapshot(sess);
+        return true;
+    }
+
     fn handleMouse(s: *Server, sess: *Session, ev: protocol.MouseEvent, copy_on_select: bool) !void {
         if (ev.kind == protocol.MouseKind.release) sess.border_drag = false;
         if (sess.border_drag and ev.kind == protocol.MouseKind.drag) {
@@ -1927,6 +1949,11 @@ pub const Server = struct {
             return;
         }
         const maybe_pane = s.hitPane(sess, ev.x, ev.y);
+        // A selection drag past the pane edge scrolls the viewport and extends
+        // the selection to the edge line.
+        if (ev.kind == protocol.MouseKind.drag and sess.copy != null) {
+            if (try s.copyDragAutoscroll(sess, ev)) return;
+        }
         if (maybe_pane == null) {
             if (ev.kind == protocol.MouseKind.press) {
                 if (activeWindow(sess)) |win| {
@@ -1934,6 +1961,14 @@ pub const Server = struct {
                         sess.border_drag = true;
                         win.zoomed = false;
                         s.relayout(sess) catch {};
+                    }
+                }
+            }
+            // Releasing outside the pane still finishes the selection.
+            if (ev.kind == protocol.MouseKind.release) {
+                if (sess.copy) |cp| {
+                    if (cp.anchor) |anch| {
+                        if (copy_on_select and !posEq(anch, cp.cursor)) s.yankCopy(sess);
                     }
                 }
             }
@@ -5146,6 +5181,50 @@ test "integration: mouse wheel scrolls, drag selects and yanks" {
     try std.testing.expectEqual(@as(u32, 0), snap.panes[0].copy_offset);
     try std.testing.expect(snap.panes[0].copy_view == null);
     freeSnapshot(alloc, snap);
+}
+
+test "integration: drag past the pane edge autoscrolls the copy viewport" {
+    const alloc = std.testing.allocator;
+    var path_buf: [128]u8 = undefined;
+    const path = std.fmt.bufPrint(&path_buf, "/tmp/climux-it-dragscroll-{d}.sock", .{pty.myPid()}) catch unreachable;
+    const pid = try spawnTestServer(path);
+    defer killServerChild(pid);
+
+    const fd = try connectRetry(path);
+    defer pty.closeFd(fd);
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(alloc);
+
+    try sendHello(alloc, fd, "dragscroll", 80, 24);
+    var snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    freeSnapshot(alloc, snap);
+
+    try sendTag(alloc, fd, .input, "seq 1 100\n");
+    try expectPaneOutput(alloc, fd, &buf, "100");
+    drainFrames(alloc, fd, &buf);
+
+    // Wheel up enters copy mode scrolled into history.
+    try sendMouse(alloc, fd, .{ .kind = protocol.MouseKind.wheel_up, .button = 3, .mods = 0, .x = 10, .y = 5 });
+    snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    const off0 = snap.panes[0].copy_offset;
+    try std.testing.expect(off0 > 0);
+    freeSnapshot(alloc, snap);
+
+    // Press, then drag below the pane: viewport scrolls down one line and the
+    // selection pins to the bottom row.
+    try sendMouse(alloc, fd, .{ .kind = protocol.MouseKind.press, .button = 0, .mods = 0, .x = 0, .y = 5 });
+    snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    freeSnapshot(alloc, snap);
+    // The session is 24 rows here, so y=25 is past the bottom edge.
+    try sendMouse(alloc, fd, .{ .kind = protocol.MouseKind.drag, .button = 0, .mods = 0, .x = 5, .y = 25 });
+    snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    const off1 = snap.panes[0].copy_offset;
+    const cursor_row = if (snap.panes[0].copy_view) |cv| cv.cursor_row else return error.NoCopyView;
+    const sel_row_end = snap.panes[0].copy_view.?.sel_row_end;
+    freeSnapshot(alloc, snap);
+    try std.testing.expectEqual(off0 - 1, off1);
+    try std.testing.expectEqual(@as(u16, 23), cursor_row);
+    try std.testing.expectEqual(@as(u16, 23), sel_row_end);
 }
 
 test "integration: clear_history resets copy mode" {
