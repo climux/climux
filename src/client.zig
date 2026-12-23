@@ -447,39 +447,50 @@ fn ctrlByte(ch: u8) u8 {
     };
 }
 
-/// Rewrite complete kitty `CSI ... u` key sequences in `buf` to legacy bytes,
-/// in place (the encoding never grows, so write never overtakes read).
-/// Returns the new length; anything unrecognized or incomplete is kept as-is.
-fn decodeOuterKeys(buf: []u8) usize {
+const OuterKeys = struct {
+    n: usize, // decoded bytes at buf[0..n]
+    tail: usize, // incomplete sequence kept at buf[n..][0..tail] for the next read
+};
+
+/// Rewrite the outer terminal's kitty CSI-u sequences to legacy bytes in
+/// place. A sequence cut off by the read boundary is left at buf[n..] so the
+/// caller can prepend it to the next chunk instead of forwarding a broken
+/// fragment to the pane.
+fn decodeOuterKeys(buf: []u8) OuterKeys {
+    const max_carry = 64;
     var r: usize = 0;
     var w: usize = 0;
     while (r < buf.len) {
-        if (buf[r] == 0x1b and r + 1 < buf.len and buf[r + 1] == '[') {
-            var k = r + 2;
-            var num: u32 = 0;
-            var mods: u32 = 0;
-            var have_mods = false;
-            var ok = true;
-            while (k < buf.len and buf[k] >= 0x20 and buf[k] <= 0x3f) : (k += 1) {
-                const ch = buf[k];
-                if (ch >= '0' and ch <= '9') {
-                    const d: u32 = ch - '0';
-                    if (have_mods) mods = mods *| 10 +| d else num = num *| 10 +| d;
-                } else if (ch == ';' and !have_mods) {
-                    have_mods = true;
-                } else {
-                    ok = false;
-                    break;
+        if (buf[r] == 0x1b) {
+            if (r + 1 == buf.len) break; // lone trailing ESC: may open a sequence next read
+            if (buf[r + 1] == '[') {
+                var k = r + 2;
+                var num: u32 = 0;
+                var mods: u32 = 0;
+                var have_mods = false;
+                var ok = true;
+                while (k < buf.len and buf[k] >= 0x20 and buf[k] <= 0x3f) : (k += 1) {
+                    const ch = buf[k];
+                    if (ch >= '0' and ch <= '9') {
+                        const d: u32 = ch - '0';
+                        if (have_mods) mods = mods *| 10 +| d else num = num *| 10 +| d;
+                    } else if (ch == ';' and !have_mods) {
+                        have_mods = true;
+                    } else {
+                        ok = false;
+                        break;
+                    }
                 }
-            }
-            if (ok and k < buf.len and buf[k] == 'u') {
-                var dec: [3]u8 = undefined;
-                const m: u8 = @intCast(@min(if (have_mods) mods else 1, 255));
-                if (kittyToLegacy(&dec, num, m)) |bytes| {
-                    std.mem.copyForwards(u8, buf[w..][0..bytes.len], bytes);
-                    w += bytes.len;
-                    r = k + 1;
-                    continue;
+                if (k == buf.len) break; // no final byte yet: carry the fragment
+                if (ok and buf[k] == 'u') {
+                    var dec: [3]u8 = undefined;
+                    const m: u8 = @intCast(@min(if (have_mods) mods else 1, 255));
+                    if (kittyToLegacy(&dec, num, m)) |bytes| {
+                        std.mem.copyForwards(u8, buf[w..][0..bytes.len], bytes);
+                        w += bytes.len;
+                        r = k + 1;
+                        continue;
+                    }
                 }
             }
         }
@@ -487,7 +498,16 @@ fn decodeOuterKeys(buf: []u8) usize {
         w += 1;
         r += 1;
     }
-    return w;
+    const tail = buf.len - r;
+    // A lone ESC is forwarded at once (panes use it as a key); only a
+    // fragment that already opened a CSI sequence is worth carrying.
+    if (tail > 1 and tail <= max_carry) {
+        std.mem.copyForwards(u8, buf[w..][0..tail], buf[r..]);
+        return .{ .n = w, .tail = tail };
+    }
+    // Nothing carried: flush the rest verbatim.
+    std.mem.copyForwards(u8, buf[w..], buf[r..]);
+    return .{ .n = w + tail, .tail = 0 };
 }
 
 /// DECSCUSR cursor shape adjusted by ?12 (0 = terminal default).
@@ -1444,21 +1464,34 @@ test "kittyToLegacy maps disambiguated keys back to legacy bytes" {
 
 test "decodeOuterKeys rewrites complete CSI-u sequences in place" {
     var buf: [64]u8 = undefined;
-    const cases = [_]struct { in: []const u8, out: []const u8 }{
-        .{ .in = "ab\x1b[13u", .out = "ab\r" },
-        .{ .in = "\x1b[27u", .out = "\x1b" },
-        .{ .in = "\x1b[9;2u", .out = "\x1b[Z" },
-        .{ .in = "\x1b[97;5u", .out = "\x01" },
-        .{ .in = "\x1b[1;5A", .out = "\x1b[1;5A" }, // arrow: not CSI u, untouched
-        .{ .in = "\x1b[1", .out = "\x1b[1" }, // incomplete: kept for next read
-        .{ .in = "x\x1b[57344uy", .out = "x\x1b[57344uy" }, // unmappable: kept
-        .{ .in = "\x1b[27u\x1b[13u", .out = "\x1b\r" },
+    const cases = [_]struct { in: []const u8, out: []const u8, tail: []const u8 }{
+        .{ .in = "ab\x1b[13u", .out = "ab\r", .tail = "" },
+        .{ .in = "\x1b[27u", .out = "\x1b", .tail = "" },
+        .{ .in = "\x1b[9;2u", .out = "\x1b[Z", .tail = "" },
+        .{ .in = "\x1b[97;5u", .out = "\x01", .tail = "" },
+        .{ .in = "\x1b[1;5A", .out = "\x1b[1;5A", .tail = "" }, // arrow: not CSI u, untouched
+        .{ .in = "\x1b[1", .out = "", .tail = "\x1b[1" }, // incomplete: carried
+        .{ .in = "ab\x1b", .out = "ab\x1b", .tail = "" }, // lone ESC: forwarded at once
+        .{ .in = "x\x1b[57344uy", .out = "x\x1b[57344uy", .tail = "" }, // unmappable: kept
+        .{ .in = "\x1b[27u\x1b[13u", .out = "\x1b\r", .tail = "" },
     };
     for (cases) |cs| {
         @memcpy(buf[0..cs.in.len], cs.in);
-        const n = decodeOuterKeys(buf[0..cs.in.len]);
-        try std.testing.expectEqualSlices(u8, cs.out, buf[0..n]);
+        const dec = decodeOuterKeys(buf[0..cs.in.len]);
+        try std.testing.expectEqualSlices(u8, cs.out, buf[0..dec.n]);
+        try std.testing.expectEqualSlices(u8, cs.tail, buf[dec.n..][0..dec.tail]);
     }
+    // A sequence split across reads decodes once the remainder arrives.
+    @memcpy(buf[0..6], "\x1b[97;5");
+    var dec = decodeOuterKeys(buf[0..6]);
+    try std.testing.expectEqual(@as(usize, 0), dec.n);
+    try std.testing.expectEqualSlices(u8, "\x1b[97;5", buf[0..dec.tail]);
+    const carried = buf[0..dec.tail];
+    const next = "u";
+    std.mem.copyForwards(u8, buf[carried.len..][0..next.len], next);
+    dec = decodeOuterKeys(buf[0 .. carried.len + next.len]);
+    try std.testing.expectEqualSlices(u8, "\x01", buf[0..dec.n]); // Ctrl+A
+    try std.testing.expectEqual(@as(usize, 0), dec.tail);
 }
 
 test "linkAt returns the URI under a pane cell" {
@@ -2772,6 +2805,7 @@ const Client = struct {
     paste_tail: [6]u8 = [_]u8{0} ** 6, // rolling tail for the end marker while capped
     paste_buf: std.ArrayList(u8) = .empty,
     mouse_carry: std.ArrayList(u8) = .empty,
+    kitty_carry: std.ArrayList(u8) = .empty, // partial CSI-u sequence carried across reads
 
     fn menuRect(self: *const Client) ?Rect {
         const m = self.menu orelse return null;
@@ -4189,6 +4223,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
         cl.hist_saved.deinit(alloc);
         cl.paste_buf.deinit(alloc);
         cl.mouse_carry.deinit(alloc);
+        cl.kitty_carry.deinit(alloc);
         cl.draw_buf.deinit(alloc);
         for (cl.status_cmds.items) |e| { alloc.free(e.cmd); alloc.free(e.out); }
         cl.status_cmds.deinit(alloc);
@@ -4516,14 +4551,29 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
             }
             // Undo the outer terminal's kitty CSI-u encoding before the
             // byte-based prefix/copy/prompt machines see the keys.
-            if (outer_kitty) kept = decodeOuterKeys(keptbuf[0..kept]);
+            var keybuf: []const u8 = keptbuf[0..kept];
+            var ktmp = std.ArrayList(u8).empty; // holds kitty_carry + this read when decoding
+            defer ktmp.deinit(alloc);
+            if (outer_kitty) {
+                var kb: []u8 = keptbuf[0..kept];
+                if (cl.kitty_carry.items.len > 0) {
+                    ktmp.appendSlice(alloc, cl.kitty_carry.items) catch {};
+                    ktmp.appendSlice(alloc, kb) catch {};
+                    cl.kitty_carry.clearRetainingCapacity();
+                    kb = ktmp.items;
+                }
+                const dec = decodeOuterKeys(kb);
+                kept = dec.n;
+                if (dec.tail > 0) cl.kitty_carry.appendSlice(alloc, kb[dec.n..][0..dec.tail]) catch {};
+                keybuf = kb[0..kept];
+            }
             var fwd = std.ArrayList(u8).empty;
             defer fwd.deinit(alloc);
             var actions = std.ArrayList(u8).empty;
             defer actions.deinit(alloc);
             var ki: usize = 0;
             while (ki < kept) : (ki += 1) {
-                const byte = keptbuf[ki];
+                const byte = keybuf[ki];
                 if (cl.rename_mode) {
                     if (cl.rename_esc == 1) {
                         cl.rename_esc = if (byte == '[') 2 else 0;
@@ -5506,7 +5556,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                             else => 0,
                         };
                     } else if (byte == 0x1b) {
-                        if (kittyKey(&fwd, alloc, kflags, byte, if (ki + 1 < kept) keptbuf[ki + 1] else null)) {
+                        if (kittyKey(&fwd, alloc, kflags, byte, if (ki + 1 < kept) keybuf[ki + 1] else null)) {
                             if (ki + 1 < kept) ki += 1; // Alt+key consumed both bytes
                         } else {
                             try fwd.append(alloc, byte);
