@@ -1123,7 +1123,12 @@ pub const Grid = struct {
         errdefer g.alloc.free(s);
         @memcpy(s, g.cells);
         const rw = try g.alloc.alloc(bool, g.row_wrap.len);
+        errdefer g.alloc.free(rw);
         @memcpy(rw, g.row_wrap);
+        const imgs = try g.alloc.dupe(ImagePlacement, g.images.items);
+        errdefer g.alloc.free(imgs);
+        // all allocations succeeded: only now publish them, so an OOM above
+        // cannot leave saved_main/saved_row_wrap pointing at freed memory
         if (g.saved_main) |old| g.alloc.free(old);
         g.saved_main = s;
         if (g.saved_row_wrap) |oldrw| g.alloc.free(oldrw);
@@ -1137,7 +1142,6 @@ pub const Grid = struct {
         }
         @memset(g.cells, .{});
         @memset(g.row_wrap, false);
-        const imgs = try g.alloc.dupe(ImagePlacement, g.images.items); // before freeing: OOM must not dangle
         if (g.saved_images) |old| g.alloc.free(old);
         g.saved_images = imgs;
         g.images.clearRetainingCapacity();
@@ -4131,6 +4135,33 @@ test "1049 restore after DECSTBM and alt resize" {
     try std.testing.expectEqual(@as(usize, 2), g.scroll_bottom);
 }
 
+test "alt-screen enter/exit leaks nothing when any allocation fails" {
+    const a = std.testing.allocator;
+    // Walk every allocation point: an OOM mid-enterAlt must neither leak nor
+    // leave saved_main/saved_row_wrap/saved_images dangling (double free).
+    var fail: usize = 0;
+    while (true) : (fail += 1) {
+        var fa = std.testing.FailingAllocator.init(a, .{ .fail_index = fail });
+        const al = fa.allocator();
+        const g = Grid.init(al, 6, 2) catch {
+            try std.testing.expectEqual(fa.allocated_bytes, fa.freed_bytes);
+            if (!fa.has_induced_failure) break;
+            continue;
+        };
+        {
+            defer g.deinit();
+            var resp = std.ArrayList(u8).empty;
+            defer resp.deinit(al);
+            g.images.append(al, .{ .id = 1, .cols = 2, .rows = 1 }) catch {};
+            g.feed("\x1b[?1049h", &resp) catch {};
+            g.feed("\x1b[?1049l", &resp) catch {};
+            g.feed("\x1b[?47h", &resp) catch {};
+            g.feed("\x1b[?47l", &resp) catch {};
+        }
+        try std.testing.expectEqual(fa.allocated_bytes, fa.freed_bytes);
+        if (!fa.has_induced_failure) break;
+    }
+}
 
 test "OSC 8 hyperlink set and end" {
     const a = std.testing.allocator;
@@ -4499,7 +4530,7 @@ test "History resize keeps total monotonic" {
 test "fuzz: random bytes and resizes do not panic" {
     var prng = std.Random.DefaultPrng.init(0x12345678);
     const rnd = prng.random();
-    const alphabet = "\x1b[]();?0123456789;:<>=$'\"mHJKhlABCDEFGSTLMPX@`bcdefgnqrstu\\\x07\x9b\x90\x98\x9d\x80\xffxyz ~";
+    const alphabet = "\x1b[]();?0123456789;:<>=$'\"mHJKhlABCDEFGSTLMPX@`bcdefgnqrstu\\\x07\x9b\x90\x98\x9d\x80\xffxyz ~}#{!";
     var it: usize = 0;
     while (it < 200) : (it += 1) {
         const g = try Grid.init(std.testing.allocator, rnd.intRangeAtMost(u16, 1, 20), rnd.intRangeAtMost(u16, 1, 10));

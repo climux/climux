@@ -6008,3 +6008,30 @@ test "expandDisplay honors base_index for window_index" {
     try s.expandDisplay(sess, "#{window_index}", &out);
     try std.testing.expectEqualStrings("0", out.items);
 }
+
+test "recomputeSize is the smallest attached client and survives full detach" {
+    const a = std.testing.allocator;
+    var srv = Server{ .alloc = a, .shell = "/bin/sh" };
+    defer srv.clients.deinit(a);
+    var sess = Session{ .name = @constCast("s") };
+    var c1 = Client{ .fd = -1, .session_name = @constCast("s"), .attached = true, .cols = 100, .rows = 40 };
+    var c2 = Client{ .fd = -2, .session_name = @constCast("s"), .attached = true, .cols = 80, .rows = 50 };
+    var other = Client{ .fd = -3, .session_name = @constCast("other"), .attached = true, .cols = 10, .rows = 5 };
+    try srv.clients.append(a, &c1);
+    try srv.clients.append(a, &c2);
+    try srv.clients.append(a, &other);
+    srv.recomputeSize(&sess);
+    try std.testing.expectEqual(@as(u16, 80), sess.cols);
+    try std.testing.expectEqual(@as(u16, 40), sess.rows);
+    // the last detach keeps the size instead of shrinking to zero
+    c1.attached = false;
+    c2.attached = false;
+    srv.recomputeSize(&sess);
+    try std.testing.expectEqual(@as(u16, 80), sess.cols);
+    try std.testing.expectEqual(@as(u16, 40), sess.rows);
+    // a reattached client resizes again
+    c1.attached = true;
+    srv.recomputeSize(&sess);
+    try std.testing.expectEqual(@as(u16, 100), sess.cols);
+    try std.testing.expectEqual(@as(u16, 40), sess.rows);
+}

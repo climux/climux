@@ -1093,6 +1093,16 @@ const CopyInput = struct {
     }
 };
 
+/// Count repetitions for an action, consuming any pending count. A
+/// non-repeatable action drops the count so it cannot leak into the next key.
+fn takeRepeat(ci: *CopyInput, act: protocol.Action) u32 {
+    if (!countRepeatable(act)) {
+        _ = ci.takeCount();
+        return 1;
+    }
+    return ci.takeCount();
+}
+
 /// Motions that honor a vi count prefix in copy mode.
 fn countRepeatable(act: protocol.Action) bool {
     return switch (act) {
@@ -1226,6 +1236,18 @@ test "count prefix accumulates for copy motions" {
     try std.testing.expectEqual(@as(u32, 999), ci.takeCount()); // capped
     try std.testing.expect(countRepeatable(.copy_down));
     try std.testing.expect(!countRepeatable(.copy_yank));
+}
+
+test "a count does not leak past a non-repeatable copy action" {
+    var ci = CopyInput{};
+    _ = ci.feed('3');
+    try std.testing.expectEqual(@as(u32, 3), takeRepeat(&ci, .copy_down));
+    _ = ci.feed('5');
+    try std.testing.expectEqual(@as(u32, 1), takeRepeat(&ci, .copy_yank)); // dropped
+    try std.testing.expectEqual(@as(u32, 1), takeRepeat(&ci, .copy_down)); // not 5
+    _ = ci.feed('2');
+    try std.testing.expectEqual(@as(u32, 1), takeRepeat(&ci, .copy_toggle));
+    try std.testing.expectEqual(@as(u32, 1), takeRepeat(&ci, .copy_left));
 }
 
 test "kittyKey encodes Ctrl and Alt keys only when enabled" {
@@ -4973,10 +4995,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                             cl.drawAll() catch {};
                             continue;
                         }
-                        const rep: u32 = if (countRepeatable(act)) cl.copy_input.takeCount() else blk: {
-                            _ = cl.copy_input.takeCount();
-                            break :blk 1;
-                        };
+                        const rep: u32 = takeRepeat(&cl.copy_input, act);
                         for (0..rep) |_| try actions.append(alloc, @intFromEnum(act));
                         if (act == .copy_exit or act == .copy_yank or act == .copy_yank_line or act == .copy_yank_end_of_line) cl.copy_mode = false;
                     }

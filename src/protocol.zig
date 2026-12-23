@@ -1116,6 +1116,23 @@ test "snapshot copy_view linear round-trip" {
     try std.testing.expectEqual(@as(u16, 0), cv.sel_col_end);
 }
 
+fn freeParsedSnapshot(a: std.mem.Allocator, s: Snapshot) void {
+    for (s.panes) |p| {
+        a.free(p.cells);
+        if (p.saved_main) |sm| a.free(sm);
+        for (p.links) |lnk| a.free(lnk);
+        if (p.links.len > 0) a.free(p.links);
+        if (p.images.len > 0) a.free(p.images);
+        for (p.image_data) |imd| a.free(imd.data);
+        if (p.image_data.len > 0) a.free(p.image_data);
+    }
+    a.free(s.panes);
+    if (s.window_names.len > 0) a.free(s.window_names);
+    if (s.window_flags.len > 0) a.free(s.window_flags);
+    for (s.links) |lnk| a.free(lnk);
+    if (s.links.len > 0) a.free(s.links);
+}
+
 test "every truncated snapshot payload fails cleanly" {
     const a = std.testing.allocator;
     var uri_buf = "LINKURI-abc".*;
@@ -1136,20 +1153,50 @@ test "every truncated snapshot payload fails cleanly" {
     while (i < payload.len) : (i += 1) {
         // any prefix must either error or parse into a safely freeable snapshot
         const back = parseSnapshot(a, payload[0..i]) catch continue;
-        for (back.panes) |p| {
-            a.free(p.cells);
-            if (p.saved_main) |sm| a.free(sm);
-            for (p.links) |lnk| a.free(lnk);
-            if (p.links.len > 0) a.free(p.links);
-            if (p.images.len > 0) a.free(p.images);
-            for (p.image_data) |imd| a.free(imd.data);
-            if (p.image_data.len > 0) a.free(p.image_data);
-        }
-        a.free(back.panes);
-        if (back.window_names.len > 0) a.free(back.window_names);
-        if (back.window_flags.len > 0) a.free(back.window_flags);
-        for (back.links) |lnk| a.free(lnk);
-        if (back.links.len > 0) a.free(back.links);
+        freeParsedSnapshot(a, back);
+    }
+}
+
+test "fuzz: parseHello never panics on arbitrary bytes" {
+    var prng = std.Random.DefaultPrng.init(0x48454c4c);
+    const rnd = prng.random();
+    var buf: [64]u8 = undefined;
+    var it: usize = 0;
+    while (it < 500) : (it += 1) {
+        const n = rnd.intRangeAtMost(usize, 0, buf.len);
+        for (buf[0..n]) |*b| b.* = rnd.int(u8);
+        if (n > 0 and rnd.boolean()) buf[0] = version; // get past the version gate half the time
+        _ = parseHello(buf[0..n]) catch {};
+    }
+}
+
+test "fuzz: mutated snapshot payloads parse or fail without leaks" {
+    const a = std.testing.allocator;
+    var uri_buf = "LINKURI-abc".*;
+    const plinks = [_][]u8{&uri_buf};
+    var cells = [_]vt.Cell{.{}} ** 4;
+    var panes = [_]PaneSnap{.{
+        .id = 1, .x = 0, .y = 0, .w = 2, .h = 2, .active = true,
+        .curx = 1, .cury = 1, .grid_cols = 2, .grid_rows = 2, .cells = &cells, .links = &plinks,
+    }};
+    const wnames = [_][]const u8{"main"};
+    const wflags = [_]u8{1};
+    const slinks = [_][]u8{&uri_buf};
+    const snap = Snapshot{ .cols = 2, .rows = 2, .active_win = 0, .win_count = 1, .name = "s", .panes = &panes, .cwd = "/tmp", .window_names = &wnames, .window_flags = &wflags, .links = &slinks, .clients = 2 };
+    const payload = try snapshotPayload(a, snap);
+    defer a.free(payload);
+    var prng = std.Random.DefaultPrng.init(0x534e4150);
+    const rnd = prng.random();
+    var buf: [256]u8 = undefined;
+    var it: usize = 0;
+    while (it < 500) : (it += 1) {
+        const n = rnd.intRangeAtMost(usize, 1, @min(payload.len, buf.len));
+        @memcpy(buf[0..n], payload[0..n]);
+        const flips = rnd.intRangeAtMost(usize, 1, 4);
+        for (0..flips) |_| buf[rnd.intRangeLessThan(usize, 0, n)] = rnd.int(u8);
+        // any mutation must either error or parse into a safely freeable snapshot
+        const back = parseSnapshot(a, buf[0..n]) catch continue;
+        freeParsedSnapshot(a, back);
     }
 }
 
