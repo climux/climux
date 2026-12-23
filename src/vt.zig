@@ -129,7 +129,7 @@ fn repairLine(cells: []Cell) void {
                 continue;
             }
             cells[x] = .{}; // lead without continuation
-        } else if (cells[x].cp == 0 and (x == 0 or cells[x - 1].cp == 0)) {
+        } else if (cells[x].cp == 0 and x > 0 and cpWidth(cells[x - 1].cp) != 2) {
             cells[x] = .{}; // orphan continuation
         }
     }
@@ -212,6 +212,9 @@ fn trimLineEnd(src: []const Cell) usize {
     for (src, 0..) |cell, i| {
         if (!isDefaultCell(cell)) end = i + 1;
     }
+    // Never end on a wide-char lead whose continuation was trimmed off:
+    // the renderer would see half a character.
+    if (end > 0 and cpWidth(src[end - 1].cp) == 2) end -= 1;
     return end;
 }
 
@@ -360,12 +363,20 @@ pub const History = struct {
                 if (take > 1 and take < remaining) {
                     const last = logical.items[pos + take - 1];
                     const nextc = logical.items[pos + take];
-                    if (nextc.cp == 0 and last.cp != 0) take -= 1;
+                    if (nextc.cp == 0 and cpWidth(last.cp) == 2) take -= 1;
                 }
                 if (take == 0 and remaining > 0) take = 1;
                 const continues = (pos + take) < logical.items.len;
                 const chunk = logical.items[pos..][0..take];
-                if (chunk.len > 0 and chunk[0].cp == 0) chunk[0] = .{}; // never start a line with a continuation
+                if (chunk.len > 0 and chunk[0].cp == 0) {
+                    // Never start a line with a continuation: blank it and the
+                    // lead it belonged to (the last cell of the previous line).
+                    chunk[0] = .{};
+                    if (out.len > 0) {
+                        const prev = out.slots[out.slotIdx(out.len - 1)].cells;
+                        if (prev.len > 0 and cpWidth(prev[prev.len - 1].cp) == 2) prev[prev.len - 1] = .{};
+                    }
+                }
                 out.pushWrapped(chunk, continues);
                 pos += take;
                 if (take == 0) break;
@@ -379,7 +390,27 @@ pub const History = struct {
         // `total` is monotonic (absolute line ids): reflow re-emits lines, so
         // keep the old count and add the new one instead of restarting at 0.
         h.total += prev_total;
+        // Wide pairs may straddle a wrapped-line boundary: a lead at the end of
+        // one line pairs with a continuation at the start of the next. Repair
+        // every other combination so the renderer never sees half a char.
         for (0..h.len) |hi| repairLine(h.slots[h.slotIdx(hi)].cells);
+        const crosses = struct {
+            fn leadAtEnd(hh: *History, idx: usize) bool {
+                if (idx >= hh.len) return false;
+                const cells = hh.slots[hh.slotIdx(idx)].cells;
+                return cells.len > 0 and cpWidth(cells[cells.len - 1].cp) == 2;
+            }
+            fn contAtStart(hh: *History, idx: usize) bool {
+                if (idx >= hh.len) return false;
+                const cells = hh.slots[hh.slotIdx(idx)].cells;
+                return cells.len > 0 and cells[0].cp == 0;
+            }
+        };
+        for (0..h.len) |hi| {
+            const cells = h.slots[h.slotIdx(hi)].cells;
+            if (crosses.contAtStart(h, hi) and !(hi > 0 and h.lineWrapped(hi - 1) and crosses.leadAtEnd(h, hi - 1))) cells[0] = .{};
+            if (crosses.leadAtEnd(h, hi) and !crosses.contAtStart(h, hi + 1)) cells[cells.len - 1] = .{};
+        }
     }
 
     fn histW16(b: *std.ArrayList(u8), a: std.mem.Allocator, v: u16) !void {
@@ -775,7 +806,7 @@ pub const Grid = struct {
                 if (take > 1 and take < remaining) {
                     const last = line.items[pos + take - 1];
                     const nextc = line.items[pos + take];
-                    if (nextc.cp == 0 and last.cp != 0) take -= 1;
+                    if (nextc.cp == 0 and cpWidth(last.cp) == 2) take -= 1;
                 }
                 if (take == 0 and remaining > 0) take = 1;
                 try out_cells.ensureTotalCapacity(g.alloc, (out_row_count + 1) * new_cols);
@@ -1017,6 +1048,15 @@ pub const Grid = struct {
             }
         }
         if (g.cy >= g.rows) return;
+        // A wide char cannot fit in a one-column grid: render it as a blank
+        // instead of leaving a lead with no room for its continuation.
+        if (w == 2 and g.cols < 2) {
+            g.cells[g.cy * g.cols + g.cx] = .{ .cp = ' ', .fg = g.cur_fg, .bg = g.cur_bg, .ul = g.cur_ul, .attrs = attrs, .ul_style = g.cur_ul_style, .link = g.cur_link };
+            g.last_cp = ' ';
+            g.cx = 0;
+            g.pending_wrap = g.autowrap;
+            return;
+        }
         // Wide char at last column: wrap/clear last col then place.
         if (w == 2 and g.cx + 1 >= g.cols) {
             if (g.autowrap) {
@@ -1032,6 +1072,9 @@ pub const Grid = struct {
                 return;
             }
         }
+        // Overwriting a cross-line continuation (start of a wrapped row)
+        // clears the orphaned lead at the end of the previous row.
+        if (g.cx == 0 and g.cy > 0 and g.row_wrap[g.cy - 1] and g.cells[g.cy * g.cols].cp == 0) g.cells[(g.cy - 1) * g.cols + g.cols - 1] = g.blank();
         if (g.irm and w <= 2) {
             const base = g.cy * g.cols;
             if (g.cx + w < g.cols) std.mem.copyBackwards(Cell, g.cells[base + g.cx + w .. base + g.cols], g.cells[base + g.cx .. base + g.cols - w]);
@@ -3570,8 +3613,11 @@ test "wide char in 1-col grid does not write past row" {
     var resp = std.ArrayList(u8).empty;
     defer resp.deinit(a);
     try g.feed("界", &resp);
+    // No room for a lead+continuation pair: the char degrades to a blank
+    // instead of leaving an orphan lead on the next row.
     try std.testing.expectEqual(@as(u21, ' '), g.cellAt(0, 0).cp);
-    try std.testing.expectEqual(@as(u21, 0x754C), g.cellAt(0, 1).cp);
+    try std.testing.expectEqual(@as(u21, ' '), g.cellAt(0, 1).cp); // untouched, no orphan continuation
+    for (g.cells) |cell| try std.testing.expectEqual(@as(u21, ' '), cell.cp);
     try std.testing.expectEqual(@as(usize, 0), g.cx);
     try std.testing.expect(g.pending_wrap);
 }

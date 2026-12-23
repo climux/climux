@@ -396,6 +396,100 @@ fn kittyKey(out: *std.ArrayList(u8), alloc: std.mem.Allocator, flags: u16, b: u8
     return false;
 }
 
+/// Best-effort legacy byte encoding of a kitty `CSI num;mods u` key event
+/// (used when the outer terminal speaks the disambiguated protocol but the
+/// rest of the input pipeline is byte-based). Null when unmappable.
+fn kittyToLegacy(out: *[3]u8, num: u32, mods_raw: u8) ?[]const u8 {
+    const mask: u8 = if (mods_raw == 0) 0 else mods_raw - 1;
+    const shift = mask & 1 != 0;
+    const alt = mask & 2 != 0;
+    const ctrl = mask & 4 != 0;
+    if (num == 9 and shift and !ctrl and !alt) { // Shift+Tab
+        out[0] = 0x1b;
+        out[1] = '[';
+        out[2] = 'Z';
+        return out[0..3];
+    }
+    var base: u8 = switch (num) {
+        9 => '\t',
+        13 => '\r',
+        27 => 0x1b,
+        32 => ' ',
+        127 => 0x7f,
+        else => blk: {
+            if (num < 32 or num > 126) return null;
+            break :blk @intCast(num);
+        },
+    };
+    if (ctrl) base = ctrlByte(base);
+    if (shift and !ctrl) base = std.ascii.toUpper(base);
+    var n: usize = 0;
+    if (alt) {
+        out[0] = 0x1b;
+        n = 1;
+    }
+    out[n] = base;
+    return out[0 .. n + 1];
+}
+
+fn ctrlByte(ch: u8) u8 {
+    return switch (ch) {
+        'a'...'z' => ch - 'a' + 1,
+        'A'...'Z' => ch - 'A' + 1,
+        '@', '2' => 0,
+        '[', '3' => 27,
+        '\\', '4' => 28,
+        ']', '5' => 29,
+        '^', '6' => 30,
+        '_', '7' => 31,
+        '?', '8' => 127,
+        else => ch & 0x1f,
+    };
+}
+
+/// Rewrite complete kitty `CSI ... u` key sequences in `buf` to legacy bytes,
+/// in place (the encoding never grows, so write never overtakes read).
+/// Returns the new length; anything unrecognized or incomplete is kept as-is.
+fn decodeOuterKeys(buf: []u8) usize {
+    var r: usize = 0;
+    var w: usize = 0;
+    while (r < buf.len) {
+        if (buf[r] == 0x1b and r + 1 < buf.len and buf[r + 1] == '[') {
+            var k = r + 2;
+            var num: u32 = 0;
+            var mods: u32 = 0;
+            var have_mods = false;
+            var ok = true;
+            while (k < buf.len and buf[k] >= 0x20 and buf[k] <= 0x3f) : (k += 1) {
+                const ch = buf[k];
+                if (ch >= '0' and ch <= '9') {
+                    const d: u32 = ch - '0';
+                    if (have_mods) mods = mods *| 10 +| d else num = num *| 10 +| d;
+                } else if (ch == ';' and !have_mods) {
+                    have_mods = true;
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok and k < buf.len and buf[k] == 'u') {
+                var dec: [3]u8 = undefined;
+                const m: u8 = @intCast(@min(if (have_mods) mods else 1, 255));
+                if (kittyToLegacy(&dec, num, m)) |bytes| {
+                    std.mem.copyForwards(u8, buf[w..][0..bytes.len], bytes);
+                    w += bytes.len;
+                    r = k + 1;
+                    continue;
+                }
+            }
+        }
+        buf[w] = buf[r];
+        w += 1;
+        r += 1;
+    }
+    return w;
+}
+
 /// DECSCUSR cursor shape adjusted by ?12 (0 = terminal default).
 fn cursorShape(style: u8, blink: bool) u8 {
     if (style == 0) return if (blink) 0 else 2; // default blinking, or steady block
@@ -1327,6 +1421,44 @@ test "kittyKey flag 8 reports all ASCII keys and control keys" {
     try std.testing.expectEqual(@as(usize, 0), out.items.len);
     try std.testing.expect(kittyKey(&out, a, 8, 0x1b, 0x0d)); // Alt+Enter keeps its code point
     try std.testing.expectEqualStrings("\x1b[13;3u", out.items);
+}
+
+test "kittyToLegacy maps disambiguated keys back to legacy bytes" {
+    var out: [3]u8 = undefined;
+    try std.testing.expectEqualStrings("\x1b", kittyToLegacy(&out, 27, 1).?);
+    try std.testing.expectEqualStrings("\r", kittyToLegacy(&out, 13, 1).?);
+    try std.testing.expectEqualStrings("\t", kittyToLegacy(&out, 9, 1).?);
+    try std.testing.expectEqualStrings("\x1b[Z", kittyToLegacy(&out, 9, 2).?); // Shift+Tab
+    try std.testing.expectEqualStrings("\x7f", kittyToLegacy(&out, 127, 1).?);
+    try std.testing.expectEqualStrings("\t", kittyToLegacy(&out, 105, 5).?); // Ctrl+I
+    try std.testing.expectEqualStrings("\r", kittyToLegacy(&out, 109, 5).?); // Ctrl+M
+    try std.testing.expectEqualStrings("\x1b", kittyToLegacy(&out, 91, 5).?); // Ctrl+[
+    try std.testing.expectEqualStrings(&[_]u8{0x01}, kittyToLegacy(&out, 97, 5).?); // Ctrl+A
+    try std.testing.expectEqualStrings("a", kittyToLegacy(&out, 97, 1).?);
+    try std.testing.expectEqualStrings("A", kittyToLegacy(&out, 97, 2).?); // Shift+A
+    try std.testing.expectEqualStrings("\x1ba", kittyToLegacy(&out, 97, 3).?); // Alt+A
+    try std.testing.expectEqualStrings(&[_]u8{0x01}, kittyToLegacy(&out, 97, 6).?); // Ctrl+Shift+A
+    try std.testing.expectEqualStrings("\x1b\x01", kittyToLegacy(&out, 97, 7).?); // Ctrl+Alt+A
+    try std.testing.expectEqual(@as(?[]const u8, null), kittyToLegacy(&out, 57344, 1)); // unmappable
+}
+
+test "decodeOuterKeys rewrites complete CSI-u sequences in place" {
+    var buf: [64]u8 = undefined;
+    const cases = [_]struct { in: []const u8, out: []const u8 }{
+        .{ .in = "ab\x1b[13u", .out = "ab\r" },
+        .{ .in = "\x1b[27u", .out = "\x1b" },
+        .{ .in = "\x1b[9;2u", .out = "\x1b[Z" },
+        .{ .in = "\x1b[97;5u", .out = "\x01" },
+        .{ .in = "\x1b[1;5A", .out = "\x1b[1;5A" }, // arrow: not CSI u, untouched
+        .{ .in = "\x1b[1", .out = "\x1b[1" }, // incomplete: kept for next read
+        .{ .in = "x\x1b[57344uy", .out = "x\x1b[57344uy" }, // unmappable: kept
+        .{ .in = "\x1b[27u\x1b[13u", .out = "\x1b\r" },
+    };
+    for (cases) |cs| {
+        @memcpy(buf[0..cs.in.len], cs.in);
+        const n = decodeOuterKeys(buf[0..cs.in.len]);
+        try std.testing.expectEqualSlices(u8, cs.out, buf[0..n]);
+    }
 }
 
 test "linkAt returns the URI under a pane cell" {
@@ -4020,6 +4152,13 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
     // Bracketed paste from outer terminal so pane apps (nvim etc.) keep formatting.
     pty.writeAllRaw(1, "\x1b[?2004h") catch {};
     defer pty.writeAllRaw(1, "\x1b[?2004l") catch {};
+    // Kitty keyboard protocol (disambiguate flag, pushed so we pop on exit):
+    // Esc/Enter/Tab/modified keys arrive unambiguously, see decodeOuterKeys.
+    var outer_kitty = true;
+    pty.writeAllRaw(1, "\x1b[=1u") catch {
+        outer_kitty = false;
+    };
+    defer if (outer_kitty) pty.writeAllRaw(1, "\x1b[<u") catch {};
     // Drop kitty image placements so they don't outlive the client.
     defer if (outerKittyImages()) pty.writeAllRaw(1, "\x1b_Ga=d,d=A\x1b\\") catch {};
 
@@ -4375,6 +4514,9 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                     mi += 1;
                 }
             }
+            // Undo the outer terminal's kitty CSI-u encoding before the
+            // byte-based prefix/copy/prompt machines see the keys.
+            if (outer_kitty) kept = decodeOuterKeys(keptbuf[0..kept]);
             var fwd = std.ArrayList(u8).empty;
             defer fwd.deinit(alloc);
             var actions = std.ArrayList(u8).empty;
