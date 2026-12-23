@@ -526,6 +526,8 @@ fn encodeMouse(out: *std.ArrayList(u8), alloc: std.mem.Allocator, g: *vt.Grid, e
         },
         protocol.MouseKind.wheel_up => b = 64,
         protocol.MouseKind.wheel_down => b = 65,
+        protocol.MouseKind.wheel_left => b = 66,
+        protocol.MouseKind.wheel_right => b = 67,
         else => return,
     }
     if (ev.mods & protocol.MouseMods.shift != 0) b += 4;

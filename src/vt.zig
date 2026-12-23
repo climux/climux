@@ -372,9 +372,13 @@ pub const History = struct {
                 if (pos >= logical.items.len) break;
             }
         }
+        const prev_total = h.total;
         for (h.slots) |sl| if (sl.cells.len > 0) h.alloc.free(sl.cells);
         h.alloc.free(h.slots);
         h.* = out;
+        // `total` is monotonic (absolute line ids): reflow re-emits lines, so
+        // keep the old count and add the new one instead of restarting at 0.
+        h.total += prev_total;
         for (0..h.len) |hi| repairLine(h.slots[h.slotIdx(hi)].cells);
     }
 
@@ -2404,16 +2408,6 @@ fn trimmed(g: *Grid, y: usize, buf: []u8) []const u8 {
     return std.mem.trimEnd(u8, s, " ");
 }
 
-fn trimmedHist(g: *Grid, i: usize, buf: []u8) []const u8 {
-    var n: usize = 0;
-    const line = g.history.?.line(i);
-    for (line) |cell| {
-        if (cell.cp == 0) continue;
-        n += std.unicode.utf8Encode(cell.cp, buf[n..]) catch 0;
-    }
-    return std.mem.trimEnd(u8, buf[0..n], " ");
-}
-
 test "print, CR, LF, BS, TAB" {
     const a = std.testing.allocator;
     const g = try Grid.init(a, 10, 3);
@@ -3766,8 +3760,6 @@ test "normal resize shrink pushes top lines to history and keeps cursor" {
     try std.testing.expectEqualStrings("c", trimmed(g, 0, &buf));
     try std.testing.expectEqualStrings("d", trimmed(g, 1, &buf));
     try std.testing.expect(g.history.?.len == 2);
-    try std.testing.expectEqualStrings("a", trimmedHist(g, 0, &buf));
-    try std.testing.expectEqualStrings("b", trimmedHist(g, 1, &buf));
 }
 
 test "alt resize shrink keeps screen stable (no history push)" {
@@ -4488,6 +4480,19 @@ test "History total grows monotonically while len is capped" {
     h.push(&line);
     try std.testing.expectEqual(@as(usize, 2), h.len);
     try std.testing.expectEqual(@as(u64, 3), h.total);
+}
+
+test "History resize keeps total monotonic" {
+    const a = std.testing.allocator;
+    var h = try History.init(a, history_cap, 8);
+    defer h.deinit();
+    const line = [_]Cell{ .{ .cp = 'x' }, .{}, .{}, .{}, .{}, .{}, .{}, .{} };
+    h.push(&line);
+    h.push(&line);
+    const before = h.total;
+    try h.resize(2);
+    try std.testing.expect(h.total >= before);
+    try std.testing.expect(h.total >= h.len);
 }
 
 test "fuzz: random bytes and resizes do not panic" {

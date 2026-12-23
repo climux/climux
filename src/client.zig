@@ -1333,6 +1333,8 @@ const mouse_drag = protocol.MouseKind.drag;
 const mouse_motion = protocol.MouseKind.motion;
 const mouse_wheel_up = protocol.MouseKind.wheel_up;
 const mouse_wheel_down = protocol.MouseKind.wheel_down;
+const mouse_wheel_left = protocol.MouseKind.wheel_left;
+const mouse_wheel_right = protocol.MouseKind.wheel_right;
 
 /// Parse one complete mouse report at the start of `b`: SGR (\x1b[<b;x;yM/m)
 /// or the X10/UTF-8 form (\x1b[M b x y). Null when incomplete or not a report.
@@ -1384,7 +1386,12 @@ fn mouseEvent(raw: u32, x: u32, y: u32, sgr_release: bool) MouseEvent {
     var kind: u8 = undefined;
     var button: u8 = low;
     if (raw & 64 != 0) {
-        kind = if (low & 1 == 0) mouse_wheel_up else mouse_wheel_down;
+        kind = switch (low) {
+            0 => mouse_wheel_up,
+            1 => mouse_wheel_down,
+            2 => mouse_wheel_left,
+            else => mouse_wheel_right,
+        };
         button = 3;
     } else if (sgr_release) {
         kind = mouse_release;
@@ -1992,6 +1999,10 @@ test "parseMouseAt parses SGR modifiers/release/drag" {
     try std.testing.expectEqual(@as(u8, mouse_release), rel.ev.kind);
     const wheel = parseMouseAt("\x1b[<65;1;1M").?;
     try std.testing.expectEqual(@as(u8, mouse_wheel_down), wheel.ev.kind);
+    const hleft = parseMouseAt("\x1b[<66;1;1M").?;
+    try std.testing.expectEqual(@as(u8, mouse_wheel_left), hleft.ev.kind);
+    const hright = parseMouseAt("\x1b[<67;1;1M").?;
+    try std.testing.expectEqual(@as(u8, mouse_wheel_right), hright.ev.kind);
 }
 test "parseMouseAt parses SGR, X10 and rejects non-mouse" {
     const p = parseMouseAt("\x1b[<0;10;5M").?;

@@ -161,6 +161,8 @@ pub const MouseKind = struct {
     pub const motion: u8 = 4;
     pub const wheel_up: u8 = 5;
     pub const wheel_down: u8 = 6;
+    pub const wheel_left: u8 = 7;
+    pub const wheel_right: u8 = 8;
 };
 pub const MouseMods = struct {
     pub const shift: u8 = 1;
