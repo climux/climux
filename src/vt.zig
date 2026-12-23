@@ -4527,6 +4527,60 @@ test "History resize keeps total monotonic" {
     try std.testing.expect(h.total >= h.len);
 }
 
+test "fuzz: resize between every feed keeps history ids coherent" {
+    var prng = std.Random.DefaultPrng.init(0xbeef);
+    const rnd = prng.random();
+    const alphabet = "\x1b[]();?0123456789;:<>=$'\"mHJKhlABCDEFGSTLMPX@`bcdefgnqrstu\\\x07\x9b\x90\x98\x9d\x80\xffxyz ~\u{4E00}";
+    var it: usize = 0;
+    while (it < 150) : (it += 1) {
+        const g = try Grid.init(std.testing.allocator, rnd.intRangeAtMost(u16, 1, 12), rnd.intRangeAtMost(u16, 1, 6));
+        defer g.deinit();
+        g.history_limit = rnd.intRangeAtMost(u32, 1, 40);
+        try g.enableHistory();
+        var prev_total: u64 = 0;
+        var k: usize = 0;
+        while (k < 25) : (k += 1) {
+            var buf: [48]u8 = undefined;
+            const n = rnd.intRangeAtMost(usize, 1, buf.len);
+            for (buf[0..n]) |*b| b.* = alphabet[rnd.intRangeLessThan(usize, 0, alphabet.len)];
+            var resp = std.ArrayList(u8).empty;
+            defer resp.deinit(std.testing.allocator);
+            g.feed(buf[0..n], &resp) catch {};
+            // resize on every iteration, alternating shrink/grow
+            _ = g.resize(rnd.intRangeAtMost(u16, 1, 12), rnd.intRangeAtMost(u16, 1, 6)) catch {
+                try std.testing.expect(g.rows >= 1 and g.cols >= 1);
+                continue;
+            };
+            const h = &g.history.?;
+            // absolute line ids never go backwards, and the retained window
+            // stays inside [total-len, total)
+            try std.testing.expect(h.total >= prev_total);
+            try std.testing.expect(h.total >= h.len);
+            prev_total = h.total;
+            for (0..h.len) |hy| {
+                _ = h.cellAt(hy, 0);
+                _ = h.lineWrapped(hy);
+            }
+            // no orphan wide halves: every continuation follows a lead of
+            // width 2, and every lead is followed by a continuation (a line's
+            // trailing cells may be trimmed, so a final lead is fine)
+            for (0..h.len) |hy| {
+                var pending_lead = false;
+                for (0..h.cols) |x| {
+                    const c = h.cellAt(hy, x);
+                    if (pending_lead) {
+                        try std.testing.expectEqual(@as(u21, 0), c.cp);
+                        pending_lead = false;
+                        continue;
+                    }
+                    if (c.cp == 0 and x > 0) try std.testing.expect(cpWidth(h.cellAt(hy, x - 1).cp) == 2);
+                    if (cpWidth(c.cp) == 2) pending_lead = true;
+                }
+            }
+        }
+    }
+}
+
 test "fuzz: random bytes and resizes do not panic" {
     var prng = std.Random.DefaultPrng.init(0x12345678);
     const rnd = prng.random();

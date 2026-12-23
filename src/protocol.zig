@@ -667,6 +667,51 @@ test "frame round-trip" {
     try std.testing.expectEqual(@as(usize, 0), f2.payload.len);
 }
 
+test "parseFrame never trusts a mutated length field" {
+    var b = std.ArrayList(u8).empty;
+    defer b.deinit(std.testing.allocator);
+    try appendFrame(std.testing.allocator, &b, .snapshot, "hello");
+    const valid = b.items;
+    // every truncation is incomplete, never a parse past the buffer
+    for (0..valid.len) |n| {
+        try std.testing.expectEqual(@as(?Parsed, null), try parseFrame(valid[0..n]));
+    }
+    const full = (try parseFrame(valid)).?;
+    try std.testing.expectEqual(@as(usize, valid.len), full.consumed);
+    try std.testing.expectEqualStrings("hello", full.payload);
+    // length field mutations: 0 and beyond max_frame are rejected, a larger
+    // claim than the buffer is incomplete, an exact claim parses
+    var buf: [64]u8 = undefined;
+    @memcpy(buf[0..valid.len], valid);
+    const len_at = struct {
+        fn set(s: []u8, v: u32) void {
+            std.mem.writeInt(u32, s[0..4], v, .little);
+        }
+    };
+    len_at.set(&buf, 0);
+    try std.testing.expectError(error.BadFrame, parseFrame(buf[0..valid.len]));
+    len_at.set(&buf, max_frame + 1);
+    try std.testing.expectError(error.BadFrame, parseFrame(buf[0..valid.len]));
+    len_at.set(&buf, @intCast(valid.len - 4 + 1));
+    try std.testing.expectEqual(@as(?Parsed, null), try parseFrame(buf[0..valid.len]));
+    len_at.set(&buf, @intCast(valid.len - 4));
+    try std.testing.expectEqual(@as(usize, valid.len), (try parseFrame(buf[0..valid.len])).?.consumed);
+    // random bytes: a parse is always inside the buffer
+    var prng = std.Random.DefaultPrng.init(0xf4a3e);
+    const rnd = prng.random();
+    var it: usize = 0;
+    while (it < 500) : (it += 1) {
+        var rbuf: [32]u8 = undefined;
+        for (&rbuf) |*x| x.* = rnd.int(u8);
+        if (rnd.boolean()) std.mem.writeInt(u32, rbuf[0..4], rnd.intRangeAtMost(u32, 1, 20), .little);
+        const p = parseFrame(&rbuf) catch continue;
+        if (p) |f| {
+            try std.testing.expect(f.consumed <= rbuf.len);
+            try std.testing.expect(f.payload.len + 5 == f.consumed);
+        }
+    }
+}
+
 test "max_frame fits a multi-megabyte snapshot" {
     const a = std.testing.allocator;
     const big = try a.alloc(u8, 2 * 1024 * 1024);

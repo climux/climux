@@ -2013,6 +2013,58 @@ test "filterPaste caps a never-ending paste" {
     try std.testing.expect(!cl.paste_capturing);
 }
 
+test "fuzz: bracketed paste parsing is independent of read splits" {
+    const a = std.testing.allocator;
+    const Frag = [_][]const u8{ "\x1b[200~", "\x1b[201~", "\x1b[20", "0~", "\x1b[", "\x1b", "a", "xy", "\x1b[201" };
+
+    const check = struct {
+        fn run(alloc: std.mem.Allocator, stream: []const u8, splits: []const usize) !void {
+            var cl = Client{ .alloc = alloc };
+            defer cl.paste_buf.deinit(alloc);
+            var out = std.ArrayList(u8).empty;
+            defer out.deinit(alloc);
+            var start: usize = 0;
+            for (splits) |sp| {
+                filterPaste(&cl, alloc, -1, stream[start..sp], &out);
+                start = sp;
+            }
+            filterPaste(&cl, alloc, -1, stream[start..], &out);
+
+            var whole = Client{ .alloc = alloc };
+            defer whole.paste_buf.deinit(alloc);
+            var whole_out = std.ArrayList(u8).empty;
+            defer whole_out.deinit(alloc);
+            filterPaste(&whole, alloc, -1, stream, &whole_out);
+
+            try std.testing.expectEqualSlices(u8, whole_out.items, out.items);
+            try std.testing.expectEqualSlices(u8, whole.paste_buf.items, cl.paste_buf.items);
+            try std.testing.expectEqual(whole.paste_state, cl.paste_state);
+            try std.testing.expectEqual(whole.paste_capturing, cl.paste_capturing);
+        }
+    };
+
+    var prng = std.Random.DefaultPrng.init(0x9a5e);
+    const rnd = prng.random();
+    var it: usize = 0;
+    while (it < 500) : (it += 1) {
+        var stream = std.ArrayList(u8).empty;
+        defer stream.deinit(a);
+        const n = rnd.intRangeAtMost(usize, 1, 30);
+        for (0..n) |_| try stream.appendSlice(a, Frag[rnd.intRangeLessThan(usize, 0, Frag.len)]);
+        var splits = std.ArrayList(usize).empty;
+        defer splits.deinit(a);
+        var pos: usize = 0;
+        while (pos < stream.items.len) {
+            pos += rnd.intRangeAtMost(usize, 1, 8);
+            if (pos >= stream.items.len) break;
+            // a call ending right after ESC flushes it by design, so skip that split
+            if (stream.items[pos - 1] == 0x1b) continue;
+            try splits.append(a, pos);
+        }
+        try check.run(a, stream.items, splits.items);
+    }
+}
+
 test "parseMouseAt parses X10 release" {
     const rel = parseMouseAt("\x1b[M\x23\x21\x21").?; // 0x23-32 = 3 => release
     try std.testing.expectEqual(@as(u8, mouse_release), rel.ev.kind);

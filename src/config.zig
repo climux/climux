@@ -1982,3 +1982,57 @@ test "fuzz: config parser survives arbitrary lines" {
         if (cfg.env.len > 0) a.free(cfg.env);
     }
 }
+
+test "fuzz: config line parser never panics on arbitrary bytes" {
+    var prng = std.Random.DefaultPrng.init(0xc0f1);
+    const rnd = prng.random();
+    const alphabet = "= \t\n\r#\"'\\-_abcxyz019:;/[]{}()$`\x00\x1b\x80\xff" ++
+        "prefix=C-a\nbind_x=kill-pane\nsetenv FOO bar\nstatus-left=#S ";
+    var it: usize = 0;
+    while (it < 500) : (it += 1) {
+        var buf: [256]u8 = undefined;
+        const n = rnd.intRangeAtMost(usize, 0, buf.len);
+        for (buf[0..n]) |*b| b.* = alphabet[rnd.intRangeLessThan(usize, 0, alphabet.len)];
+        _ = parseOutput(buf[0..n]); // alloc-free path
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        _ = parseOutputAlloc(arena.allocator(), buf[0..n]);
+    }
+    // pathological shapes: long line, no newline, only separators
+    const long = "prefix=" ++ ("x" ** 100_000);
+    _ = parseOutput(long);
+    _ = parseOutput("=====\n\r\n\r");
+    _ = parseOutput("\x00\x00=\x00");
+}
+
+test "runCommand: set/unset on a messy settings file keeps it parseable" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const plen = try tmp.dir.realPath(io, &pbuf);
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put("CLIMUX_CONFIG", try std.fmt.allocPrint(a, "{s}/settings", .{pbuf[0..plen]}));
+
+    // duplicate keys, a commented-out key, CRLF line endings, no trailing newline
+    try tmp.dir.writeFile(io, .{ .sub_path = "settings", .data = "prefix=C-a\r\n# prefix=C-x\nprefix=C-b\nshell=/bin/sh" });
+
+    try std.testing.expectEqual(@as(u8, 0), try runCommand(a, io, &env, &.{ "set", "prefix", "C-c" }));
+    const after_set = try tmp.dir.readFileAlloc(io, "settings", a, .limited(1 << 20));
+    const cfg = parseOutput(after_set);
+    try std.testing.expectEqual(@as(u8, 0x03), cfg.prefix); // last wins = the appended C-c
+    try std.testing.expect(std.mem.indexOf(u8, after_set, "prefix=C-a") == null);
+    try std.testing.expect(std.mem.indexOf(u8, after_set, "prefix=C-b") == null);
+    try std.testing.expect(std.mem.indexOf(u8, after_set, "# prefix=C-x") != null); // comment untouched
+    try std.testing.expect(std.mem.indexOf(u8, after_set, "shell=/bin/sh") != null);
+
+    try std.testing.expectEqual(@as(u8, 0), try runCommand(a, io, &env, &.{ "unset", "shell" }));
+    const after_unset = try tmp.dir.readFileAlloc(io, "settings", a, .limited(1 << 20));
+    try std.testing.expectEqualStrings("/bin/bash", parseOutput(after_unset).shell); // default restored
+    try std.testing.expectEqual(@as(u8, 0x03), parseOutput(after_unset).prefix);
+}
