@@ -581,11 +581,12 @@ fn drawPaneRows(out: *std.ArrayList(u8), alloc: std.mem.Allocator, p: PaneState,
 fn outerKittyImages() bool {
     if (getenv("KITTY_WINDOW_ID") != null) return true;
     const term = if (getenv("TERM")) |t| std.mem.span(t) else "";
-    for ([_][]const u8{ "kitty", "ghostty", "wezterm", "foot" }) |n| {
+    // foot speaks sixel, not the kitty graphics protocol: never list it here
+    for ([_][]const u8{ "kitty", "ghostty", "wezterm" }) |n| {
         if (std.mem.indexOf(u8, term, n) != null) return true;
     }
     const tp = if (getenv("TERM_PROGRAM")) |t| std.mem.span(t) else "";
-    return std.mem.eql(u8, tp, "WezTerm") or std.mem.eql(u8, tp, "ghostty") or std.mem.eql(u8, tp, "foot") or std.mem.eql(u8, tp, "kitty");
+    return std.mem.eql(u8, tp, "WezTerm") or std.mem.eql(u8, tp, "ghostty") or std.mem.eql(u8, tp, "kitty");
 }
 
 /// Re-emit one stored image at the cursor, chunked at kitty's 4096-byte limit.
@@ -624,6 +625,15 @@ fn outerSixel() bool {
 
 /// Draw pane images over the just-written rows, clipped to each pane rect.
 /// Without an image protocol, leave a visible placeholder instead.
+fn drawImagePlaceholder(out: *std.ArrayList(u8), alloc: std.mem.Allocator, ps: []const u8, maxw: u16) !void {
+    try out.appendSlice(alloc, ps);
+    const label = "[img]";
+    const n = @min(label.len, maxw);
+    try out.appendSlice(alloc, "\x1b[7m");
+    try out.appendSlice(alloc, label[0..n]);
+    try out.appendSlice(alloc, "\x1b[0m");
+}
+
 fn drawImages(cl: *Client, out: *std.ArrayList(u8), yoff: u16, kitty: bool, sixel: bool) !void {
     const alloc = cl.alloc;
     var any = false;
@@ -637,12 +647,7 @@ fn drawImages(cl: *Client, out: *std.ArrayList(u8), yoff: u16, kitty: bool, sixe
                 if (im.line >= p.h or im.col >= p.w or im.hidden >= im.rows) continue;
                 var pos: [32]u8 = undefined;
                 const ps = std.fmt.bufPrint(&pos, "\x1b[{d};{d}H", .{ p.y + @as(u16, @intCast(im.line)) + 1 + yoff, p.x + im.col + 1 }) catch continue;
-                try out.appendSlice(alloc, ps);
-                const label = "[img]";
-                const n = @min(label.len, p.w - im.col);
-                try out.appendSlice(alloc, "\x1b[7m");
-                try out.appendSlice(alloc, label[0..n]);
-                try out.appendSlice(alloc, "\x1b[0m");
+                try drawImagePlaceholder(out, alloc, ps, p.w - im.col);
             }
         }
         return;
@@ -668,7 +673,12 @@ fn drawImages(cl: *Client, out: *std.ArrayList(u8), yoff: u16, kitty: bool, sixe
                 try out.appendSlice(alloc, data.data);
                 try out.appendSlice(alloc, "\x1b\\");
             } else {
-                if (!kitty or im.hidden >= im.rows) continue;
+                if (im.hidden >= im.rows) continue;
+                if (!kitty) {
+                    // kitty-format image, but the outer terminal has no kitty graphics: mark it
+                    try drawImagePlaceholder(out, alloc, ps, p.w - im.col);
+                    continue;
+                }
                 const row: u16 = @intCast(im.line);
                 const cols = @min(im.cols, p.w - im.col);
                 const rows = @min(im.rows - im.hidden, p.h - row);
@@ -738,6 +748,10 @@ test "drawImages clips to the pane and chunks the payload" {
     try drawImages(&cl, &out, 0, false, false); // no image protocol: placeholder
     try std.testing.expect(std.mem.indexOf(u8, out.items, "\x1b[3;4H\x1b[7m[i\x1b[0m") != null); // clipped to 2 cells
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.items, "[i"));
+    out.clearRetainingCapacity();
+    try drawImages(&cl, &out, 0, false, true); // sixel only: a kitty-format image falls back to the placeholder
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "\x1b[3;4H\x1b[7m[i\x1b[0m") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "\x1b_G") == null);
 }
 
 test "drawImages emits sixel payloads only when supported" {
@@ -3142,7 +3156,7 @@ fn statusPad(avail: usize, label_len: usize, show: usize) usize {
         var out = self.draw_buf;
         defer self.draw_buf = out;
         const yoff: u16 = if (self.status_top) 1 else 0;
-        try out.appendSlice(self.alloc, "\x1b[?25l\x1b[2J\x1b[H\x1b[0m");
+        try out.appendSlice(self.alloc, "\x1b[?2026h\x1b[?25l\x1b[2J\x1b[H\x1b[0m"); // synchronized update: no flicker on the full repaint
         for (self.panes.items) |p| try drawPaneRows(&out, self.alloc, p, yoff);
         const outer_images = self.outer_images orelse blk: {
             const v = outerKittyImages();
@@ -3747,6 +3761,7 @@ fn statusPad(avail: usize, label_len: usize, show: usize) usize {
         } else if (self.activePane()) |ap| {
             try cursorSeq(&out, self.alloc, ap, yoff);
         }
+        try out.appendSlice(self.alloc, "\x1b[?2026l");
         try pty.writeAllRaw(1, out.items);
     }
     fn drawPane(self: *Client, id: u32) !void {
