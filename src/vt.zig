@@ -1137,8 +1137,9 @@ pub const Grid = struct {
         }
         @memset(g.cells, .{});
         @memset(g.row_wrap, false);
+        const imgs = try g.alloc.dupe(ImagePlacement, g.images.items); // before freeing: OOM must not dangle
         if (g.saved_images) |old| g.alloc.free(old);
-        g.saved_images = try g.alloc.dupe(ImagePlacement, g.images.items);
+        g.saved_images = imgs;
         g.images.clearRetainingCapacity();
         g.alt = true;
         g.cx = 0; g.cy = 0; g.pending_wrap = false;

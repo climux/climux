@@ -608,7 +608,7 @@ fn drawImages(cl: *Client, out: *std.ArrayList(u8), yoff: u16, kitty: bool, sixe
     if (!kitty and !sixel) {
         for (cl.panes.items) |p| {
             for (p.grid.images.items) |im| {
-                if (im.line >= p.h or im.col >= p.w) continue;
+                if (im.line >= p.h or im.col >= p.w or im.hidden >= im.rows) continue;
                 var pos: [32]u8 = undefined;
                 const ps = std.fmt.bufPrint(&pos, "\x1b[{d};{d}H", .{ p.y + @as(u16, @intCast(im.line)) + 1 + yoff, p.x + im.col + 1 }) catch continue;
                 try out.appendSlice(alloc, ps);
@@ -652,6 +652,7 @@ fn drawImages(cl: *Client, out: *std.ArrayList(u8), yoff: u16, kitty: bool, sixe
                 if (im.hidden > 0) {
                     if (data.src_h == 0) continue; // no pixel height: cannot crop, skip
                     const row_px: u32 = data.src_h / im.rows;
+                    if (row_px == 0) continue; // source shorter than the requested rows: cannot crop
                     crop_y = im.hidden * row_px;
                     crop_h = rows * row_px;
                 }
@@ -747,6 +748,20 @@ test "drawImages crops a partially scrolled image" {
     try drawImages(&cl, &out, 0, true, false);
     // one hidden row of two 16px rows: source y=16, h=16, one row shown
     try std.testing.expect(std.mem.indexOf(u8, out.items, ",c=2,r=1,q=2,C=1,y=16,h=16;") != null);
+    // placeholder path: a partially hidden image still marks the cell, a fully hidden one draws nothing
+    out.clearRetainingCapacity();
+    try drawImages(&cl, &out, 0, false, false);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "[img") != null);
+    g.images.items[0].hidden = 2;
+    out.clearRetainingCapacity();
+    try drawImages(&cl, &out, 0, false, false);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "[img") == null);
+    // source shorter than the requested rows leaves no pixel row height: skip instead of drawing uncropped
+    g.images.items[0].hidden = 1;
+    g.images.items[0].rows = 40;
+    out.clearRetainingCapacity();
+    try drawImages(&cl, &out, 0, true, false);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "\x1b_Ga=T") == null); // only the frame clear
 }
 
 test "tab start keeps the active tab visible" {
@@ -4953,6 +4968,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                     // Copy-mode keys never reach the pane; they become actions.
                     if (cl.copy_input.feed(byte)) |act| {
                         if (act == .copy_search_case_toggle) { // client-local: no server round trip
+                            _ = cl.copy_input.takeCount(); // a count does not carry over to the next key
                             cl.search_case = !cl.search_case;
                             cl.drawAll() catch {};
                             continue;
