@@ -451,6 +451,16 @@ fn statusFirstLine(s: []const u8) []const u8 {
     return std.mem.trimEnd(u8, line, "\r");
 }
 
+/// Length of `buf` with a trailing incomplete UTF-8 sequence dropped, so a
+/// byte-budgeted copy never emits half a codepoint.
+fn trimIncompleteUtf8(buf: []const u8) usize {
+    if (buf.len == 0) return 0;
+    var j = buf.len - 1;
+    while (j > 0 and (buf[j] & 0xC0) == 0x80) j -= 1;
+    const seq_len = std.unicode.utf8ByteSequenceLength(buf[j]) catch return j;
+    if (j + seq_len <= buf.len and std.unicode.utf8ValidateSlice(buf[j..])) return buf.len;
+    return j;
+}
 /// Append the part of `text` that fits in the remaining columns (on a UTF-8 boundary).
 fn appendClipped(out: *std.ArrayList(u8), alloc: std.mem.Allocator, text: []const u8, col_used: *usize, cols: usize) !void {
     const avail = cols -| col_used.*;
@@ -917,6 +927,16 @@ test "search history recalls older queries" {
     }
     try std.testing.expectEqual(max_prompt_history, cl.search_history.items.len);
     try std.testing.expectEqualStrings("q10", cl.search_history.items[0]);
+}
+
+test "trimIncompleteUtf8 drops only a partial trailing codepoint" {
+    const e = "\u{4E00}"; // 3 bytes
+    try std.testing.expectEqual(@as(usize, 0), trimIncompleteUtf8(""));
+    try std.testing.expectEqual(@as(usize, 1), trimIncompleteUtf8("a"));
+    try std.testing.expectEqual(@as(usize, 4), trimIncompleteUtf8("a" ++ e));
+    try std.testing.expectEqual(@as(usize, 1), trimIncompleteUtf8("a" ++ e[0..2]));
+    try std.testing.expectEqual(@as(usize, 0), trimIncompleteUtf8(e[0..1]));
+    try std.testing.expectEqual(@as(usize, 1), trimIncompleteUtf8("a" ++ "\xff")); // invalid lead dropped
 }
 
 test "snapUnchanged compares snapshot hashes" {
@@ -3409,31 +3429,36 @@ fn statusPad(avail: usize, label_len: usize, show: usize) usize {
             @memcpy(rbuf[0..n], self.cwd[0..n]);
             rlen = n;
         }
+        rlen = trimIncompleteUtf8(rbuf[0..rlen]);
         const right = rbuf[0..rlen];
         if (right.len > 0 and col_used + 1 < self.cols) {
             const avail: usize = @as(usize, self.cols) - col_used;
-            // trim by UTF-8 codepoint count (ASCII-safe; avoids mid-codepoint cut)
+            // trim from the right by display width on codepoint boundaries
             var show_cols: usize = 0;
             var start: usize = right.len;
             if (avail > mode_label.len) {
                 const max_show: usize = avail - mode_label.len - 1;
-                while (start > 0 and show_cols < max_show) {
+                while (start > 0) {
                     var j: usize = start - 1;
                     while (j > 0 and (right[j] & 0xC0) == 0x80) j -= 1;
+                    const w = utf8Cols(right[j..start]);
+                    if (w == 0 or show_cols + w > max_show) break; // truncated tail or no room
                     start = j;
-                    show_cols += 1;
+                    show_cols += w;
                 }
             }
             // make room for a leading ellipsis when the head is hidden
             if (start > 0 and show_cols > 0) {
                 var j = start + 1;
                 while (j < right.len and (right[j] & 0xC0) == 0x80) j += 1;
-                start = @min(j, right.len);
-                show_cols -= 1;
+                const end = @min(j, right.len);
+                show_cols -= @min(show_cols, utf8Cols(right[start..end]));
+                start = end;
             }
             const ell: []const u8 = if (start > 0 and start < right.len) "…" else "";
+            const ell_w: usize = if (ell.len > 0) 1 else 0; // "…" is one column
             const show_slice = right[start..];
-            const pad = statusPad(avail, mode_label.len, show_cols + ell.len);
+            const pad = statusPad(avail, mode_label.len, show_cols + ell_w);
             for (0..pad) |_| try out.append(self.alloc, ' ');
             if (avail > mode_label.len) {
                 try out.appendSlice(self.alloc, mode_draw);

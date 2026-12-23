@@ -234,7 +234,11 @@ pub fn decode(alloc: std.mem.Allocator, bytes: []const u8) ?Snapshot {
             alloc.free(name);
             return null;
         };
-        const windows = alloc.alloc(Window, window_count) catch { alloc.free(name); return null; };
+        const windows = alloc.alloc(Window, window_count) catch {
+            alloc.free(group);
+            alloc.free(name);
+            return null;
+        };
         for (windows) |*w| w.* = .{ .zoomed = false, .active_pane = 0, .tree = &.{}, .panes = &.{} };
         // store early so the sessions defer owns it
         sessions[sessions_len] = .{ .name = name, .group = group, .cols = cols, .rows = rows, .active_win = active_win, .windows = windows };
@@ -552,4 +556,27 @@ test "state save writes mode 0600 atomically and load missing returns null" {
     const got2 = load(a, io, state_path) orelse return error.TestUnexpectedResult;
     defer freeSnapshot(a, got2);
     try std.testing.expectEqualStrings("s2", got2.sessions[0].name);
+}
+
+test "state decode leaks nothing when any allocation fails" {
+    const a = std.testing.allocator;
+    const cells = [_]Cell{
+        .{ .cp = 'a', .fg = 1, .bg = 2, .attrs = 0 },
+        .{ .cp = 'b', .fg = 1, .bg = 2, .attrs = 0 },
+    };
+    const panes = [_]Pane{.{ .id = 7, .grid_cols = 80, .grid_rows = 24, .cwd = "/tmp", .hist_cols = 2, .hist_cells = &cells }};
+    const windows = [_]Window{.{ .zoomed = false, .active_pane = 7, .tree = "L", .panes = &panes, .name = "w" }};
+    const sessions = [_]Session{.{ .name = "s", .group = "grp", .cols = 80, .rows = 24, .active_win = 0, .windows = &windows }};
+    const bytes = try encode(a, .{ .sessions = &sessions });
+    defer a.free(bytes);
+    // Walk every allocation point: decode must free everything it allocated,
+    // even when it fails midway (returns null).
+    var fail: usize = 0;
+    while (true) : (fail += 1) {
+        var fa = std.testing.FailingAllocator.init(a, .{ .fail_index = fail });
+        const al = fa.allocator();
+        if (decode(al, bytes)) |snap| freeSnapshot(al, snap);
+        try std.testing.expectEqual(fa.allocated_bytes, fa.freed_bytes);
+        if (!fa.has_induced_failure) break;
+    }
 }

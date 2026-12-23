@@ -1086,9 +1086,16 @@ pub const Grid = struct {
         if (cnt == 0) return;
         for (g.scroll_top..g.scroll_bottom + 1) |y| {
             const base = y * g.cols;
+            // Insertion can split a wide pair at the cursor: the continuation
+            // shifts right while the lead stays, so blank both halves.
+            const split = g.cx > 0 and g.cells[base + g.cx].cp == 0 and g.cells[base + g.cx - 1].cp != 0;
             std.mem.copyBackwards(Cell, g.cells[base + g.cx + cnt .. base + g.cols], g.cells[base + g.cx .. base + g.cols - cnt]);
             for (g.cx..g.cx + cnt) |x| g.cells[base + x] = g.blank();
-            if (g.cx > 0 and g.cells[base + g.cx].cp == 0) g.cells[base + g.cx - 1] = g.blank();
+            if (split) {
+                g.cells[base + g.cx - 1] = g.blank();
+                if (g.cx + cnt < g.cols) g.cells[base + g.cx + cnt] = g.blank();
+            }
+            repairLine(g.cells[base .. base + g.cols]); // a lead whose continuation fell off the right edge
         }
         g.pending_wrap = false;
     }
@@ -1622,7 +1629,8 @@ pub const Grid = struct {
                 if (g.csi_private) {
                     if (n > 0 and params[0] == 6) {
                         var tmp: [32]u8 = undefined;
-                        const s = std.fmt.bufPrint(&tmp, "\x1b[?{d};{d}R", .{ g.cy + 1, g.cx + 1 }) catch "";
+                        const row = if (g.origin_mode) g.cy -| g.scroll_top else g.cy;
+                        const s = std.fmt.bufPrint(&tmp, "\x1b[?{d};{d}R", .{ row + 1, g.cx + 1 }) catch "";
                         try resp.appendSlice(alloc, s);
                     } else if (n > 0 and params[0] == 5) {
                         try resp.appendSlice(alloc, "\x1b[?0n");
@@ -1631,7 +1639,8 @@ pub const Grid = struct {
                     }
                 } else if (n > 0 and params[0] == 6) {
                     var tmp: [32]u8 = undefined;
-                    const s = std.fmt.bufPrint(&tmp, "\x1b[{d};{d}R", .{ g.cy + 1, g.cx + 1 }) catch "";
+                    const row = if (g.origin_mode) g.cy -| g.scroll_top else g.cy;
+                    const s = std.fmt.bufPrint(&tmp, "\x1b[{d};{d}R", .{ row + 1, g.cx + 1 }) catch "";
                     try resp.appendSlice(alloc, s);
                 } else if (n > 0 and params[0] == 5) {
                     try resp.appendSlice(alloc, "\x1b[0n");
@@ -2977,6 +2986,16 @@ test "DSR DECXCPR ?6n reports cursor position" {
     try std.testing.expectEqualStrings("\x1b[?2;4R", resp.items);
 }
 
+test "CPR is margin-relative in origin mode" {
+    const a = std.testing.allocator;
+    const g = try Grid.init(a, 10, 6);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("\x1b[3;5r\x1b[?6h\x1b[1;1H\x1b[6n\x1b[?6n", &resp);
+    try std.testing.expectEqualStrings("\x1b[1;1R\x1b[?1;1R", resp.items);
+}
+
 test "DSR 5n and ?5n report device ok" {
     const a = std.testing.allocator;
     const g = try Grid.init(a, 10, 5);
@@ -3863,6 +3882,21 @@ test "DECIC/DECDC insert and delete columns" {
     try std.testing.expectEqual(@as(u21, 'b'), g.cells[2].cp);
     try std.testing.expectEqual(@as(u21, 'c'), g.cells[3].cp);
     try std.testing.expectEqual(@as(u21, ' '), g.cells[4].cp);
+}
+
+test "DECIC splitting a wide pair leaves no orphan half" {
+    const g = try Grid.init(std.testing.allocator, 6, 1);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(std.testing.allocator);
+    try g.feed("\u{4E00}", &resp); // wide lead at 0, continuation at 1
+    try g.feed("\x1b[1;2H", &resp); // cursor onto the continuation
+    try g.feed("\x1b[1'}", &resp); // DECIC 1
+    for (0..g.cols) |x| {
+        const cell = g.cells[x];
+        try std.testing.expect(!(cell.cp == 0 and (x == 0 or g.cells[x - 1].cp == 0)));
+        try std.testing.expect(!(cpWidth(cell.cp) == 2 and x + 1 < g.cols and g.cells[x + 1].cp != 0));
+    }
 }
 
 test "ICH/DCH/ECH clear wide-char orphans" {

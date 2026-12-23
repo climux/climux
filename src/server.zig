@@ -2736,6 +2736,8 @@ pub const Server = struct {
                                 const b: usize = idx;
                                 if (b < t.sess.windows.items.len and a != b) {
                                     std.mem.swap(*Window, &t.sess.windows.items[a], &t.sess.windows.items[b]);
+                                    // the active window moved to slot b; follow it so active/last stay distinct
+                                    if (t.sess.active_win == a) t.sess.active_win = b else if (t.sess.active_win == b) t.sess.active_win = a;
                                     if (t.sess.last_win == a) t.sess.last_win = b else if (t.sess.last_win == b) t.sess.last_win = a;
                                     s.relayout(t.sess) catch {};
                                     s.sendSnapshot(t.sess) catch {};
@@ -3110,6 +3112,8 @@ pub const Server = struct {
                                 const b: usize = idx;
                                 if (b < sess.windows.items.len and a != b) {
                                     std.mem.swap(*Window, &sess.windows.items[a], &sess.windows.items[b]);
+                                    // the active window moved to slot b; follow it so active/last stay distinct
+                                    if (sess.active_win == a) sess.active_win = b else if (sess.active_win == b) sess.active_win = a;
                                     if (sess.last_win == a) sess.last_win = b else if (sess.last_win == b) sess.last_win = a;
                                     s.relayout(sess) catch {};
                                     s.sendSnapshot(sess) catch {};
@@ -3409,7 +3413,11 @@ pub const Server = struct {
                     if (!any_pane) first_pane_id = pane.id;
                     any_pane = true;
                 }
-                if (!any_pane) continue;
+                if (!any_pane) {
+                    if (win.name.len > 0) s.alloc.free(win.name);
+                    s.alloc.destroy(win);
+                    continue;
+                }
                 const tree = layout.decode(sw.tree, s.alloc) catch blk: {
                     std.debug.print("climux: restore: bad window tree, using first pane\n", .{});
                     break :blk layout.Node.leaf(s.alloc, first_pane_id) catch continue;
@@ -3425,10 +3433,28 @@ pub const Server = struct {
                 }
                 if (!active_ok) win.active_pane = first_pane_id;
                 // drop zoomed if it makes no sense? keep as-is.
+                // on failure the window (with its live panes) is left in place: freeing it
+                // would leave s.panes entries dangling
                 sess.windows.append(s.alloc, win) catch continue;
                 any_window = true;
             }
-            if (!any_window) continue;
+            if (!any_window) {
+                // A window that spawned panes but failed to append leaves them
+                // pointing at sess: free the session only when it owns no pane.
+                var has_pane = false;
+                for (s.panes.items) |p| {
+                    if (p.session == sess) {
+                        has_pane = true;
+                        break;
+                    }
+                }
+                if (!has_pane) {
+                    if (sess.name.len > 0) s.alloc.free(sess.name);
+                    if (sess.group.len > 0) s.alloc.free(sess.group);
+                    s.alloc.destroy(sess);
+                }
+                continue;
+            }
             if (sess.active_win >= sess.windows.items.len) sess.active_win = 0;
             s.sessions.append(s.alloc, sess) catch continue;
         }
