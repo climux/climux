@@ -962,8 +962,12 @@ fn editKey(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Environ
 }
 
 fn show(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, out: std.Io.File, key: ?[]const u8) !u8 {
-    if (key) |k| if (!knownKey(k)) return unknownKey(k);
     const cfg = load(alloc, io, env);
+    return showCfg(io, out, &cfg, key);
+}
+
+fn showCfg(io: std.Io, out: std.Io.File, cfg: *const Config, key: ?[]const u8) !u8 {
+    if (key) |k| if (!knownKey(k)) return unknownKey(k);
     var buf: [3]u8 = undefined;
     var nbuf: [8]u8 = undefined;
     if (key) |k| {
@@ -995,7 +999,7 @@ fn show(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Ma
             try out.writeStreamingAll(io, std.fmt.bufPrint(&nbuf, "{d}", .{cfg.status_interval}) catch "15");
         } else if (isBindKey(k)) {
             const table: Table = if (std.mem.startsWith(u8, k, "bindn")) .root else if (std.mem.startsWith(u8, k, "bindc")) .copy_mode else .prefix;
-            const bt = bindTableConst(&cfg, table);
+            const bt = bindTableConst(cfg, table);
             if (bt[bindKeyByte(k)]) |ba| {
                 const name = switch (ba) {
                     .action => |a| @tagName(a),
@@ -1041,6 +1045,10 @@ fn show(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Ma
         try out.writeStreamingAll(io, std.fmt.bufPrint(&nbuf, "{d}", .{cfg.base_index}) catch "0");
         try out.writeStreamingAll(io, "\ntheme=");
         try out.writeStreamingAll(io, cfg.theme);
+        try out.writeStreamingAll(io, "\nborder-style=");
+        try out.writeStreamingAll(io, switch (cfg.border_style) { 0 => "none", 2 => "double", 3 => "heavy", 4 => "active-only", else => "single" });
+        try out.writeStreamingAll(io, "\npane-border-status=");
+        try out.writeStreamingAll(io, switch (cfg.pane_border_status) { 0 => "off", 2 => "bottom", else => "top" });
         try out.writeStreamingAll(io, "\nstatus-position=");
         try out.writeStreamingAll(io, if (cfg.status_position == 1) "top" else "bottom");
         try out.writeStreamingAll(io, "\nstatus-left=");
@@ -1121,15 +1129,16 @@ fn sourceFile(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Envi
         const val = line[eq + 1 ..];
         if (!knownKey(key)) continue;
         if (std.mem.eql(u8, key, "shell") and val.len == 0) continue;
-        if (val.len == 0) {
-            _ = try editKey(alloc, io, env, key, null);
-        } else {
+        const rc = if (val.len == 0)
+            try editKey(alloc, io, env, key, null)
+        else blk: {
             if (!validValue(key, val)) {
                 invalidValue(key, val);
                 return 1;
             }
-            _ = try editKey(alloc, io, env, key, val);
-        }
+            break :blk try editKey(alloc, io, env, key, val);
+        };
+        if (rc != 0) return rc;
     }
     return 0;
 }
@@ -1246,12 +1255,14 @@ fn runCommandTo(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.En
         const verbose = keys.len > 0 and std.mem.eql(u8, keys[0], "-v");
         if (verbose) keys = keys[1..];
         if (keys.len == 0) return usageErr("get [-v] <key>...");
+        // Load once: the config hook is a side-effecting script, not a pure getter.
+        const cfg = load(alloc, io, env);
         for (keys) |k| {
             if (verbose) {
                 try out.writeStreamingAll(io, k);
                 try out.writeStreamingAll(io, "=");
             }
-            const rc = try show(alloc, io, env, out, k);
+            const rc = try showCfg(io, out, &cfg, k);
             if (rc != 0) return rc;
         }
         return 0;
@@ -1719,6 +1730,29 @@ test "runCommand: get/list read settings values" {
     try std.testing.expect(std.mem.startsWith(u8, which, "prefix=C-z\n# from "));
 }
 
+test "runCommand: get runs the autostart hook once, not once per key" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const plen = try tmp.dir.realPath(io, &pbuf);
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put("CLIMUX_CONFIG", try std.fmt.allocPrint(a, "{s}/settings", .{pbuf[0..plen]}));
+    try env.put("CLIMUX_AUTOSTART", try std.fmt.allocPrint(a, "{s}/autostart", .{pbuf[0..plen]}));
+    const counter = try std.fmt.allocPrint(a, "{s}/hook.count", .{pbuf[0..plen]});
+    try tmp.dir.writeFile(io, .{ .sub_path = "autostart", .data = try std.fmt.allocPrint(a, "#!/bin/sh\necho x >> \"{s}\"\n", .{counter}) });
+
+    const got = try captureRun(a, io, &env, &tmp, &.{ "get", "prefix", "shell", "mouse" });
+    try std.testing.expect(got.len > 0);
+    const count = try tmp.dir.readFileAlloc(io, "hook.count", a, .limited(64));
+    try std.testing.expectEqualStrings("x\n", count);
+}
+
 test "runCommand: invalid values, unknown keys and argument errors leave the file unchanged" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -1820,7 +1854,7 @@ test "runCommand: no path in env: set fails, get/list print defaults" {
     const shell = try captureRun(a, io, &env, &tmp, &.{ "get", "shell" });
     try std.testing.expectEqualStrings("/bin/bash\n", shell);
     const listed = try captureRun(a, io, &env, &tmp, &.{ "list" });
-    try std.testing.expectEqualStrings("prefix=C-a\nshell=/bin/bash\nmouse=on\ncopy-on-select=off\nvisual-bell=off\nhistory-limit=2000\nbase-index=1\ntheme=dark\nstatus-position=bottom\nstatus-left=\nstatus-right=\nstatus-interval=15\n", listed);
+    try std.testing.expectEqualStrings("prefix=C-a\nshell=/bin/bash\nmouse=on\ncopy-on-select=off\nvisual-bell=off\nhistory-limit=2000\nbase-index=1\ntheme=dark\nborder-style=single\npane-border-status=top\nstatus-position=bottom\nstatus-left=\nstatus-right=\nstatus-interval=15\n", listed);
 }
 
 test "bind-key command lines and key tables" {
