@@ -1157,6 +1157,32 @@ test "every truncated snapshot payload fails cleanly" {
     }
 }
 
+test "parseSnapshot frees everything when any allocation fails" {
+    const a = std.testing.allocator;
+    var uri_buf = "LINKURI-abc".*;
+    const plinks = [_][]u8{&uri_buf};
+    var cells = [_]vt.Cell{.{}} ** 4;
+    var panes = [_]PaneSnap{.{
+        .id = 1, .x = 0, .y = 0, .w = 2, .h = 2, .active = true,
+        .curx = 1, .cury = 1, .grid_cols = 2, .grid_rows = 2, .cells = &cells, .links = &plinks,
+        .copy_view = .{ .cursor_row = 1, .cursor_col = 1, .sel_row_start = 0, .sel_row_end = 1, .sel_col_start = 0, .sel_col_end = 1, .at_top = true },
+    }};
+    const wnames = [_][]const u8{"main"};
+    const wflags = [_]u8{1};
+    const slinks = [_][]u8{&uri_buf};
+    const snap = Snapshot{ .cols = 2, .rows = 2, .active_win = 0, .win_count = 1, .name = "s", .panes = &panes, .cwd = "/tmp", .window_names = &wnames, .window_flags = &wflags, .links = &slinks, .clients = 2 };
+    const payload = try snapshotPayload(a, snap);
+    defer a.free(payload);
+    var fail: usize = 0;
+    while (true) : (fail += 1) {
+        var fa = std.testing.FailingAllocator.init(a, .{ .fail_index = fail });
+        if (parseSnapshot(fa.allocator(), payload)) |back| {
+            freeParsedSnapshot(fa.allocator(), back);
+            break; // fail_index past every allocation: nothing left to fail
+        } else |err| try std.testing.expectEqual(error.OutOfMemory, err);
+    }
+}
+
 test "fuzz: parseHello never panics on arbitrary bytes" {
     var prng = std.Random.DefaultPrng.init(0x48454c4c);
     const rnd = prng.random();
@@ -1217,4 +1243,23 @@ test "frame round-trip clipboard tag and new copy actions" {
     try std.testing.expectEqual(Tag.clipboard, f3.tag);
     try std.testing.expectEqualStrings("hello", f3.payload);
     try std.testing.expectEqual(@as(u8, 25), @as(u8, @intFromEnum(Tag.clipboard)));
+}
+
+test "fuzz: parseFrame never consumes past the buffer" {
+    var prng = std.Random.DefaultPrng.init(0xfeed);
+    const rnd = prng.random();
+    var buf: [512]u8 = undefined;
+    var it: usize = 0;
+    while (it < 2000) : (it += 1) {
+        const n = rnd.intRangeAtMost(usize, 0, buf.len);
+        for (buf[0..n]) |*b| b.* = rnd.int(u8);
+        if (n >= 4) {
+            // keep the length plausible so the bad-frame diagnostic never fires
+            const max_len: u32 = if (n > 4) @intCast(n - 4) else 1;
+            std.mem.writeInt(u32, buf[0..4], rnd.intRangeAtMost(u32, 1, max_len), .little);
+        }
+        const f = (parseFrame(buf[0..n]) catch continue) orelse continue;
+        try std.testing.expect(f.consumed <= n);
+        try std.testing.expectEqual(f.consumed - 5, f.payload.len);
+    }
 }

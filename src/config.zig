@@ -1935,3 +1935,50 @@ test "config: bind Backspace/BSpace map to DEL" {
     const c = parseOutput("bind-key -T copy-mode BS copy_up\n");
     try std.testing.expectEqual(protocol.Action.copy_up, c.copy_binds[0x7f].?.action);
 }
+
+test "fuzz: config parser survives arbitrary lines" {
+    const a = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0xc0f1);
+    const rnd = prng.random();
+    const words = [_][]const u8{
+        "bind ",     "unbind ",      "bind-key ",          "unbind-key ", "bindn ",
+        "bindc ",    "bindp ",       "set ",               "set-option ", "setw ",
+        "set-window-option ",        "setenv ",            "set-environment ",
+        "source ",   "source-file ", "prefix",             "shell",       "mouse",
+        "copy-on-select ",           "base-index",         "history-limit",
+        "theme",     "border-style", "pane-border-status", "status-position",
+        "status-left",               "status-right",       "status-interval",
+        "env_",      "HOME",         "TERM",
+    };
+    const alphabet = "= #\t\"'\\-0123456789abcxyzABCXYZ_/@[]():;.,{}~";
+    var buf: [1024]u8 = undefined;
+    var it: usize = 0;
+    while (it < 300) : (it += 1) {
+        var n: usize = 0;
+        const lines = rnd.intRangeAtMost(usize, 1, 8);
+        for (0..lines) |_| {
+            if (rnd.boolean()) {
+                const w = words[rnd.intRangeLessThan(usize, 0, words.len)];
+                @memcpy(buf[n..][0..w.len], w);
+                n += w.len;
+                if (rnd.boolean()) {
+                    buf[n] = '=';
+                    n += 1;
+                }
+            }
+            const extra = rnd.intRangeAtMost(usize, 0, 40);
+            for (0..extra) |_| {
+                buf[n] = alphabet[rnd.intRangeLessThan(usize, 0, alphabet.len)];
+                n += 1;
+            }
+            buf[n] = '\n';
+            n += 1;
+        }
+        const cfg = parseOutputAlloc(a, buf[0..n]);
+        for (cfg.env) |e| {
+            a.free(@constCast(e.name));
+            a.free(@constCast(e.value));
+        }
+        if (cfg.env.len > 0) a.free(cfg.env);
+    }
+}

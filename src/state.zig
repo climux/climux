@@ -580,3 +580,31 @@ test "state decode leaks nothing when any allocation fails" {
         if (!fa.has_induced_failure) break;
     }
 }
+
+test "fuzz: decode survives mutated and random bytes without leaks" {
+    const a = std.testing.allocator;
+    const cells = [_]Cell{ .{ .cp = 'A', .fg = 1, .bg = 0, .attrs = 0 }, .{ .cp = 0x1F600, .fg = 0, .bg = 2, .attrs = 0 } };
+    const panes = [_]Pane{.{ .id = 7, .grid_cols = 4, .grid_rows = 2, .cwd = "/tmp", .hist_cols = 2, .hist_cells = &cells }};
+    const tree = [_]u8{ 0x00, 7, 0, 0, 0 };
+    const windows = [_]Window{.{ .zoomed = false, .active_pane = 7, .tree = &tree, .panes = &panes }};
+    const sessions = [_]Session{.{ .name = "main", .group = "team", .cols = 80, .rows = 24, .active_win = 0, .windows = &windows }};
+    const payload = try encode(a, Snapshot{ .sessions = &sessions });
+    defer a.free(payload);
+    var prng = std.Random.DefaultPrng.init(0x5a7e);
+    const rnd = prng.random();
+    var buf: [256]u8 = undefined;
+    var it: usize = 0;
+    while (it < 500) : (it += 1) {
+        const n = rnd.intRangeAtMost(usize, 0, @min(payload.len, buf.len));
+        @memcpy(buf[0..n], payload[0..n]);
+        if (rnd.boolean()) {
+            const flips = rnd.intRangeAtMost(usize, 1, 5);
+            if (n > 0) {
+                for (0..flips) |_| buf[rnd.intRangeLessThan(usize, 0, n)] = rnd.int(u8);
+            }
+        } else {
+            for (buf[0..n]) |*b| b.* = rnd.int(u8);
+        }
+        if (decode(a, buf[0..n])) |snap| freeSnapshot(a, snap);
+    }
+}

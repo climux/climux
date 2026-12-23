@@ -4532,7 +4532,7 @@ test "fuzz: random bytes and resizes do not panic" {
     const rnd = prng.random();
     const alphabet = "\x1b[]();?0123456789;:<>=$'\"mHJKhlABCDEFGSTLMPX@`bcdefgnqrstu\\\x07\x9b\x90\x98\x9d\x80\xffxyz ~}#{!";
     var it: usize = 0;
-    while (it < 200) : (it += 1) {
+    while (it < 400) : (it += 1) {
         const g = try Grid.init(std.testing.allocator, rnd.intRangeAtMost(u16, 1, 20), rnd.intRangeAtMost(u16, 1, 10));
         defer g.deinit();
         var k: usize = 0;
@@ -4596,9 +4596,9 @@ pub fn sgrFor(out: *std.ArrayList(u8), alloc: std.mem.Allocator, cell: Cell, las
 test "fuzz: wide-char invariants hold across feeds and resizes" {
     var prng = std.Random.DefaultPrng.init(555); // found a reflow bug that left a wide lead without its continuation
     const rnd = prng.random();
-    const alphabet = "\x1b[]();?0123456789;:<>=$'\"mHJKhlABCDEFGSTLMPX@`bcdefgnqrstu\\\x07\x9b\x90\x98\x9d\x80\xffxyz ~\u{4E00}\u{1F600}";
+    const alphabet = "\x1b[]();?0123456789;:<>=$'\"mHJKhlABCDEFGSTLMPX@`bcdefgnqrstu\\\x07\x9b\x90\x98\x9d\x80\xffxyz ~}#{!\u{4E00}\u{1F600}";
     var it: usize = 0;
-    while (it < 300) : (it += 1) {
+    while (it < 600) : (it += 1) {
         const g = try Grid.init(std.testing.allocator, rnd.intRangeAtMost(u16, 1, 16), rnd.intRangeAtMost(u16, 1, 8));
         defer g.deinit();
         var k: usize = 0;
@@ -4626,9 +4626,9 @@ test "fuzz: wide-char invariants hold across feeds and resizes" {
 test "fuzz: history lines keep wide-char pairs across resizes" {
     var prng = std.Random.DefaultPrng.init(1);
     const rnd = prng.random();
-    const alphabet = "\x1b[]();?0123456789;:<>=$'\"mHJKhlABCDEFGSTLMPX@`bcdefgnqrstu\\\x07\x9b\x90\x98\x9d\x80\xffxyz ~\u{4E00}\u{1F600}";
+    const alphabet = "\x1b[]();?0123456789;:<>=$'\"mHJKhlABCDEFGSTLMPX@`bcdefgnqrstu\\\x07\x9b\x90\x98\x9d\x80\xffxyz ~}#{!\u{4E00}\u{1F600}";
     var it: usize = 0;
-    while (it < 80) : (it += 1) {
+    while (it < 160) : (it += 1) {
         const g = try Grid.init(std.testing.allocator, rnd.intRangeAtMost(u16, 1, 12), rnd.intRangeAtMost(u16, 1, 6));
         defer g.deinit();
         try g.enableHistory();

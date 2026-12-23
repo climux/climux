@@ -879,3 +879,35 @@ test "encode/decode round-trips random trees" {
         }
     }
 }
+
+test "fuzz: decode never leaks on mutated or random bytes" {
+    const a = std.testing.allocator;
+    const root = try Node.leaf(a, 1);
+    defer freeTree(a, root);
+    _ = try splitLeafRatio(root, 1, true, 2, false, 300, a);
+    _ = try splitLeafRatio(root, 2, false, 3, true, 700, a);
+    var enc = std.ArrayList(u8).empty;
+    defer enc.deinit(a);
+    try encode(root, &enc, a);
+    var prng = std.Random.DefaultPrng.init(0x1a70);
+    const rnd = prng.random();
+    var buf: [64]u8 = undefined;
+    var it: usize = 0;
+    while (it < 500) : (it += 1) {
+        const n = rnd.intRangeAtMost(usize, 0, @min(enc.items.len, buf.len));
+        @memcpy(buf[0..n], enc.items[0..n]);
+        if (rnd.boolean()) {
+            const flips = rnd.intRangeAtMost(usize, 1, 4);
+            if (n > 0) {
+                for (0..flips) |_| buf[rnd.intRangeLessThan(usize, 0, n)] = rnd.int(u8);
+            }
+        } else {
+            for (buf[0..n]) |*b| b.* = rnd.int(u8);
+        }
+        const dec = decode(buf[0..n], a) catch continue;
+        defer freeTree(a, dec);
+        var out = std.ArrayList(u8).empty;
+        defer out.deinit(a);
+        try formatLayout(dec, &out, a);
+    }
+}
