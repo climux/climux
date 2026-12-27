@@ -452,10 +452,10 @@ const OuterKeys = struct {
     tail: usize, // incomplete sequence kept at buf[n..][0..tail] for the next read
 };
 
-/// Rewrite the outer terminal's kitty CSI-u sequences to legacy bytes in
-/// place. A sequence cut off by the read boundary is left at buf[n..] so the
-/// caller can prepend it to the next chunk instead of forwarding a broken
-/// fragment to the pane.
+/// Rewrite the outer terminal's kitty CSI-u and modifyOtherKeys
+/// (`CSI 27;mod;code~`) sequences to legacy bytes in place. A sequence cut off
+/// by the read boundary is left at buf[n..] so the caller can prepend it to
+/// the next chunk instead of forwarding a broken fragment to the pane.
 fn decodeOuterKeys(buf: []u8) OuterKeys {
     const max_carry = 64;
     var r: usize = 0;
@@ -465,29 +465,52 @@ fn decodeOuterKeys(buf: []u8) OuterKeys {
             if (r + 1 == buf.len) break; // lone trailing ESC: may open a sequence next read
             if (buf[r + 1] == '[') {
                 var k = r + 2;
-                var num: u32 = 0;
-                var mods: u32 = 0;
-                var have_mods = false;
+                var params = [_]u32{0} ** 3;
+                var np: usize = 0;
+                var cur: u32 = 0;
                 var ok = true;
                 while (k < buf.len and buf[k] >= 0x20 and buf[k] <= 0x3f) : (k += 1) {
                     const ch = buf[k];
                     if (ch >= '0' and ch <= '9') {
-                        const d: u32 = ch - '0';
-                        if (have_mods) mods = mods *| 10 +| d else num = num *| 10 +| d;
-                    } else if (ch == ';' and !have_mods) {
-                        have_mods = true;
+                        cur = cur *| 10 +| (ch - '0');
+                    } else if (ch == ';') {
+                        if (np == params.len) { ok = false; break; }
+                        params[np] = cur;
+                        np += 1;
+                        cur = 0;
                     } else {
                         ok = false;
                         break;
                     }
                 }
                 if (k == buf.len) break; // no final byte yet: carry the fragment
-                if (ok and buf[k] == 'u') {
-                    var dec: [3]u8 = undefined;
-                    const m: u8 = @intCast(@min(if (have_mods) mods else 1, 255));
-                    if (kittyToLegacy(&dec, num, m)) |bytes| {
-                        std.mem.copyForwards(u8, buf[w..][0..bytes.len], bytes);
-                        w += bytes.len;
+                if (ok and np < params.len) {
+                    params[np] = cur;
+                    np += 1;
+                    var num: u32 = 0;
+                    var m: u32 = 1;
+                    var have = false;
+                    if (buf[k] == 'u') {
+                        num = params[0];
+                        if (np >= 2) m = params[1];
+                        have = true;
+                    } else if (buf[k] == '~' and np == 3 and params[0] == 27) {
+                        // modifyOtherKeys: CSI 27 ; modifier ; code ~
+                        num = params[2];
+                        m = params[1];
+                        have = true;
+                    }
+                    if (have) {
+                        var dec: [3]u8 = undefined;
+                        if (kittyToLegacy(&dec, num, @intCast(@min(m, 255)))) |bytes| {
+                            std.mem.copyForwards(u8, buf[w..][0..bytes.len], bytes);
+                            w += bytes.len;
+                            r = k + 1;
+                            continue;
+                        }
+                        // recognized but unmappable: pass through unchanged
+                        std.mem.copyForwards(u8, buf[w..][0 .. k + 1 - r], buf[r .. k + 1]);
+                        w += k + 1 - r;
                         r = k + 1;
                         continue;
                     }
@@ -1474,6 +1497,10 @@ test "decodeOuterKeys rewrites complete CSI-u sequences in place" {
         .{ .in = "ab\x1b", .out = "ab\x1b", .tail = "" }, // lone ESC: forwarded at once
         .{ .in = "x\x1b[57344uy", .out = "x\x1b[57344uy", .tail = "" }, // unmappable: kept
         .{ .in = "\x1b[27u\x1b[13u", .out = "\x1b\r", .tail = "" },
+        .{ .in = "\x1b[27;5;97~", .out = "\x01", .tail = "" }, // modifyOtherKeys Ctrl-A
+        .{ .in = "\x1b[27;1;13~", .out = "\r", .tail = "" }, // modifyOtherKeys Enter
+        .{ .in = "\x1b[27;2;9~", .out = "\x1b[Z", .tail = "" }, // modifyOtherKeys Shift-Tab
+        .{ .in = "a\x1b[27;5;9", .out = "a", .tail = "\x1b[27;5;9" }, // split: carried
     };
     for (cases) |cs| {
         @memcpy(buf[0..cs.in.len], cs.in);

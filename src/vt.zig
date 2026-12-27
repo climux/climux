@@ -129,8 +129,8 @@ fn repairLine(cells: []Cell) void {
                 continue;
             }
             cells[x] = .{}; // lead without continuation
-        } else if (cells[x].cp == 0 and x > 0 and cpWidth(cells[x - 1].cp) != 2) {
-            cells[x] = .{}; // orphan continuation
+        } else if (cells[x].cp == 0 and (x == 0 or cpWidth(cells[x - 1].cp) != 2)) {
+            cells[x] = .{}; // orphan continuation (column 0 has no lead in this row)
         }
     }
 } // DECSCA-protected cell (selective erase skips it)
@@ -253,7 +253,7 @@ pub const History = struct {
     pub fn cellAt(h: *History, i: usize, x: usize) Cell {
         const sl = h.slots[h.slotIdx(i)];
         if (x < sl.cells.len) return sl.cells[x];
-        return .{};
+        return .{}; // padding past the stored (trimmed) line is blank, not a continuation
     }
     pub fn lineWrapped(h: *History, i: usize) bool { return h.slots[h.slotIdx(i)].wrapped; }
     fn grow(h: *History) void {
@@ -390,27 +390,20 @@ pub const History = struct {
         // `total` is monotonic (absolute line ids): reflow re-emits lines, so
         // keep the old count and add the new one instead of restarting at 0.
         h.total += prev_total;
-        // Wide pairs may straddle a wrapped-line boundary: a lead at the end of
-        // one line pairs with a continuation at the start of the next. Repair
-        // every other combination so the renderer never sees half a char.
-        for (0..h.len) |hi| repairLine(h.slots[h.slotIdx(hi)].cells);
-        const crosses = struct {
-            fn leadAtEnd(hh: *History, idx: usize) bool {
-                if (idx >= hh.len) return false;
-                const cells = hh.slots[hh.slotIdx(idx)].cells;
-                return cells.len > 0 and cpWidth(cells[cells.len - 1].cp) == 2;
-            }
-            fn contAtStart(hh: *History, idx: usize) bool {
-                if (idx >= hh.len) return false;
-                const cells = hh.slots[hh.slotIdx(idx)].cells;
-                return cells.len > 0 and cells[0].cp == 0;
-            }
-        };
+        // A wide char never straddles a line boundary (the grid holds the same
+        // invariant): with a 1-wide target a pair cannot fit, so drop both
+        // halves (putCp renders it blank in a one-column grid too).
         for (0..h.len) |hi| {
             const cells = h.slots[h.slotIdx(hi)].cells;
-            if (crosses.contAtStart(h, hi) and !(hi > 0 and h.lineWrapped(hi - 1) and crosses.leadAtEnd(h, hi - 1))) cells[0] = .{};
-            if (crosses.leadAtEnd(h, hi) and !crosses.contAtStart(h, hi + 1)) cells[cells.len - 1] = .{};
+            if (cells.len > 0 and cells[0].cp == 0) {
+                cells[0] = .{};
+                if (hi > 0) {
+                    const prev = h.slots[h.slotIdx(hi - 1)].cells;
+                    if (prev.len > 0 and cpWidth(prev[prev.len - 1].cp) == 2) prev[prev.len - 1] = .{};
+                }
+            }
         }
+        for (0..h.len) |hi| repairLine(h.slots[h.slotIdx(hi)].cells);
     }
 
     fn histW16(b: *std.ArrayList(u8), a: std.mem.Allocator, v: u16) !void {
@@ -797,6 +790,7 @@ pub const Grid = struct {
             const line_len = line.items.len;
             var pos: usize = 0;
             var emitted_any = false;
+            var clear_first = false; // previous row was cut before a continuation
             const logical_first_row = out_row_count;
             while (pos < line_len or !emitted_any) {
                 emitted_any = true;
@@ -813,10 +807,18 @@ pub const Grid = struct {
                 try out_cells.appendNTimes(g.alloc, .{}, new_cols);
                 const row_base = out_row_count * new_cols;
                 if (take > 0) @memcpy(out_cells.items[row_base..][0..take], line.items[pos..][0..take]);
-                // If we cut before a continuation cell (shouldn't happen), clear it.
+                // A wide pair never straddles rows: if the previous row was cut
+                // before a continuation, blank this row's leading continuation.
+                if (clear_first) out_cells.items[row_base] = .{};
+                clear_first = false;
+                // If we cut before a continuation cell (a 1-wide target cannot
+                // keep the pair), clear the lead too.
                 if (take > 0 and take < remaining) {
                     const nextc = line.items[pos + take];
-                    if (nextc.cp == 0) out_cells.items[row_base + take - 1] = .{};
+                    if (nextc.cp == 0) {
+                        out_cells.items[row_base + take - 1] = .{};
+                        clear_first = true;
+                    }
                 }
                 const continues = (pos + take) < line_len;
                 try out_wrap.append(g.alloc, continues);
@@ -1214,6 +1216,7 @@ pub const Grid = struct {
         g.alt = false;
         g.pending_wrap = false;
         g.scroll_top = 0; g.scroll_bottom = g.rows - 1;
+        g.repairWide(); // saved_main may have been truncated by a resize while on the alt screen
         if (restore_cursor) { // ?1049 restores cursor + rendition + charsets
             g.cx = @min(g.cols - 1, g.alt_cx); g.cy = @min(g.rows - 1, g.alt_cy);
             g.cur_fg = g.alt_fg; g.cur_bg = g.alt_bg; g.cur_ul = g.alt_ul;
@@ -4750,6 +4753,106 @@ test "fuzz: history lines keep wide-char pairs across resizes" {
                     try std.testing.expect(!(cpWidth(cell.cp) == 2 and x + 1 < h.cols and h.cellAt(hy, x + 1).cp != 0));
                 }
             }
+        }
+    }
+}
+
+test "fuzz: alt-screen keeps the main screen intact across edits" {
+    var prng = std.Random.DefaultPrng.init(0xa17);
+    const rnd = prng.random();
+    const tokens = [_][]const u8{
+        "\x1b[?1049h", "\x1b[?1049l", "\x1b[?47h",  "\x1b[?47l",  "\x1b[?1047h", "\x1b[?1047l",
+        "\x1b[?69h",   "\x1b[?69l",  "\x1b[?6h",   "\x1b[?6l",   "\x1b[?7h",    "\x1b[?7l",
+        "\x1b[2;4r",   "\x1b[1;3r",  "\x1b[r",     "\x1bM",      "\x1bD",       "\n",
+        "\r\n",        "\x1b[2L",    "\x1b[2M",    "\x1b[3@",    "\x1b[3P",     "\x1b[2X",
+        "\x1b[K",      "\x1b[2J",    "\x1b[J",     "\x1b[5G",    "\x1b[3d",     "\x1b[2A",
+        "\x1b[2B",     "\x1b[9;9H",  "\u{4E00}",   "\u{1F600}",  "\u{20000}",   "ab",
+    };
+    var it: usize = 0;
+    while (it < 150) : (it += 1) {
+        const g = try Grid.init(std.testing.allocator, rnd.intRangeAtMost(u16, 1, 14), rnd.intRangeAtMost(u16, 1, 6));
+        defer g.deinit();
+        g.history_limit = rnd.intRangeAtMost(u32, 1, 40);
+        try g.enableHistory();
+        var prev_total = g.history.?.total;
+        // main-screen snapshot taken on alt enter, compared on alt leave
+        var snap: [14 * 6]Cell = undefined;
+        var snap_valid = false;
+        var snap_c: usize = 0;
+        var snap_r: usize = 0;
+        var main_copy: [14 * 6]Cell = undefined;
+        var main_c: usize = 0;
+        var main_r: usize = 0;
+        var was_alt = false;
+        var trail = [_]usize{0} ** 40;
+        var rtrail = [_]usize{0} ** 40;
+        var k: usize = 0;
+        while (k < 40) : (k += 1) {
+            var resp = std.ArrayList(u8).empty;
+            defer resp.deinit(std.testing.allocator);
+            const tok = rnd.intRangeLessThan(usize, 0, tokens.len);
+            trail[k] = tok;
+            if (!g.alt) { // last known main-screen content, before any switch
+                main_c = g.cols;
+                main_r = g.rows;
+                for (0..g.rows) |y| for (0..g.cols) |x| {
+                    main_copy[y * g.cols + x] = g.cellAt(x, y);
+                };
+            }
+            try g.feed(tokens[tok], &resp);
+            if (rnd.boolean() and rnd.boolean()) {
+                const oc = g.cols;
+                const orw = g.rows;
+                var row_wrap_before: [6]bool = undefined;
+                @memcpy(row_wrap_before[0..@min(orw, 6)], g.row_wrap[0..@min(orw, 6)]);
+                var before: [14 * 6]Cell = undefined;
+                for (0..g.rows) |y| for (0..g.cols) |x| {
+                    before[y * 14 + x] = g.cellAt(x, y);
+                };
+                _ = g.resize(rnd.intRangeAtMost(u16, 1, 14), rnd.intRangeAtMost(u16, 1, 6)) catch {};
+                rtrail[k] = 100 + g.cols * 10 + g.rows;
+                for (0..g.rows) |y| for (0..g.cols) |x| {
+                    const cell = g.cellAt(x, y);
+                    if (cell.cp == 0 and (x == 0 or g.cellAt(x - 1, y).cp == 0)) {
+                        std.debug.print("RESIZE BAD it={d} k={d} {d}x{d}->{d}x{d} at {d},{d} bwrap={any} awrap={any}\n", .{ it, k, oc, orw, g.cols, g.rows, x, y, row_wrap_before, g.row_wrap });
+                        for (0..orw) |by| std.debug.print("  before[{d}]={any}\n", .{ by, before[by * 14 .. by * 14 + oc] });
+                        for (0..g.rows) |ay| std.debug.print("  after[{d}]={any}\n", .{ ay, g.cells[ay * g.cols .. (ay + 1) * g.cols] });
+                    }
+                };
+                snap_valid = false; // reflow is lossy: only compare across pure edits
+            }
+            if (g.alt and !was_alt) {
+                snap_c = main_c;
+                snap_r = main_r;
+                @memcpy(snap[0 .. snap_c * snap_r], main_copy[0 .. snap_c * snap_r]);
+                snap_valid = true;
+            } else if (!g.alt and was_alt and snap_valid and g.cols == snap_c and g.rows == snap_r) {
+                for (0..g.rows) |y| for (0..g.cols) |x| {
+                    try std.testing.expect(std.meta.eql(snap[y * g.cols + x], g.cellAt(x, y)));
+                };
+            }
+            was_alt = g.alt;
+            // visible grid: no orphan wide halves, cursor in bounds
+            for (0..g.rows) |y| for (0..g.cols) |x| {
+                const cell = g.cellAt(x, y);
+                if ((cell.cp == 0 and x == 0) or (cell.cp == 0 and x > 0 and g.cellAt(x - 1, y).cp == 0) or (g.charWidth(cell.cp) == 2 and x + 1 < g.cols and g.cellAt(x + 1, y).cp != 0)) std.debug.print("GRID BAD it={d} k={d} dims={d}x{d} at {d},{d} cp={d} prev={d} next={d} alt={} trail={any} resizes={any}\n", .{ it, k, g.cols, g.rows, x, y, cell.cp, if (x > 0) g.cellAt(x - 1, y).cp else 0, if (x + 1 < g.cols) g.cellAt(x + 1, y).cp else 0, g.alt, trail[0 .. k + 1], rtrail[0 .. k + 1] });
+                try std.testing.expect(!(cell.cp == 0 and x == 0));
+                try std.testing.expect(!(cell.cp == 0 and x > 0 and g.cellAt(x - 1, y).cp == 0));
+                try std.testing.expect(!(g.charWidth(cell.cp) == 2 and x + 1 < g.cols and g.cellAt(x + 1, y).cp != 0));
+            };
+            try std.testing.expect(g.cx < g.cols and g.cy < g.rows);
+            // history ids stay monotonic and its lines keep wide pairs
+            const h = &g.history.?;
+            try std.testing.expect(h.total >= prev_total);
+            try std.testing.expect(h.total >= h.len);
+            prev_total = h.total;
+            for (0..h.len) |hy| for (0..h.cols) |x| {
+                const cell = h.cellAt(hy, x);
+                if (cell.cp == 0 and x == 0) std.debug.print("HIST BAD it={d} k={d} hy={d} len={d} cols={d} hcols={d} wrapped={} prevWrapped={} prevLast={d} lineLen={d}\n", .{ it, k, hy, h.len, h.cols, h.cols, h.lineWrapped(hy), if (hy > 0) h.lineWrapped(hy - 1) else false, if (hy > 0) h.slots[h.slotIdx(hy - 1)].cells[h.slots[h.slotIdx(hy - 1)].cells.len - 1].cp else 0, h.lineLen(hy) });
+                try std.testing.expect(!(cell.cp == 0 and x == 0));
+                try std.testing.expect(!(cell.cp == 0 and x > 0 and h.cellAt(hy, x - 1).cp == 0));
+                try std.testing.expect(!(cpWidth(cell.cp) == 2 and x + 1 < h.cols and h.cellAt(hy, x + 1).cp != 0));
+            };
         }
     }
 }

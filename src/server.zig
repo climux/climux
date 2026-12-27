@@ -86,7 +86,7 @@ fn histDrops(g: *vt.Grid) u64 {
 fn syncCopyHistory(cp: *Copy, g: *vt.Grid) void {
     const drops = histDrops(g);
     if (drops <= cp.drop_seen) return;
-    const delta: usize = @intCast(drops - cp.drop_seen);
+    const delta: usize = @intCast(@min(drops - cp.drop_seen, std.math.maxInt(usize)));
     cp.drop_seen = drops;
     cp.cursor.line -|= delta;
     if (cp.anchor) |a| cp.anchor = .{ .line = a.line -| delta, .col = a.col };
@@ -206,15 +206,29 @@ fn lowerCp(cp: u21) u21 {
     return if (cp >= 'A' and cp <= 'Z') cp + 32 else cp;
 }
 
-fn matchAt(g: *vt.Grid, abs_line: usize, col: usize, q: []const u21, case_sensitive: bool) bool {
-    if (q.len == 0 or col + q.len > g.cols) return false;
+/// Virtual line as a cell slice: history line (trimmed) or the live grid row.
+fn absLine(g: *vt.Grid, abs_line: usize) []const vt.Cell {
+    const hlen: usize = if (g.history) |h| h.len else 0;
+    if (abs_line < hlen) return g.history.?.line(abs_line);
+    return g.cells[(abs_line - hlen) * g.cols .. (abs_line - hlen + 1) * g.cols];
+}
+
+/// Match a decoded query at `col` inside one line slice; missing cells are
+/// blank, like absCell pads them.
+fn matchCells(cells: []const vt.Cell, col: usize, q: []const u21, case_sensitive: bool) bool {
     for (q, 0..) |qc, j| {
-        const cell = absCell(g, abs_line, col + j);
-        const raw: u21 = if (cell.cp == 0) ' ' else cell.cp;
+        const x = col + j;
+        if (x < cells.len and cells[x].cp == 0 and x > 0 and vt.cpWidth(cells[x - 1].cp) == 2) return false;
+        const raw: u21 = if (x < cells.len and cells[x].cp != 0) cells[x].cp else ' ';
         const cp = if (case_sensitive) raw else lowerCp(raw);
         if (cp != qc) return false;
     }
     return true;
+}
+
+fn matchAt(g: *vt.Grid, abs_line: usize, col: usize, q: []const u21, case_sensitive: bool) bool {
+    if (q.len == 0 or col + q.len > g.cols) return false;
+    return matchCells(absLine(g, abs_line), col, q, case_sensitive);
 }
 
 fn decodeQuery(query: []const u8, out: *[256]u21, case_sensitive: bool) usize {
@@ -238,9 +252,10 @@ fn countMatches(g: *vt.Grid, query: []const u8, case_sensitive: bool) u16 {
     var n: u16 = 0;
     var line: usize = 0;
     while (line < total) : (line += 1) {
+        const cells = absLine(g, line);
         var col: usize = 0;
         while (col + qlen <= g.cols) : (col += 1) {
-            if (matchAt(g, line, col, q, case_sensitive)) {
+            if (matchCells(cells, col, q, case_sensitive)) {
                 n +|= 1;
                 if (n >= 999) return n;
                 col += qlen; // skip past match (display count only)
@@ -263,16 +278,44 @@ fn searchPaneQ(g: *vt.Grid, q: []const u21, start: Pos, forward: bool, case_sens
     if (total == 0 or g.cols < q.len) return null;
 
     // Scan a full cycle of match positions from just after `start`, wrapping
-    // at both ends so n/N keep finding matches in a ring.
+    // at both ends so n/N keep finding matches in a ring (the start position
+    // itself is visited last). Line-major so each line's cells are fetched once.
     const width = g.cols - q.len + 1;
-    const cells = total * width;
-    const start_col = @min(start.col, width - 1);
-    const start_idx = @min(start.line, total - 1) * width + start_col;
-    var i: usize = 0;
-    while (i < cells) : (i += 1) {
-        const idx = if (forward) (start_idx + 1 + i) % cells else (start_idx + cells - 1 - i) % cells;
-        const pos = Pos{ .line = idx / width, .col = idx % width };
-        if (matchAt(g, pos.line, pos.col, q, case_sensitive)) return pos;
+    var line = @min(start.line, total - 1);
+    var remaining = total * width;
+    if (forward) {
+        var col = @min(start.col, width - 1) + 1;
+        while (remaining > 0) {
+            if (col >= width) {
+                line = (line + 1) % total;
+                col = 0;
+            }
+            const span = @min(width - col, remaining);
+            const cells = absLine(g, line);
+            var k: usize = 0;
+            while (k < span) : (k += 1) {
+                if (matchCells(cells, col + k, q, case_sensitive)) return .{ .line = line, .col = col + k };
+            }
+            remaining -= span;
+            col += span;
+        }
+    } else {
+        var end = @min(start.col, width - 1); // exclusive: positions below `start`
+        while (remaining > 0) {
+            if (end == 0) {
+                line = if (line == 0) total - 1 else line - 1;
+                end = width;
+            }
+            const span = @min(end, remaining);
+            const cells = absLine(g, line);
+            var k: usize = 0;
+            while (k < span) : (k += 1) {
+                const col = end - 1 - k;
+                if (matchCells(cells, col, q, case_sensitive)) return .{ .line = line, .col = col };
+            }
+            remaining -= span;
+            end -= span;
+        }
     }
     return null;
 }
@@ -329,14 +372,15 @@ fn selectionRect(g: *vt.Grid, anchor: Pos, cursor: Pos, off: usize, linewise: bo
     if (cursor.line < al) al = cursor.line;
     var bl = anchor.line;
     if (cursor.line > bl) bl = cursor.line;
+    if (bl < top_id or al > top_id + g.rows - 1) return .{ .x0 = 0, .x1 = 0, .y0 = 0, .y1 = 0 };
     var ac = anchor.col;
     if (cursor.col < ac) ac = cursor.col;
     var bc = anchor.col;
     if (cursor.col > bc) bc = cursor.col;
-    const y0 = al -| top_id;
+    var y0 = al -| top_id;
+    if (y0 >= g.rows) y0 = g.rows - 1;
     var y1 = bl -| top_id;
     if (y1 >= g.rows) y1 = g.rows - 1;
-    if (y1 < y0) y1 = y0;
     var x0 = ac;
     if (x0 >= g.cols) x0 = g.cols - 1;
     var x1 = bc;
@@ -481,12 +525,14 @@ fn wordBounds(g: *vt.Grid, off: usize, pos: Pos) struct { start: Pos, end: Pos }
     const hlen: usize = if (g.history) |h| h.len else 0;
     const top_id: usize = hlen - @min(off, hlen);
     const y = pos.line -| top_id;
-    if (!isWordCell(g.viewCell(pos.col, y, off))) return .{ .start = pos, .end = pos };
-    var x0 = pos.col;
+    var p = pos;
+    if (g.viewCell(p.col, y, off).cp == 0 and p.col > 0 and vt.cpWidth(g.viewCell(p.col - 1, y, off).cp) == 2) p.col -= 1;
+    if (!isWordCell(g.viewCell(p.col, y, off))) return .{ .start = p, .end = p };
+    var x0 = p.col;
     while (x0 > 0 and isWordCell(g.viewCell(x0 - 1, y, off))) x0 -= 1;
-    var x1 = pos.col;
+    var x1 = p.col;
     while (x1 + 1 < g.cols and isWordCell(g.viewCell(x1 + 1, y, off))) x1 += 1;
-    return .{ .start = .{ .line = pos.line, .col = x0 }, .end = .{ .line = pos.line, .col = x1 } };
+    return .{ .start = .{ .line = p.line, .col = x0 }, .end = .{ .line = p.line, .col = x1 } };
 }
 
 /// Word under the cursor as UTF-8 (owned by `alloc`), for copy-mode `*`/`#`.
@@ -494,8 +540,10 @@ fn wordQueryAt(g: *vt.Grid, off: usize, pos: Pos, alloc: std.mem.Allocator) ?[]u
     const hlen: usize = if (g.history) |h| h.len else 0;
     const top_id: usize = hlen - @min(off, hlen);
     const y = pos.line -| top_id;
-    if (!isWordCell(g.viewCell(pos.col, y, off))) return null;
-    const wb = wordBounds(g, off, pos);
+    var p = pos;
+    if (g.viewCell(p.col, y, off).cp == 0 and p.col > 0 and vt.cpWidth(g.viewCell(p.col - 1, y, off).cp) == 2) p.col -= 1;
+    if (!isWordCell(g.viewCell(p.col, y, off))) return null;
+    const wb = wordBounds(g, off, p);
     var q = std.ArrayList(u8).empty;
     errdefer q.deinit(alloc);
     var x = wb.start.col;
@@ -508,7 +556,7 @@ fn wordQueryAt(g: *vt.Grid, off: usize, pos: Pos, alloc: std.mem.Allocator) ?[]u
 
 fn appendUtf8(out: *std.ArrayList(u8), alloc: std.mem.Allocator, cp: u21) !void {
     var enc: [4]u8 = undefined;
-    const n = std.unicode.utf8Encode(cp, &enc) catch 1;
+    const n = std.unicode.utf8Encode(cp, &enc) catch return;
     try out.appendSlice(alloc, enc[0..n]);
 }
 
@@ -1184,6 +1232,7 @@ pub const Server = struct {
             if (!attachedTo(cl, sess)) continue;
             s.sendText(cl.fd, .exit, "session killed");
             cl.attached = false;
+            if (cl.session_name) |sn| { s.alloc.free(sn); cl.session_name = null; }
         }
         s.alloc.free(sess.name);
         s.alloc.destroy(sess);
@@ -1213,6 +1262,8 @@ pub const Server = struct {
                 cp.linewise = false;
                 cp.rect = false;
                 cp.wordwise = false;
+                cp.origin_a = found;
+                cp.origin_b = cp.cursor;
                 if (found.line < hlen) {
                     const top = hlen - @min(cp.offset, hlen);
                     const bot = top + g.rows;
@@ -1356,15 +1407,17 @@ pub const Server = struct {
             },
             .copy_left, .copy_right => {
                 const cp = if (sess.copy) |*cp| cp else return;
-                const pane = s.findPane(cp.pane) orelse {
-                    sess.copy = null;
-                    return;
-                };
+                const pane = s.findPane(cp.pane) orelse { sess.copy = null; return; };
                 const g = pane.grid;
+                if (g.cols == 0) return;
                 if (act == .copy_left) {
                     if (cp.cursor.col > 0) cp.cursor.col -= 1;
                 } else {
                     cp.cursor.col = @min(g.cols - 1, cp.cursor.col + 1);
+                }
+                const cell = absCell(g, cp.cursor.line, cp.cursor.col);
+                if (cell.cp == 0 and cp.cursor.col > 0 and vt.cpWidth(absCell(g, cp.cursor.line, cp.cursor.col - 1).cp) == 2) {
+                    if (act == .copy_left) cp.cursor.col -= 1 else cp.cursor.col = @min(g.cols - 1, cp.cursor.col + 1);
                 }
                 cp.want_col = cp.cursor.col;
                 s.sendSnapshot(sess) catch {};
@@ -1441,12 +1494,7 @@ pub const Server = struct {
                 const pane = s.findPane(cp.pane) orelse { sess.copy = null; return; };
                 const g = pane.grid;
                 cp.anchor = cp.cursor;
-                var x: usize = cp.cursor.col;
-                var endc: usize = cp.cursor.col;
-                while (x < g.cols) : (x += 1) {
-                    if (isWordCell(absCell(g, cp.cursor.line, x))) endc = x;
-                }
-                cp.cursor.col = endc;
+                cp.cursor.col = if (g.cols > 0) g.cols - 1 else 0;
                 cp.linewise = false;
                 cp.rect = false;
                 cp.wordwise = false;
@@ -2532,7 +2580,7 @@ pub const Server = struct {
                         defer out.deinit(s.alloc);
                         const g = p.grid;
                         const hlen: usize = if (g.history) |hist| hist.len else 0;
-                        const total: isize = @intCast(hlen + g.rows);
+                        const total: isize = @intCast(@min(hlen + g.rows, @as(usize, std.math.maxInt(i32))));
                         var start: isize = 0;
                         var end: isize = total - 1;
                         var save_path: []const u8 = "";
@@ -2556,7 +2604,9 @@ pub const Server = struct {
                             if (esc) {
                                 while (line_end > 0) {
                                     const cc = absCell(g, li, line_end - 1);
-                                    if (cc.cp == ' ' or cc.cp == 0) line_end -= 1 else break;
+                                    const blank = (cc.cp == ' ' or cc.cp == 0);
+                                    const styled = cc.fg != vt.default_color or cc.bg != vt.default_color or cc.ul != vt.default_color or cc.attrs != 0 or cc.ul_style != 0 or cc.link != 0;
+                                    if (blank and !styled) line_end -= 1 else break;
                                 }
                             }
                             var last_sgr: ?vt.Cell = null;
@@ -2583,8 +2633,15 @@ pub const Server = struct {
                             defer s.alloc.free(cpath);
                             const fd2 = std.c.open(cpath.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
                             if (fd2 < 0) { s.sendText(cl.fd, .err, "capture: open failed"); cl.close_after = true; return; }
-                            _ = std.c.write(fd2, out.items.ptr, out.items.len);
+                            var off: usize = 0;
+                            var ok_write = true;
+                            while (off < out.items.len) {
+                                const n = std.c.write(fd2, out.items.ptr + off, out.items.len - off);
+                                if (n <= 0) { ok_write = false; break; }
+                                off += @intCast(n);
+                            }
                             _ = std.c.close(fd2);
+                            if (!ok_write) { s.sendText(cl.fd, .err, "capture: write failed"); cl.close_after = true; return; }
                             s.sendText(cl.fd, .result, "ok");
                         } else {
                             s.sendText(cl.fd, .result, out.items);
@@ -2668,15 +2725,19 @@ pub const Server = struct {
                                 const pane_id = std.mem.readInt(u32, adir[1..5], .little);
                                 if (activeWindow(t.sess)) |win2| {
                                     if (s.findPane(pane_id)) |p| if (p.window == win2) {
-                                        const old = win2.active_pane; win2.active_pane = pane_id;
+                                        const old = win2.active_pane;
+                                        if (old != pane_id) win2.last_pane = old;
+                                        win2.active_pane = pane_id;
                                         if (old != pane_id) { if (s.findPane(old)) |op| s.sendFocus(op, false); s.sendFocus(p, true); }
+                                        win2.zoomed = false;
                                         s.relayout(t.sess) catch {};
                                     };
                                 }
                             }
                         } else if (act == .move_window) {
                             const target_name = adir[1..];
-                            if (target_name.len > 0 and target_name.len <= 64) {
+                            if (target_name.len == 0 or target_name.len > 64) { s.sendText(cl.fd, .err, "bad session name"); cl.close_after = true; return; }
+                            {
                                 const win2 = activeWindow(t.sess) orelse { s.sendText(cl.fd, .err, "no window"); cl.close_after = true; return; };
                                 const target = s.findSession(target_name) orelse { s.sendText(cl.fd, .err, "no such session"); cl.close_after = true; return; };
                                 if (target != t.sess) {
@@ -2853,9 +2914,15 @@ pub const Server = struct {
                             const buf = bufferAt(sess, 0) orelse { s.sendText(cl.fd, .err, "no buffer"); cl.close_after = true; return; };
                             const fd2 = std.c.open(cpath.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
                             if (fd2 < 0) { s.sendText(cl.fd, .err, "open failed"); cl.close_after = true; return; }
-                            const written = std.c.write(fd2, buf.ptr, buf.len);
+                            var off: usize = 0;
+                            var ok_write = true;
+                            while (off < buf.len) {
+                                const n = std.c.write(fd2, buf.ptr + off, buf.len - off);
+                                if (n <= 0) { ok_write = false; break; }
+                                off += @intCast(n);
+                            }
                             _ = std.c.close(fd2);
-                            if (written < 0 or @as(usize, @intCast(written)) != buf.len) {
+                            if (!ok_write) {
                                 s.sendText(cl.fd, .err, "write failed");
                                 cl.close_after = true;
                                 return;
@@ -6114,3 +6181,4 @@ test "recomputeSize is the smallest attached client and survives full detach" {
     try std.testing.expectEqual(@as(u16, 100), sess.cols);
     try std.testing.expectEqual(@as(u16, 40), sess.rows);
 }
+
