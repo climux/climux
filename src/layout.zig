@@ -161,7 +161,8 @@ fn resizeAtInner(node: *Node, rect: Rect, x: u16, y: u16, loose: bool) bool {
                 const border_x = rect.x + lw;
                 const in_y = y >= rect.y and y < rect.y + rect.h;
                 if (in_y and x == border_x) {
-                    return setSplitRatio(node, rect.w - 1, if (x > rect.x) x - rect.x else 1);
+                    _ = setSplitRatio(node, rect.w - 1, if (x > rect.x) x - rect.x else 1);
+                    return true;
                 }
                 if (loose and in_y and x >= rect.x and x < rect.x + rect.w) {
                     // Prefer a deeper split that also contains the point.
@@ -172,7 +173,8 @@ fn resizeAtInner(node: *Node, rect: Rect, x: u16, y: u16, loose: bool) bool {
                         if (resizeAtInner(s.right, .{ .x = rect.x + lw + 1, .y = rect.y, .w = rect.w - lw - 1, .h = rect.h }, x, y, true)) return true;
                         if (s.right.kind != .leaf) return false;
                     }
-                    return setSplitRatio(node, rect.w - 1, if (x > rect.x) @min(x - rect.x, rect.w - 1) else 1);
+                    _ = setSplitRatio(node, rect.w - 1, if (x > rect.x) @min(x - rect.x, rect.w - 1) else 1);
+                    return true;
                 }
                 if (x < border_x) return resizeAtInner(s.left, .{ .x = rect.x, .y = rect.y, .w = lw, .h = rect.h }, x, y, loose);
                 if (x > border_x) return resizeAtInner(s.right, .{ .x = rect.x + lw + 1, .y = rect.y, .w = rect.w - lw - 1, .h = rect.h }, x, y, loose);
@@ -183,7 +185,8 @@ fn resizeAtInner(node: *Node, rect: Rect, x: u16, y: u16, loose: bool) bool {
                 const border_y = rect.y + lh;
                 const in_x = x >= rect.x and x < rect.x + rect.w;
                 if (in_x and y == border_y) {
-                    return setSplitRatio(node, rect.h - 1, if (y > rect.y) y - rect.y else 1);
+                    _ = setSplitRatio(node, rect.h - 1, if (y > rect.y) y - rect.y else 1);
+                    return true;
                 }
                 if (loose and in_x and y >= rect.y and y < rect.y + rect.h) {
                     if (y < border_y) {
@@ -193,7 +196,8 @@ fn resizeAtInner(node: *Node, rect: Rect, x: u16, y: u16, loose: bool) bool {
                         if (resizeAtInner(s.right, .{ .x = rect.x, .y = rect.y + lh + 1, .w = rect.w, .h = rect.h - lh - 1 }, x, y, true)) return true;
                         if (s.right.kind != .leaf) return false;
                     }
-                    return setSplitRatio(node, rect.h - 1, if (y > rect.y) @min(y - rect.y, rect.h - 1) else 1);
+                    _ = setSplitRatio(node, rect.h - 1, if (y > rect.y) @min(y - rect.y, rect.h - 1) else 1);
+                    return true;
                 }
                 if (y < border_y) return resizeAtInner(s.left, .{ .x = rect.x, .y = rect.y, .w = rect.w, .h = lh }, x, y, loose);
                 if (y > border_y) return resizeAtInner(s.right, .{ .x = rect.x, .y = rect.y + lh + 1, .w = rect.w, .h = rect.h - lh - 1 }, x, y, loose);
@@ -878,6 +882,19 @@ test "encode/decode round-trips random trees" {
             return error.RoundTripMismatch;
         }
     }
+}
+
+test "resizeAt/resizesAtLoose drag border" {
+    const a = std.testing.allocator;
+    const root = try Node.leaf(a, 1);
+    defer freeTree(a, root);
+    try std.testing.expect(try splitLeaf(root, 1, true, 2, false, a)); // vertical
+    // 0..4 left, 5 border, 6..10 right
+    const rect = Rect{ .x = 0, .y = 0, .w = 11, .h = 5 };
+    try std.testing.expect(resizeAt(root, rect, 5, 2)); // border hit (handled even if ratio unchanged)
+    try std.testing.expect(!resizeAt(root, rect, 2, 2)); // inside pane, not a border
+    try std.testing.expect(resizeAtLoose(root, rect, 3, 2)); // loose drag moves border
+    try std.testing.expect(root.kind.split.ratio < 500); // moved left
 }
 
 test "fuzz: decode never leaks on mutated or random bytes" {
