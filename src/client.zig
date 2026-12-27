@@ -3500,16 +3500,18 @@ fn statusPad(avail: usize, label_len: usize, show: usize) usize {
                 const zoomed = p.active and self.win < self.win_flags.items.len and (self.win_flags.items[self.win] & protocol.WindowFlags.zoomed != 0);
                 const z: []const u8 = if (zoomed) "Z" else "";
                 const cm: []const u8 = if (p.copy_view != null) "C" else "";
+                const flags = std.fmt.bufPrint(tbuf[64..], "{s}{s}{s}", .{ indicator, z, cm }) catch "";
                 const label = if (title.len > 0)
-                    (std.fmt.bufPrint(&tbuf, " {d}:{s}{s}{s}{s} ", .{ p.id, indicator, z, cm, title }) catch continue)
+                    (std.fmt.bufPrint(tbuf[0..64], " #{d} {s} {s} ", .{ p.id, title, flags }) catch continue)
                 else
-                    (std.fmt.bufPrint(&tbuf, " {d}{s}{s}{s} ", .{ p.id, indicator, z, cm }) catch continue);
+                    (std.fmt.bufPrint(tbuf[0..64], " #{d} {s} ", .{ p.id, flags }) catch continue);
                 var maxb: usize = @min(label.len, @as(usize, p.w));
                 while (maxb > 0 and maxb < label.len and (label[maxb] & 0xC0) == 0x80) maxb -= 1;
                 const sx = std.fmt.bufPrint(&tmp, "\x1b[{d};{d}H", .{ by + 1 + yoff, p.x + 1 }) catch continue;
                 try out.appendSlice(self.alloc, sx);
-                try out.appendSlice(self.alloc, if (p.active) "\x1b[0;1;32m" else "\x1b[0;90m");
+                try out.appendSlice(self.alloc, if (p.active) "\x1b[0;1;7;32m" else "\x1b[0;2;37m");
                 try out.appendSlice(self.alloc, label[0..maxb]);
+                try out.appendSlice(self.alloc, "\x1b[0m");
             }
         }
         for (self.panes.items) |p| {
