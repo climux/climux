@@ -20,6 +20,7 @@ pub const Tag = enum(u8) {
     bell = 26, // server->client: ring the outer terminal
     mouse = 28, // client->server: [u8 kind][u8 button][u8 mods][u16 x][u16 y]
     search = 30, // client->server: [u8 dir][query bytes] dir:0=next 1=prev
+    reload_config = 35, // server->client: reload config
     _,
 };
 
@@ -156,6 +157,8 @@ pub const CmdKind = enum(u8) {
     clear_buffer = 32, // drop the paste buffer
     wait_for = 33, // dir = NAME or NAME;lock / NAME;unlock
     group_session = 34, // name = session, dir = group (empty clears)
+    restore_state = 35, // reload persisted state (skip existing session names)
+    reload_config = 36, // broadcast config reload to clients
 };
 
 /// Semantic mouse event carried by Tag.mouse:

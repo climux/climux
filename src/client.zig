@@ -2473,6 +2473,12 @@ const Menu = struct {
     y: u16,
 };
 
+const HintMatch = struct {
+    text: []u8,
+    x: u16,
+    y: u16,
+};
+
 const menu_items = [_]MenuItem{
     .{ .label = "Split vertical", .action = .split_vertical },
     .{ .label = "Split horizontal", .action = .split_horizontal },
@@ -2781,7 +2787,7 @@ const help_lines = [_][]const u8{
     " H/J/K/L resize (repeatable) ",
     " z zoom  o rotate  space lay ",
     " [ copy  ] paste  / search   ",
-    " : cmd  q panes  s sessions  w windows",
+    " : cmd  q panes  s/w ses/win u hints",
     " ! break  {/} swap  ; last-p ",
     " d detach  R respawn  x/&kill",
     " Ctrl-L redraw  mouse: click ",
@@ -2887,6 +2893,10 @@ const Client = struct {
     pane_pick_len: u8 = 0,
     pane_pick_buf: [32]u8 = undefined, // title filter
     pane_pick_qlen: u8 = 0,
+    hint_mode: bool = false,
+    hint_filter: [4]u8 = undefined,
+    hint_filter_len: u8 = 0,
+    hint_matches: std.ArrayList(HintMatch) = .empty,
     help_mode: bool = false,
     help_off: usize = 0, // first help line shown
     confirm_mode: bool = false,
@@ -2930,6 +2940,88 @@ const Client = struct {
         self.menu = null;
         self.menu_input = .{};
         self.menu_kind = .none;
+    }
+
+    fn clearHints(self: *Client) void {
+        for (self.hint_matches.items) |m| self.alloc.free(m.text);
+        self.hint_matches.clearRetainingCapacity();
+        self.hint_mode = false;
+        self.hint_filter_len = 0;
+    }
+
+    fn hintLabel(n: usize, buf: *[2]u8) []const u8 {
+        const letters = "abcdefghijklmnopqrstuvwxyz";
+        if (n < letters.len) { buf[0] = letters[n]; return buf[0..1]; }
+        const a = (n - letters.len) / letters.len;
+        const b = (n - letters.len) % letters.len;
+        if (a >= letters.len) return buf[0..0];
+        buf[0] = letters[a]; buf[1] = letters[b]; return buf[0..2];
+    }
+
+    fn addHint(self: *Client, text: []const u8, x: u16, y: u16) void {
+        if (self.hint_matches.items.len >= 52) return;
+        for (self.hint_matches.items) |m| if (std.mem.eql(u8, m.text, text)) return;
+        const dup = self.alloc.dupe(u8, text) catch return;
+        self.hint_matches.append(self.alloc, .{ .text = dup, .x = x, .y = y }) catch { self.alloc.free(dup); };
+    }
+
+    fn scanHints(self: *Client) void {
+        self.clearHints();
+        const p = self.activePane() orelse return;
+        const rows: usize = @min(@as(usize, p.rows), @as(usize, self.rows -| @as(u16, if (self.status_top) 1 else 0)));
+        var y: usize = 0;
+        while (y < rows) : (y += 1) {
+            var line_buf: [1024]u8 = undefined;
+            var n: usize = 0;
+            var x: usize = 0;
+            while (x < p.cols and n < line_buf.len) : (x += 1) {
+                const cell = p.cells[y * @as(usize, p.cols) + x];
+                line_buf[n] = if (cell.cp > 0 and cell.cp < 0x7f) @intCast(cell.cp) else ' ';
+                n += 1;
+            }
+            const line = line_buf[0..n];
+            var i: usize = 0;
+            while (i < line.len) : (i += 1) {
+                // URL
+                if (i + 8 <= line.len and (std.mem.startsWith(u8, line[i..], "https://") or std.mem.startsWith(u8, line[i..], "http://"))) {
+                    var j = i;
+                    while (j < line.len and line[j] > ' ' and line[j] != '"' and line[j] != '\'' and line[j] != ')' and line[j] != ']' and line[j] != '>') : (j += 1) {}
+                    if (j > i + 8) self.addHint(line[i..j], @intCast(@min(i, std.math.maxInt(u16))), @intCast(@min(y, std.math.maxInt(u16))));
+                    i = j;
+                    continue;
+                }
+                // IPv4
+                if (std.ascii.isDigit(line[i])) {
+                    var j = i; var dots: u8 = 0; var ok = true;
+                    while (j < line.len and (std.ascii.isDigit(line[j]) or line[j] == '.')) : (j += 1) { if (line[j] == '.') dots += 1; }
+                    if (dots == 3 and j - i >= 7) {
+                        // crude validate
+                        for (line[i..j]) |ch| { if (!std.ascii.isDigit(ch) and ch != '.') { ok = false; break; } }
+                        if (ok) self.addHint(line[i..j], @intCast(@min(i, std.math.maxInt(u16))), @intCast(@min(y, std.math.maxInt(u16))));
+                    }
+                    if (j > i) { i = j; continue; }
+                }
+                // path-like token with / or .ext(:line)
+                if (line[i] == '/' or line[i] == '.' or std.ascii.isAlphanumeric(line[i])) {
+                    var j = i;
+                    while (j < line.len and line[j] > ' ' and line[j] != '"' and line[j] != '\'' and line[j] != '(' and line[j] != ')' and line[j] != '[' and line[j] != ']') : (j += 1) {}
+                    const tok = line[i..j];
+                    const has_slash = std.mem.indexOfScalar(u8, tok, '/') != null;
+                    const has_colon = std.mem.indexOfScalar(u8, tok, ':');
+                    const looks_path = has_slash and tok.len >= 3;
+                    const looks_hash = tok.len >= 7 and tok.len <= 40 and blk: {
+                        for (tok) |ch| if (!std.ascii.isHex(ch)) break :blk false;
+                        break :blk std.mem.indexOfAny(u8, tok, "abcdef") != null;
+                    };
+                    if (looks_path or looks_hash) {
+                        _ = has_colon;
+                        self.addHint(tok, @intCast(@min(i, std.math.maxInt(u16))), @intCast(@min(y, std.math.maxInt(u16))));
+                    }
+                    if (j > i) { i = j - 1; }
+                }
+            }
+        }
+        if (self.hint_matches.items.len > 0) self.hint_mode = true;
     }
 
     /// Rebuild the visible items from the labels using the filter query.
@@ -4012,6 +4104,34 @@ fn statusPad(avail: usize, label_len: usize, show: usize) usize {
             const used: usize = prompt.len;
             if (used < self.cols) for (used..self.cols) |_| try out.append(self.alloc, ' ');
             try out.appendSlice(self.alloc, "\x1b[0m");
+        } else if (self.hint_mode) {
+            const msg = "\x1b[0;1m";
+            var pbuf: [96]u8 = undefined;
+            const prompt = if (self.hint_filter_len > 0)
+                (std.fmt.bufPrint(&pbuf, "hint: {s}", .{self.hint_filter[0..self.hint_filter_len]}) catch "hint:")
+            else
+                "hint (type label, Esc cancels)";
+            const sr = std.fmt.bufPrint(&tmp, "\x1b[{d};1H{s}", .{ srow, msg }) catch "";
+            try out.appendSlice(self.alloc, sr);
+            try out.appendSlice(self.alloc, prompt);
+            const used: usize = prompt.len;
+            if (used < self.cols) for (used..self.cols) |_| try out.append(self.alloc, ' ');
+            try out.appendSlice(self.alloc, "\x1b[0m");
+        }
+        if (self.hint_mode) {
+            const hyoff: u16 = if (self.status_top) 1 else 0;
+            var hi: usize = 0;
+            while (hi < self.hint_matches.items.len) : (hi += 1) {
+                const hm = self.hint_matches.items[hi];
+                var lbuf: [2]u8 = undefined;
+                const lab = Client.hintLabel(hi, &lbuf);
+                if (self.hint_filter_len > 0 and !std.mem.startsWith(u8, lab, self.hint_filter[0..self.hint_filter_len])) continue;
+                const row: u16 = hyoff + hm.y + 1;
+                const col: u16 = hm.x + 1;
+                if (row == 0 or row > self.rows or col == 0 or col > self.cols) continue;
+                const seq = std.fmt.bufPrint(&tmp, "\x1b[{d};{d}H\x1b[30;43;1m{s}\x1b[0m", .{ row, col, lab }) catch continue;
+                try out.appendSlice(self.alloc, seq);
+            }
         }
         if (self.menu) |*m| {
             const rect = menuLayout(m.*, self.cols, self.rows);
@@ -4290,7 +4410,7 @@ fn filterPaste(cl: *Client, alloc: std.mem.Allocator, fd: i32, chunk: []const u8
     }
 }
 
-pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, name: []const u8, cfg: config.Config, detach_others: bool, readonly: bool, switch_to: *?[]u8) !u8 {
+pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, name: []const u8, cfg: config.Config, env: *const std.process.Environ.Map, detach_others: bool, readonly: bool, switch_to: *?[]u8) !u8 {
     switch_to.* = null;
     try ensureServer(alloc, sock_path);
     const fd = try pty.connectUnix(sock_path);
@@ -4697,7 +4817,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
             defer ktmp.deinit(alloc);
             if (outer_kitty) {
                 const pane_kitty = if (cl.activePane()) |ap| ap.kitty_flags != 0 else false;
-                const local_mode = cl.copy_mode or cl.search_mode or cl.command_mode or cl.rename_mode or cl.pane_pick_mode or cl.hist_search or cl.menu != null or cl.prefix;
+                const local_mode = cl.copy_mode or cl.search_mode or cl.command_mode or cl.rename_mode or cl.pane_pick_mode or cl.hint_mode or cl.hist_search or cl.menu != null or cl.prefix;
                 if (!(pane_kitty and !local_mode)) {
                     var kb: []u8 = keptbuf[0..kept];
                     if (cl.kitty_carry.items.len > 0) {
@@ -5014,6 +5134,51 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                         sendFrame(alloc, fd, .action, &one) catch {};
                     }
                     cl.drawAll() catch {};
+                    continue;
+                }
+                if (cl.hint_mode) {
+                    if (byte == 0x1b or byte == 0x03 or byte == 0x07) {
+                        cl.clearHints();
+                        cl.drawAll() catch {};
+                        continue;
+                    }
+                    if (byte == 0x7f or byte == 0x08) {
+                        if (cl.hint_filter_len > 0) cl.hint_filter_len -= 1;
+                        cl.drawAll() catch {};
+                        continue;
+                    }
+                    if (byte >= 'a' and byte <= 'z' and cl.hint_filter_len < cl.hint_filter.len) {
+                        cl.hint_filter[cl.hint_filter_len] = byte;
+                        cl.hint_filter_len += 1;
+                        var found: ?usize = null;
+                        var ambig = false;
+                        var i: usize = 0;
+                        while (i < cl.hint_matches.items.len) : (i += 1) {
+                            var lbuf: [2]u8 = undefined;
+                            const lab = Client.hintLabel(i, &lbuf);
+                            if (std.mem.eql(u8, lab, cl.hint_filter[0..cl.hint_filter_len])) {
+                                if (found == null) found = i else { ambig = true; break; }
+                            } else if (std.mem.startsWith(u8, lab, cl.hint_filter[0..cl.hint_filter_len])) ambig = true;
+                        }
+                        if (found != null and !ambig) {
+                            const txt = cl.hint_matches.items[found.?].text;
+                            if (std.mem.startsWith(u8, txt, "http://") or std.mem.startsWith(u8, txt, "https://") or std.mem.startsWith(u8, txt, "mailto:")) openUri(io, txt);
+                            writeClipboard(io, alloc, txt) catch {};
+                            cl.clearHints();
+                            cl.drawAll() catch {};
+                        } else {
+                            var any = false;
+                            i = 0;
+                            while (i < cl.hint_matches.items.len) : (i += 1) {
+                                var lbuf: [2]u8 = undefined;
+                                const lab = Client.hintLabel(i, &lbuf);
+                                if (std.mem.startsWith(u8, lab, cl.hint_filter[0..cl.hint_filter_len])) { any = true; break; }
+                            }
+                            if (!any and cl.hint_filter_len > 0) cl.hint_filter_len -= 1;
+                            cl.drawAll() catch {};
+                        }
+                        continue;
+                    }
                     continue;
                 }
                 if (cl.pane_pick_mode) {
@@ -5602,6 +5767,10 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                             cl.openWindowMenu(1, cl.rows) catch {};
                             cl.drawAll() catch {};
                         },
+                        'u' => {
+                            cl.scanHints();
+                            cl.drawAll() catch {};
+                        },
                         '=' => {
                             Client.openBufferMenuImpl(&cl, sock_path, 1, cl.rows) catch {};
                             cl.drawAll() catch {};
@@ -5828,6 +5997,16 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                             cl.flash = false;
                             cl.drawAll() catch {};
                         } else pty.writeAllRaw(1, "\x07") catch {};
+                    },
+                    .reload_config => {
+                        cl.cfg = config.read(alloc, io, env);
+                        cl.binds = cl.cfg.binds;
+                        cl.copy_binds = cl.cfg.copy_binds;
+                        cl.prefix_byte = cl.cfg.prefix;
+                        cl.visual_bell = cl.cfg.visual_bell;
+                        cl.copy_on_select = cl.cfg.copy_on_select;
+                        if (cl.status) |*st| { st.theme = cl.cfg.theme; st.position_top = cl.cfg.status_position == 1; st.left_fmt = cl.cfg.status_left; st.right_fmt = cl.cfg.status_right; st.interval = cl.cfg.status_interval; }
+                        cl.drawAll() catch {};
                     },
                     else => {},
                 }

@@ -120,7 +120,7 @@ pub fn main(init: std.process.Init) void {
             base_state;
         var extra_env = std.ArrayList(pty.EnvEntry).empty;
         for (file_cfg.env) |e| extra_env.append(arena_alloc, .{ .name = e.name, .value = e.value }) catch oom();
-        var srv = server_mod.Server{ .alloc = aa, .shell = shell, .version = version, .history_limit = @intCast(file_cfg.history_limit), .base_index = file_cfg.base_index, .extra_env = extra_env.items, .state_path = state_path, .io = init.io };
+        var srv = server_mod.Server{ .alloc = aa, .shell = shell, .version = version, .history_limit = @intCast(file_cfg.history_limit), .base_index = file_cfg.base_index, .extra_env = extra_env.items, .state_path = state_path, .state_interval_s = file_cfg.state_interval, .io = init.io };
         srv.runSocket(sock) catch |e| die(e);
         return;
     }
@@ -231,7 +231,7 @@ fn runAttachLoop(a: *App, name: []const u8, detach_others: bool, readonly: bool)
     var target: []const u8 = name;
     while (true) {
         var switch_to: ?[]u8 = null;
-        const code = try client.runAttach(a.init.io, a.alloc, a.sock_path, target, a.cfg, detach_others, readonly, &switch_to);
+        const code = try client.runAttach(a.init.io, a.alloc, a.sock_path, target, a.cfg, a.init.environ_map, detach_others, readonly, &switch_to);
         if (switch_to) |s| {
             if (target_owned) |old| a.alloc.free(old);
             target_owned = s;
@@ -566,6 +566,28 @@ fn runServerRestart(ctx: *cli.Context) !u8 {
         return 1;
     };
     return 0;
+}
+
+fn runServerRestore(ctx: *cli.Context) !u8 {
+    const a = getApp(ctx);
+    if (ctx.positionals.len > 0) {
+        std.debug.print("climux: unknown argument '{s}'\n", .{ctx.positionals[0]});
+        return 1;
+    }
+    client.ensureServer(a.alloc, a.sock_path) catch |e| {
+        std.debug.print("climux: restore failed: {s}\n", .{@errorName(e)});
+        return 1;
+    };
+    return try client.runCommand(a.alloc, a.sock_path, .restore_state, "");
+}
+
+fn runServerReload(ctx: *cli.Context) !u8 {
+    const a = getApp(ctx);
+    if (ctx.positionals.len > 0) {
+        std.debug.print("climux: unknown argument '{s}'\n", .{ctx.positionals[0]});
+        return 1;
+    }
+    return try client.runCommand(a.alloc, a.sock_path, .reload_config, "");
 }
 
 fn runSessionHas(ctx: *cli.Context) !u8 {
@@ -1083,6 +1105,8 @@ const attach_cmd = cli.Command{
 
 const server_kill = cli.Command{ .name = "kill", .about = "Stop server", .run = runServerKill };
 const server_restart = cli.Command{ .name = "restart", .about = "Restart server", .run = runServerRestart };
+const server_restore = cli.Command{ .name = "restore", .about = "Restore persisted sessions", .run = runServerRestore };
+const server_reload = cli.Command{ .name = "reload", .about = "Reload config in clients", .run = runServerReload };
 const server_path = cli.Command{ .name = "path", .about = "Print socket path", .run = runServerPath };
 const server_status = cli.Command{ .name = "status", .about = "Check if server is running", .run = runServerStatus };
 const server_info_cmd = cli.Command{ .name = "info", .about = "Show server version, pid and counts", .run = runServerInfo };
@@ -1216,7 +1240,7 @@ const server_cmd = cli.Command{
     .about = "Manage server",
     .run = runServer,
     .on_unknown_command = unknownServer,
-    .commands = &.{ &server_kill, &server_restart, &server_path, &server_status, &server_info_cmd },
+    .commands = &.{ &server_kill, &server_restart, &server_restore, &server_reload, &server_path, &server_status, &server_info_cmd },
 };
 
 const client_list_cmd = cli.Command{ .name = "list", .about = "List attached clients", .run = runClientList };

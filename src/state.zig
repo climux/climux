@@ -4,7 +4,8 @@ const std = @import("std");
 const vt = @import("vt.zig");
 
 pub const magic = "CLS1";
-pub const version: u8 = 5;
+pub const version: u8 = 6;
+pub const min_version: u8 = 5;
 
 const max_name: usize = 64;
 const max_dim: usize = 1000;
@@ -25,6 +26,8 @@ pub const Pane = struct {
     grid_cols: u16,
     grid_rows: u16,
     cwd: []const u8,
+    command: []const u8 = "",
+    scrollback_text: []const u8 = "",
     hist_cols: u16,
     hist_cells: []const Cell, // hist_len * hist_cols
 };
@@ -141,6 +144,8 @@ pub fn encode(alloc: std.mem.Allocator, snap: Snapshot) ![]u8 {
             try putU16(&out, alloc, pane_count);
             for (win.panes) |p| {
                 if (p.cwd.len > 4096) return error.NameTooLong;
+                if (p.command.len > 256) return error.NameTooLong;
+                if (p.scrollback_text.len > max_file) return error.TooLarge;
                 if (p.hist_cols > max_dim) return error.TooLarge;
                 if (p.hist_cells.len % @max(@as(usize, p.hist_cols), 1) != 0) return error.BadLayout;
                 const hist_len = if (p.hist_cols == 0) 0 else p.hist_cells.len / p.hist_cols;
@@ -151,6 +156,10 @@ pub fn encode(alloc: std.mem.Allocator, snap: Snapshot) ![]u8 {
                 try putU16(&out, alloc, p.grid_rows);
                 try putU16(&out, alloc, @intCast(p.cwd.len));
                 try putBytes(&out, alloc, p.cwd);
+                try putU16(&out, alloc, @intCast(p.command.len));
+                try putBytes(&out, alloc, p.command);
+                try putU32(&out, alloc, std.math.cast(u32, p.scrollback_text.len) orelse return error.TooLarge);
+                try putBytes(&out, alloc, p.scrollback_text);
                 try putU16(&out, alloc, p.hist_cols);
                 try putU16(&out, alloc, @intCast(hist_len));
                 for (p.hist_cells) |cell| {
@@ -199,7 +208,7 @@ pub fn decode(alloc: std.mem.Allocator, bytes: []const u8) ?Snapshot {
     const m = r.take(magic.len) orelse return null;
     if (!std.mem.eql(u8, m, magic)) return null;
     const ver = r.u8v() orelse return null;
-    if (ver != version) return null;
+    if (ver < min_version or ver > version) return null;
     const session_count = r.u16v() orelse return null;
     if (session_count > max_count) return null;
 
@@ -272,6 +281,21 @@ pub fn decode(alloc: std.mem.Allocator, bytes: []const u8) ?Snapshot {
                 if (grid_cols == 0 or grid_cols > max_dim or grid_rows == 0 or grid_rows > max_dim) return null;
                 if (cwd_len > 4096) return null;
                 const cwd_bytes = r.take(cwd_len) orelse return null;
+                var command: []u8 = &.{};
+                var scrollback_text: []u8 = &.{};
+                if (ver >= 6) {
+                    const cmd_len = r.u16v() orelse return null;
+                    if (cmd_len > 256) return null;
+                    const cmd_bytes = r.take(cmd_len) orelse return null;
+                    const sb_len = r.u32v() orelse return null;
+                    if (sb_len > max_file) return null;
+                    const sb_bytes = r.take(sb_len) orelse return null;
+                    command = alloc.dupe(u8, cmd_bytes) catch return null;
+                    scrollback_text = alloc.dupe(u8, sb_bytes) catch {
+                        alloc.free(command);
+                        return null;
+                    };
+                }
                 const hist_cols = r.u16v() orelse return null;
                 const hist_len = r.u16v() orelse return null;
                 if (hist_cols > max_dim) return null;
@@ -279,12 +303,18 @@ pub fn decode(alloc: std.mem.Allocator, bytes: []const u8) ?Snapshot {
                 const cell_count = @as(usize, hist_cols) * @as(usize, hist_len);
                 if (cell_count > max_file / @sizeOf(Cell)) return null;
 
-                const cwd = alloc.dupe(u8, cwd_bytes) catch return null;
+                const cwd = alloc.dupe(u8, cwd_bytes) catch {
+                    if (command.len > 0) alloc.free(command);
+                    if (scrollback_text.len > 0) alloc.free(scrollback_text);
+                    return null;
+                };
                 const cells: []Cell = if (cell_count == 0)
                     &[_]Cell{}
                 else
                     (alloc.alloc(Cell, cell_count) catch {
                         alloc.free(cwd);
+                        if (command.len > 0) alloc.free(command);
+                        if (scrollback_text.len > 0) alloc.free(scrollback_text);
                         return null;
                     });
                 var ok = true;
@@ -301,9 +331,11 @@ pub fn decode(alloc: std.mem.Allocator, bytes: []const u8) ?Snapshot {
                 if (!ok) {
                     if (cells.len > 0) alloc.free(cells);
                     alloc.free(cwd);
+                    if (command.len > 0) alloc.free(command);
+                    if (scrollback_text.len > 0) alloc.free(scrollback_text);
                     return null;
                 }
-                pane_slot.* = .{ .id = id, .grid_cols = grid_cols, .grid_rows = grid_rows, .cwd = cwd, .hist_cols = hist_cols, .hist_cells = cells };
+                pane_slot.* = .{ .id = id, .grid_cols = grid_cols, .grid_rows = grid_rows, .cwd = cwd, .command = command, .scrollback_text = scrollback_text, .hist_cols = hist_cols, .hist_cells = cells };
             }
         }
     }
@@ -314,6 +346,8 @@ pub fn decode(alloc: std.mem.Allocator, bytes: []const u8) ?Snapshot {
 
 fn freePane(alloc: std.mem.Allocator, p: Pane) void {
     if (p.cwd.len > 0) alloc.free(p.cwd);
+    if (p.command.len > 0) alloc.free(p.command);
+    if (p.scrollback_text.len > 0) alloc.free(p.scrollback_text);
     if (p.hist_cells.len > 0) alloc.free(p.hist_cells);
 }
 fn freeWindow(alloc: std.mem.Allocator, win: Window) void {

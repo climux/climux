@@ -23,8 +23,11 @@ fn nowMs() i64 {
 
 // Self-pipe: signal handlers write one byte; the poll loop drains it.
 var sig_pipe_w: std.posix.fd_t = -1;
+var sig_exit: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
+var sig_reload: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
 fn onSignal(sig: std.posix.SIG) callconv(.c) void {
-    _ = sig;
+    if (sig == std.posix.SIG.TERM or sig == std.posix.SIG.INT) sig_exit.store(true, .release);
+    if (sig == std.posix.SIG.USR1) sig_reload.store(true, .release);
     if (sig_pipe_w >= 0) {
         const b = [_]u8{1};
         _ = c.write(sig_pipe_w, &b, 1);
@@ -63,6 +66,7 @@ const Window = struct {
     monitor_bell: bool = true,
     last_output: i64 = 0,
     layout_preset: u8 = 0, // for cycle
+    layout_saved: [5]?[]u8 = [_]?[]u8{null} ** 5,
 };
 // Copy-mode state (server-owned). cursor/anchor use absolute line ids:
 // ids < hlen are history lines, ids in [hlen, hlen+g.rows-1] are live grid rows.
@@ -642,6 +646,8 @@ pub const Server = struct {
     snap_scratch: std.ArrayList(u8) = .empty, // reuse per snapshot payload
     state_path: []const u8 = "", // empty = disabled (tests/default)
     state_warned: bool = false, // one warning when the state file cannot be saved
+    state_interval_s: u16 = 60, // 0 disables periodic save
+    last_state_save: i64 = 0,
     sock_path: []const u8 = "",
     channels: std.ArrayList(Channel) = .empty, // wait-for
     io: std.Io = undefined,
@@ -1161,6 +1167,11 @@ pub const Server = struct {
         s.relayout(sess) catch {};
     }
 
+    fn freeWindowState(s: *Server, win: *Window) void {
+        for (&win.layout_saved) |*sl| { if (sl.*) |b| { s.alloc.free(b); sl.* = null; } }
+        if (win.name.len > 0) s.alloc.free(win.name);
+    }
+
     fn removeWindowWithPanesGone(s: *Server, sess: *Session, win: *Window) void {
         for (sess.windows.items, 0..) |w, i| {
             if (w == win) {
@@ -1173,7 +1184,7 @@ pub const Server = struct {
                 break;
             }
         }
-        if (win.name.len > 0) s.alloc.free(win.name);
+        s.freeWindowState(win);
         layout.freeTree(s.alloc, win.tree);
         s.alloc.destroy(win);
         if (sess.copy) |cp| {
@@ -1899,9 +1910,32 @@ pub const Server = struct {
                     else => .main_v,
                 };
                 win.zoomed = false;
-                const nt = layout.buildPreset(s.alloc, preset, ids.items) catch return;
+                if (win.layout_preset < win.layout_saved.len) {
+                    var buf = std.ArrayList(u8).empty;
+                    defer buf.deinit(s.alloc);
+                    layout.formatLayout(win.tree, &buf, s.alloc) catch {};
+                    if (buf.items.len > 0) {
+                        if (win.layout_saved[win.layout_preset]) |old| s.alloc.free(old);
+                        win.layout_saved[win.layout_preset] = s.alloc.dupe(u8, buf.items) catch null;
+                    }
+                }
+                const next_idx: usize = @intFromEnum(preset);
+                var nt: ?*layout.Node = null;
+                if (next_idx < win.layout_saved.len) {
+                    if (win.layout_saved[next_idx]) |saved| {
+                        if (layout.decode(saved, s.alloc)) |t| {
+                            var ids2 = std.ArrayList(u32).empty;
+                            defer ids2.deinit(s.alloc);
+                            layout.collectIds(t, &ids2, s.alloc) catch {};
+                            var same = ids2.items.len == ids.items.len;
+                            if (same) for (ids.items) |id| { var found = false; for (ids2.items) |j| { if (id == j) { found = true; break; } } if (!found) { same = false; break; } };
+                            if (same) nt = t else layout.freeTree(s.alloc, t);
+                        } else |_| {}
+                    }
+                }
+                if (nt == null) nt = layout.buildPreset(s.alloc, preset, ids.items) catch return;
                 layout.freeTree(s.alloc, win.tree);
-                win.tree = nt;
+                win.tree = nt.?;
                 win.layout_preset = @intFromEnum(preset);
                 s.relayout(sess) catch {};
             },
@@ -1910,32 +1944,43 @@ pub const Server = struct {
                 layout.mirror(win.tree, act == .mirror_h);
                 s.relayout(sess) catch {};
             },
-            .layout_prev => {
+            .layout_prev, .layout_next => {
                 var ids = std.ArrayList(u32).empty;
                 defer ids.deinit(s.alloc);
                 layout.collectIds(win.tree, &ids, s.alloc) catch return;
                 if (ids.items.len <= 1) return;
                 win.zoomed = false;
                 const presets = [_]layout.Preset{ .tiled, .even_h, .even_v, .main_h, .main_v };
-                const prev = (@as(usize, win.layout_preset) + presets.len - 1) % presets.len;
-                const nt = layout.buildPreset(s.alloc, presets[prev], ids.items) catch return;
+                if (win.layout_preset < win.layout_saved.len) {
+                    var buf = std.ArrayList(u8).empty;
+                    defer buf.deinit(s.alloc);
+                    layout.formatLayout(win.tree, &buf, s.alloc) catch {};
+                    if (buf.items.len > 0) {
+                        if (win.layout_saved[win.layout_preset]) |old| s.alloc.free(old);
+                        win.layout_saved[win.layout_preset] = s.alloc.dupe(u8, buf.items) catch null;
+                    }
+                }
+                const cur = @as(usize, win.layout_preset);
+                const next_idx = if (act == .layout_next) (cur + 1) % presets.len else (cur + presets.len - 1) % presets.len;
+                var nt: ?*layout.Node = null;
+                if (win.layout_saved[next_idx]) |saved| {
+                    if (layout.decode(saved, s.alloc)) |t| {
+                        var ids2 = std.ArrayList(u32).empty;
+                        defer ids2.deinit(s.alloc);
+                        layout.collectIds(t, &ids2, s.alloc) catch {};
+                        var same = ids2.items.len == ids.items.len;
+                        if (same) for (ids.items) |id| {
+                            var found = false;
+                            for (ids2.items) |j| { if (id == j) { found = true; break; } }
+                            if (!found) { same = false; break; }
+                        };
+                        if (same) nt = t else layout.freeTree(s.alloc, t);
+                    } else |_| {}
+                }
+                if (nt == null) nt = layout.buildPreset(s.alloc, presets[next_idx], ids.items) catch return;
                 layout.freeTree(s.alloc, win.tree);
-                win.tree = nt;
-                win.layout_preset = @intCast(prev);
-                s.relayout(sess) catch {};
-            },
-            .layout_next => {
-                var ids = std.ArrayList(u32).empty;
-                defer ids.deinit(s.alloc);
-                layout.collectIds(win.tree, &ids, s.alloc) catch return;
-                if (ids.items.len <= 1) return;
-                win.zoomed = false;
-                const presets = [_]layout.Preset{ .tiled, .even_h, .even_v, .main_h, .main_v };
-                const next = ( @as(usize, win.layout_preset) + 1 ) % presets.len;
-                const nt = layout.buildPreset(s.alloc, presets[next], ids.items) catch return;
-                layout.freeTree(s.alloc, win.tree);
-                win.tree = nt;
-                win.layout_preset = @intCast(next);
+                win.tree = nt.?;
+                win.layout_preset = @intCast(next_idx);
                 s.relayout(sess) catch {};
             },
             .swap_pane_up, .swap_pane_down => {
@@ -2981,6 +3026,16 @@ pub const Server = struct {
                         s.sendText(cl.fd, .result, "ok");
                         cl.close_after = true;
                     },
+                    .restore_state => {
+                        s.restoreState(); // skips names that already exist
+                        s.sendText(cl.fd, .result, "ok");
+                        cl.close_after = true;
+                    },
+                    .reload_config => {
+                        for (s.clients.items) |c2| s.sendFrame(c2.fd, .reload_config, "");
+                        s.sendText(cl.fd, .result, "ok");
+                        cl.close_after = true;
+                    },
                     .wait_for => {
                         var name = h.dir;
                         var op: enum { wait, lock, unlock } = .wait;
@@ -3478,6 +3533,27 @@ pub const Server = struct {
         return pane.comm_cache;
     }
 
+    fn paneScrollbackText(alloc: std.mem.Allocator, pane: *Pane, max_bytes: usize) []const u8 {
+        const hh = if (pane.grid.history) |*h| h else return &.{};
+        var out = std.ArrayList(u8).empty;
+        var li: usize = 0;
+        while (li < hh.len) : (li += 1) {
+            var line = std.ArrayList(u8).empty;
+            defer line.deinit(alloc);
+            var x: usize = 0;
+            while (x < hh.cols) : (x += 1) {
+                const cell = hh.cellAt(li, x);
+                if (cell.cp == 0) { line.append(alloc, ' ') catch break; }
+                else appendUtf8(&line, alloc, @intCast(cell.cp)) catch { line.append(alloc, '?') catch break; };
+            }
+            while (line.items.len > 0 and line.items[line.items.len - 1] == ' ') _ = line.pop();
+            if (out.items.len + line.items.len + 1 > max_bytes) break;
+            out.appendSlice(alloc, line.items) catch break;
+            out.append(alloc, '\n') catch break;
+        }
+        return out.toOwnedSlice(alloc) catch &.{};
+    }
+
     fn saveState(s: *Server) void {
         if (s.state_path.len == 0) return;
         if (s.sessions.items.len == 0) {
@@ -3518,11 +3594,14 @@ pub const Server = struct {
                         cells.clearRetainingCapacity();
                     }
                     const cwd = s.paneCwd(pane);
+                    const cmd = s.paneComm(pane);
                     pane_out.append(a, .{
                         .id = pane.id,
                         .grid_cols = @intCast(pane.grid.cols),
                         .grid_rows = @intCast(pane.grid.rows),
                         .cwd = cwd,
+                        .command = cmd,
+                        .scrollback_text = paneScrollbackText(a, pane, 256 * 1024),
                         .hist_cols = if (cells.items.len == 0) 0 else hist_cols,
                         .hist_cells = if (cells.items.len == 0) &.{} else cells.items,
                     }) catch {};
@@ -3569,6 +3648,9 @@ pub const Server = struct {
         // snap memory is owned by s.alloc (arena) - no need to free explicitly
         var max_id: u32 = 0;
         for (snap.sessions) |ss| {
+            var exists = false;
+            for (s.sessions.items) |ex| { if (std.mem.eql(u8, ex.name, ss.name)) { exists = true; break; } }
+            if (exists) continue;
             const sess = s.alloc.create(Session) catch continue;
             sess.* = .{
                 .name = s.alloc.dupe(u8, ss.name) catch continue,
@@ -3719,11 +3801,15 @@ pub const Server = struct {
         };
         std.posix.sigaction(std.posix.SIG.CHLD, &sa, null);
         std.posix.sigaction(std.posix.SIG.WINCH, &sa, null);
+        std.posix.sigaction(std.posix.SIG.TERM, &sa, null);
+        std.posix.sigaction(std.posix.SIG.INT, &sa, null);
+        std.posix.sigaction(std.posix.SIG.USR1, &sa, null);
 
         pty.unlinkPath(sock_path);
         const listener = pty.listenUnix(sock_path) catch |e| return e;
         pty.chmodSocket(sock_path);
         s.restoreState();
+        s.last_state_save = time(null);
 
         var pollfds = std.ArrayList(std.posix.pollfd).empty;
         defer pollfds.deinit(s.alloc);
@@ -3775,6 +3861,13 @@ pub const Server = struct {
                         var sb: [4096]u8 = undefined;
                         _ = pty.readFd(sig_pipe[0], &sb) catch {};
                         s.reap();
+                        if (sig_reload.swap(false, .acq_rel)) {
+                            for (s.clients.items) |cl| s.sendFrame(cl.fd, .reload_config, "");
+                        }
+                        if (sig_exit.load(.acquire)) {
+                            s.saveState();
+                            s.exit = true;
+                        }
                     },
                     1 => {
                         if (pty.acceptUnix(listener)) |fd| {
@@ -3904,6 +3997,13 @@ pub const Server = struct {
                     else => {},
                 }
                 if (s.exit) break;
+            }
+            if (s.state_interval_s > 0) {
+                const now = time(null);
+                if (now - s.last_state_save >= @as(i64, s.state_interval_s)) {
+                    s.saveState();
+                    s.last_state_save = now;
+                }
             }
             if (s.sessions.items.len == 0 and s.clients.items.len == 0 and s.served) break;
             if (s.exit) break;

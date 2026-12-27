@@ -615,7 +615,7 @@ pub fn buildMainV(alloc: std.mem.Allocator, ids: []const u32) error{OutOfMemory}
 
 pub const Preset = enum { tiled, even_h, even_v, main_h, main_v };
 pub fn presetFromName(name: []const u8) ?Preset {
-    if (std.mem.eql(u8, name, "tiled")) return .tiled;
+    if (std.mem.eql(u8, name, "tiled") or std.mem.eql(u8, name, "even-grid")) return .tiled;
     if (std.mem.eql(u8, name, "even-horizontal") or std.mem.eql(u8, name, "even-h")) return .even_h;
     if (std.mem.eql(u8, name, "even-vertical") or std.mem.eql(u8, name, "even-v")) return .even_v;
     if (std.mem.eql(u8, name, "main-horizontal") or std.mem.eql(u8, name, "main-h")) return .main_h;

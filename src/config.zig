@@ -31,6 +31,7 @@ pub const Config = struct {
     status_left: []const u8 = "", // empty = "[#S] " default
     status_right: []const u8 = "", // empty = show cwd
     status_interval: u16 = 15, // seconds; 0 disables periodic refresh
+    state_interval: u16 = 60, // seconds; 0 disables periodic state save
     binds: [256]?BindAction = [_]?BindAction{null} ** 256, // prefix table
     root_binds: [256]?BindAction = [_]?BindAction{null} ** 256, // root table (-n)
     copy_binds: [256]?BindAction = [_]?BindAction{null} ** 256, // copy-mode table
@@ -445,6 +446,8 @@ fn applyKv(cfg: *Config, key: []const u8, v: []const u8) void {
         cfg.status_right = v;
     } else if (std.mem.eql(u8, key, "status-interval")) {
         cfg.status_interval = std.fmt.parseInt(u16, v, 10) catch cfg.status_interval;
+    } else if (std.mem.eql(u8, key, "state-interval")) {
+        cfg.state_interval = std.fmt.parseInt(u16, v, 10) catch cfg.state_interval;
     }
 }
 
@@ -844,6 +847,7 @@ fn knownKey(key: []const u8) bool {
         std.mem.eql(u8, key, "status-left") or
         std.mem.eql(u8, key, "status-right") or
         std.mem.eql(u8, key, "status-interval") or
+        std.mem.eql(u8, key, "state-interval") or
         isBindKey(key) or
         isEnvKey(key);
 }
@@ -876,6 +880,10 @@ fn validValue(key: []const u8, v: []const u8) bool {
         const n = std.fmt.parseInt(u16, v, 10) catch return false;
         return n <= 3600;
     }
+    if (std.mem.eql(u8, key, "state-interval")) {
+        const n = std.fmt.parseInt(u16, v, 10) catch return false;
+        return n <= 3600;
+    }
     if (isBindKey(key)) return parseActionName(v) != null or isNoneAction(v);
     if (isEnvKey(key)) {
         for (v) |b| if (b == 0 or b == '\n' or b == '\r') return false;
@@ -885,7 +893,7 @@ fn validValue(key: []const u8, v: []const u8) bool {
 }
 
 fn unknownKey(key: []const u8) u8 {
-    std.debug.print("climux: config: unknown key '{s}' (known: prefix, shell, mouse, copy-on-select, visual-bell, history-limit, base-index, theme, border-style, pane-border-status, status-position, status-left, status-right, status-interval, bind_<key>, bindn_<key>, bindc_<key>, env_<NAME>)\n", .{key});
+    std.debug.print("climux: config: unknown key '{s}' (known: prefix, shell, mouse, copy-on-select, visual-bell, history-limit, base-index, theme, border-style, pane-border-status, status-position, status-left, status-right, status-interval, state-interval, bind_<key>, bindn_<key>, bindc_<key>, env_<NAME>)\n", .{key});
     return 1;
 }
 
@@ -902,6 +910,8 @@ fn invalidValue(key: []const u8, v: []const u8) void {
         std.debug.print("climux: config: invalid 'theme' value '{s}' (expected dark|light)\n", .{v});
     } else if (std.mem.eql(u8, key, "status-position")) {
         std.debug.print("climux: config: invalid 'status-position' value '{s}' (expected top|bottom)\n", .{v});
+    } else if (std.mem.eql(u8, key, "status-interval") or std.mem.eql(u8, key, "state-interval")) {
+        std.debug.print("climux: config: invalid '{s}' value '{s}' (expected 0-3600)\n", .{ key, v });
     } else if (std.mem.eql(u8, key, "status-left") or std.mem.eql(u8, key, "status-right")) {
         std.debug.print("climux: config: invalid '{s}' value (control characters are not allowed)\n", .{key});
     } else if (std.mem.startsWith(u8, key, "bind_") or std.mem.startsWith(u8, key, "bind-")) {
@@ -998,6 +1008,8 @@ fn showCfg(io: std.Io, out: std.Io.File, cfg: *const Config, key: ?[]const u8) !
             try out.writeStreamingAll(io, cfg.status_right);
         } else if (std.mem.eql(u8, k, "status-interval")) {
             try out.writeStreamingAll(io, std.fmt.bufPrint(&nbuf, "{d}", .{cfg.status_interval}) catch "15");
+        } else if (std.mem.eql(u8, k, "state-interval")) {
+            try out.writeStreamingAll(io, std.fmt.bufPrint(&nbuf, "{d}", .{cfg.state_interval}) catch "60");
         } else if (isBindKey(k)) {
             const table: Table = if (std.mem.startsWith(u8, k, "bindn")) .root else if (std.mem.startsWith(u8, k, "bindc")) .copy_mode else .prefix;
             const bt = bindTableConst(cfg, table);
@@ -1058,6 +1070,8 @@ fn showCfg(io: std.Io, out: std.Io.File, cfg: *const Config, key: ?[]const u8) !
         try out.writeStreamingAll(io, cfg.status_right);
         try out.writeStreamingAll(io, "\nstatus-interval=");
         try out.writeStreamingAll(io, std.fmt.bufPrint(&nbuf, "{d}", .{cfg.status_interval}) catch "15");
+        try out.writeStreamingAll(io, "\nstate-interval=");
+        try out.writeStreamingAll(io, std.fmt.bufPrint(&nbuf, "{d}", .{cfg.state_interval}) catch "60");
         for (cfg.env) |e| {
             try out.writeStreamingAll(io, "\nenv_");
             try out.writeStreamingAll(io, e.name);
@@ -1855,7 +1869,7 @@ test "runCommand: no path in env: set fails, get/list print defaults" {
     const shell = try captureRun(a, io, &env, &tmp, &.{ "get", "shell" });
     try std.testing.expectEqualStrings("/bin/bash\n", shell);
     const listed = try captureRun(a, io, &env, &tmp, &.{ "list" });
-    try std.testing.expectEqualStrings("prefix=C-a\nshell=/bin/bash\nmouse=on\ncopy-on-select=off\nvisual-bell=off\nhistory-limit=2000\nbase-index=1\ntheme=dark\nborder-style=single\npane-border-status=top\nstatus-position=bottom\nstatus-left=\nstatus-right=\nstatus-interval=15\n", listed);
+    try std.testing.expectEqualStrings("prefix=C-a\nshell=/bin/bash\nmouse=on\ncopy-on-select=off\nvisual-bell=off\nhistory-limit=2000\nbase-index=1\ntheme=dark\nborder-style=single\npane-border-status=top\nstatus-position=bottom\nstatus-left=\nstatus-right=\nstatus-interval=15\nstate-interval=60\n", listed);
 }
 
 test "bind-key command lines and key tables" {
