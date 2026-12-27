@@ -643,8 +643,26 @@ fn containsIgnoreCase(hay: []const u8, needle: []const u8) bool {
     return false;
 }
 
-fn drawPaneRows(out: *std.ArrayList(u8), alloc: std.mem.Allocator, p: PaneState, yoff: u16) !void {
+fn lowerAscii(cp: u21) u21 {
+    return if (cp >= 'A' and cp <= 'Z') cp + 32 else cp;
+}
+fn decodeSearchQ(query: []const u8, out: *[256]u21, case_sensitive: bool) usize {
+    var qlen: usize = 0;
+    var it: std.unicode.Utf8Iterator = .{ .bytes = query, .i = 0 };
+    while (it.nextCodepoint()) |cp| {
+        if (qlen >= out.len) break;
+        out[qlen] = if (case_sensitive) cp else lowerAscii(cp);
+        qlen += 1;
+    }
+    return qlen;
+}
+
+fn drawPaneRows(out: *std.ArrayList(u8), alloc: std.mem.Allocator, p: PaneState, yoff: u16, search_query: []const u8, search_case: bool) !void {
     if (p.w == 0 or p.h == 0) return;
+    var qbuf: [256]u21 = undefined;
+    const qlen = decodeSearchQ(search_query, &qbuf, search_case);
+    const q = qbuf[0..qlen];
+    var marks = [_]bool{false} ** 512;
     var last: ?vt.Cell = null;
     var last_link: u16 = 0;
     var cup: [32]u8 = undefined;
@@ -654,12 +672,38 @@ fn drawPaneRows(out: *std.ArrayList(u8), alloc: std.mem.Allocator, p: PaneState,
         last = null;
         if (last_link != 0) { try out.appendSlice(alloc, "\x1b]8;;\x07"); last_link = 0; }
         const gw: usize = @min(p.grid.cols, p.w);
+        const mlen: usize = @min(gw, marks.len);
+        if (q.len > 0) {
+            @memset(marks[0..mlen], false);
+            var col: usize = 0;
+            while (col + q.len <= gw) : (col += 1) {
+                var ok = true;
+                for (q, 0..) |qc, j| {
+                    const x = col + j;
+                    const cell = p.grid.cellAt(x, dy);
+                    if (cell.cp == 0 and x > 0 and vt.cpWidth(p.grid.cellAt(x - 1, dy).cp) == 2) { ok = false; break; }
+                    const raw: u21 = if (cell.cp == 0) ' ' else cell.cp;
+                    const cpv = if (search_case) raw else lowerAscii(raw);
+                    if (cpv != qc) { ok = false; break; }
+                }
+                if (ok) {
+                    for (q, 0..) |_, j| {
+                        const x = col + j;
+                        if (x < mlen) marks[x] = true;
+                        const w = vt.cpWidth(p.grid.cellAt(x, dy).cp);
+                        if (w == 2 and x + 1 < mlen) marks[x + 1] = true;
+                    }
+                    col += q.len;
+                }
+            }
+        }
         for (0..gw) |dx| {
             var cell = p.grid.cellAt(dx, dy);
             if (cell.cp == 0 and dx > 0) continue; // wide-char continuation: the lead already covers 2 columns
+            var in_sel = false;
             if (p.copy_view) |sv| {
                 if (dy >= sv.sel_row_start and dy <= sv.sel_row_end) {
-                    const in_sel = if (!sv.linear)
+                    in_sel = if (!sv.linear)
                         (dx >= sv.sel_col_start and dx <= sv.sel_col_end)
                     else if (sv.sel_row_start == sv.sel_row_end)
                         (dx >= sv.sel_col_start and dx <= sv.sel_col_end)
@@ -671,6 +715,9 @@ fn drawPaneRows(out: *std.ArrayList(u8), alloc: std.mem.Allocator, p: PaneState,
                         true;
                     if (in_sel) cell.attrs |= vt.attr_reverse;
                 }
+            }
+            if (!in_sel and q.len > 0 and dx < mlen and marks[dx]) {
+                cell.attrs |= vt.attr_underline | vt.attr_bold;
             }
             if (p.reverse_video) { // DECSCNM: swap colors (a cell's own reverse SGR then cancels out)
                 const f = cell.fg;
@@ -846,7 +893,7 @@ test "drawPaneRows: CUP origin, SGR dedupe, padding" {
 
     var out = std.ArrayList(u8).empty;
     defer out.deinit(a);
-    try drawPaneRows(&out, a, .{ .id = 1, .x = 2, .y = 1, .w = 6, .h = 2, .active = true, .grid = g }, 0);
+    try drawPaneRows(&out, a, .{ .id = 1, .x = 2, .y = 1, .w = 6, .h = 2, .active = true, .grid = g }, 0, "", false);
 
     // pane origin is absolute: row y+1, col x+1
     try std.testing.expect(std.mem.indexOf(u8, out.items, "\x1b[2;3H") != null);
@@ -1567,7 +1614,7 @@ test "drawPaneRows underlines hyperlink cells" {
     try g.feed("\x1b]8;;http://x\x07A", &resp);
     var out = std.ArrayList(u8).empty;
     defer out.deinit(a);
-    try drawPaneRows(&out, a, .{ .id = 1, .x = 0, .y = 0, .w = 3, .h = 1, .active = true, .grid = g }, 0);
+    try drawPaneRows(&out, a, .{ .id = 1, .x = 0, .y = 0, .w = 3, .h = 1, .active = true, .grid = g }, 0, "", false);
     try std.testing.expect(std.mem.indexOf(u8, out.items, "\x1b]8;;http://x\x07") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.items, ";4") != null); // underline SGR
 }
@@ -1581,8 +1628,26 @@ test "drawPaneRows applies DECSCNM by swapping colors" {
     try g.feed("\x1b[31;44mA", &resp);
     var out = std.ArrayList(u8).empty;
     defer out.deinit(a);
-    try drawPaneRows(&out, a, .{ .id = 1, .x = 0, .y = 0, .w = 1, .h = 1, .active = true, .grid = g, .reverse_video = true }, 0);
+    try drawPaneRows(&out, a, .{ .id = 1, .x = 0, .y = 0, .w = 1, .h = 1, .active = true, .grid = g, .reverse_video = true }, 0, "", false);
     try std.testing.expect(std.mem.indexOf(u8, out.items, "\x1b[0;34;41m") != null); // fg<->bg
+}
+
+test "drawPaneRows highlights search matches" {
+    const a = std.testing.allocator;
+    const g = try vt.Grid.init(a, 5, 1);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("hello", &resp);
+    var plain = std.ArrayList(u8).empty;
+    defer plain.deinit(a);
+    try drawPaneRows(&plain, a, .{ .id = 1, .x = 0, .y = 0, .w = 5, .h = 1, .active = true, .grid = g }, 0, "", false);
+    var hi = std.ArrayList(u8).empty;
+    defer hi.deinit(a);
+    try drawPaneRows(&hi, a, .{ .id = 1, .x = 0, .y = 0, .w = 5, .h = 1, .active = true, .grid = g }, 0, "ell", false);
+    try std.testing.expect(std.mem.indexOf(u8, hi.items, "h") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hi.items, "o") != null);
+    try std.testing.expect(!std.mem.eql(u8, plain.items, hi.items)); // match styling applied
 }
 
 test "fuzz: mouse, copy, menu and paste parsers do not panic" {
@@ -3350,7 +3415,8 @@ fn statusPad(avail: usize, label_len: usize, show: usize) usize {
         defer self.draw_buf = out;
         const yoff: u16 = if (self.status_top) 1 else 0;
         try out.appendSlice(self.alloc, "\x1b[?2026h\x1b[?25l\x1b[2J\x1b[H\x1b[0m"); // synchronized update: no flicker on the full repaint
-        for (self.panes.items) |p| try drawPaneRows(&out, self.alloc, p, yoff);
+        const sq: []const u8 = if (self.search_active) self.search_query.items else "";
+        for (self.panes.items) |p| try drawPaneRows(&out, self.alloc, p, yoff, sq, self.search_case);
         const outer_images = self.outer_images orelse blk: {
             const v = outerKittyImages();
             self.outer_images = v;
@@ -3964,7 +4030,8 @@ fn statusPad(avail: usize, label_len: usize, show: usize) usize {
             defer out.deinit(self.alloc);
             const yoff: u16 = if (self.status_top) 1 else 0;
             try out.appendSlice(self.alloc, "\x1b[?25l");
-            try drawPaneRows(&out, self.alloc, p, yoff);
+            const sq: []const u8 = if (self.search_active) self.search_query.items else "";
+            try drawPaneRows(&out, self.alloc, p, yoff, sq, self.search_case);
             const is_active = if (self.activePane()) |ap| ap.id == p.id else false;
             if (is_active) try cursorSeq(&out, self.alloc, p, yoff);
             try pty.writeAllRaw(1, out.items);
