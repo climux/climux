@@ -113,6 +113,10 @@ pub const Action = enum(u8) {
     copy_search_case_toggle = 97, // A: client-local, toggles case-sensitive search
     layout_prev = 98, // cycle layout presets backward
     paste_buffer_n = 99, // payload: [u8 n] paste buffer n (0 = newest)
+    copy_paragraph_prev = 100, // { jump to previous blank line
+    copy_paragraph_next = 101, // } jump to next blank line
+    copy_word_end_prev = 102, // ge
+    copy_big_word_end_prev = 103, // gE
 };
 
 pub const HelloMode = enum(u8) { attach = 0, command = 1 };

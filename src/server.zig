@@ -231,6 +231,14 @@ fn matchAt(g: *vt.Grid, abs_line: usize, col: usize, q: []const u21, case_sensit
     return matchCells(absLine(g, abs_line), col, q, case_sensitive);
 }
 
+fn lineIsBlank(g: *vt.Grid, abs_line: usize) bool {
+    const cells = absLine(g, abs_line);
+    for (cells) |cell| {
+        if (cell.cp != 0 and cell.cp != ' ') return false;
+    }
+    return true;
+}
+
 fn decodeQuery(query: []const u8, out: *[256]u21, case_sensitive: bool) usize {
     var qlen: usize = 0;
     var it: std.unicode.Utf8Iterator = .{ .bytes = query, .i = 0 };
@@ -1522,7 +1530,7 @@ pub const Server = struct {
                     s.sendSnapshot(sess) catch {};
                 }
             },
-            .copy_line_start, .copy_line_first_nonblank, .copy_line_end, .copy_word_next, .copy_word_prev, .copy_word_end, .copy_big_word_next, .copy_big_word_prev, .copy_big_word_end, .copy_top, .copy_middle, .copy_bottom => {
+            .copy_line_start, .copy_line_first_nonblank, .copy_line_end, .copy_word_next, .copy_word_prev, .copy_word_end, .copy_big_word_next, .copy_big_word_prev, .copy_big_word_end, .copy_top, .copy_middle, .copy_bottom, .copy_paragraph_prev, .copy_paragraph_next, .copy_word_end_prev, .copy_big_word_end_prev => {
                 const cp = if (sess.copy) |*cp| cp else return;
                 const pane = s.findPane(cp.pane) orelse { sess.copy = null; return; };
                 const g = pane.grid;
@@ -1595,6 +1603,38 @@ pub const Server = struct {
                     .copy_top => { cp.cursor.line = top_id; cp.cursor.col = @min(cp.want_col, if (g.cols > 0) g.cols - 1 else 0); },
                     .copy_middle => { cp.cursor.line = top_id + g.rows / 2; cp.cursor.col = @min(cp.want_col, if (g.cols > 0) g.cols - 1 else 0); },
                     .copy_bottom => { cp.cursor.line = top_id + g.rows - 1; cp.cursor.col = @min(cp.want_col, if (g.cols > 0) g.cols - 1 else 0); },
+                    .copy_paragraph_prev, .copy_paragraph_next => {
+                        const total = totalLines(g);
+                        var line = cp.cursor.line;
+                        if (act == .copy_paragraph_prev) {
+                            if (line > 0) line -= 1;
+                            while (line > 0) : (line -= 1) { if (lineIsBlank(g, line)) break; }
+                        } else {
+                            if (line + 1 < total) line += 1;
+                            while (line + 1 < total) : (line += 1) { if (lineIsBlank(g, line)) break; }
+                        }
+                        cp.cursor.line = line;
+                        cp.cursor.col = 0;
+                        if (cp.cursor.line < top_id) cp.offset = @min(cp.offset + (top_id - cp.cursor.line), hlen)
+                        else if (cp.cursor.line > top_id + g.rows - 1) cp.offset -|= cp.cursor.line - (top_id + g.rows - 1);
+                    },
+                    .copy_word_end_prev, .copy_big_word_end_prev => {
+                        const big = act == .copy_big_word_end_prev;
+                        const isW = if (big) &isBigWordCell else &isWordCell;
+                        var line = cp.cursor.line;
+                        var col = cp.cursor.col;
+                        var steps: usize = 0;
+                        var saw_word = false;
+                        while (steps < 100000) : (steps += 1) {
+                            if (col == 0) { if (line == 0) break; line -= 1; col = if (g.cols > 0) g.cols - 1 else 0; } else col -= 1;
+                            const cell = absCell(g, line, col);
+                            if (isW(cell)) { saw_word = true; cp.cursor.line = line; cp.cursor.col = col; }
+                            else if (saw_word) break;
+                            if (line == 0 and col == 0) break;
+                        }
+                        if (cp.cursor.line < top_id) cp.offset = @min(cp.offset + (top_id - cp.cursor.line), hlen)
+                        else if (cp.cursor.line > top_id + g.rows - 1) cp.offset -|= cp.cursor.line - (top_id + g.rows - 1);
+                    },
                     else => {},
                 }
                 if (act != .copy_top and act != .copy_middle and act != .copy_bottom) cp.want_col = cp.cursor.col;

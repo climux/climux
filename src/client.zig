@@ -1198,7 +1198,7 @@ test "statusPad saturates when the mode label does not fit" {
 /// at the end of each stdin read (a sequence split across reads is misread as
 /// exit; terminals normally deliver it whole).
 const CopyInput = struct {
-    state: enum { normal, esc, csi, ss3 } = .normal,
+    state: enum { normal, esc, csi, ss3, g } = .normal,
     param: u32 = 0,
     count: u32 = 0, // vi count prefix (5j); consumed by takeCount
 
@@ -1223,7 +1223,7 @@ const CopyInput = struct {
                 'f', ' ', 0x06 => return .copy_page_down, // f / Space / Ctrl-F
                 0x15 => return .copy_half_page_up, // Ctrl-U
                 0x04 => return .copy_half_page_down, // Ctrl-D
-                'g' => return .copy_home,
+                'g' => { self.state = .g; return null; },
                 'G' => return .copy_end,
                 'h', 0x7f, 0x08 => return .copy_left, // h / Backspace
                 'l' => return .copy_right,
@@ -1232,6 +1232,8 @@ const CopyInput = struct {
                 'r' => return .copy_toggle_rect,
                 'o' => return .copy_other_end,
                 0x16 => return .copy_toggle_rect, // Ctrl-V
+                '{' => return .copy_paragraph_prev,
+                '}' => return .copy_paragraph_next,
                 '%' => return .copy_match_bracket,
                 '*' => return .copy_search_word,
                 '#' => return .copy_search_word_back,
@@ -1270,6 +1272,15 @@ const CopyInput = struct {
                     else => return .copy_cancel,
                 }
                 return null;
+            },
+            .g => {
+                self.state = .normal;
+                return switch (b) {
+                    'g' => .copy_home,
+                    'e' => .copy_word_end_prev,
+                    'E' => .copy_big_word_end_prev,
+                    else => null,
+                };
             },
             .csi => {
                 if (b >= 0x40 and b <= 0x7e) {
@@ -1365,7 +1376,12 @@ test "CopyInput maps copy-mode keys and escape forms" {
     try std.testing.expectEqual(protocol.Action.copy_page_down, copyAction("\x06").?);
     try std.testing.expectEqual(protocol.Action.copy_half_page_up, copyAction("\x15").?);
     try std.testing.expectEqual(protocol.Action.copy_half_page_down, copyAction("\x04").?);
-    try std.testing.expectEqual(protocol.Action.copy_home, copyAction("g").?);
+    try std.testing.expectEqual(protocol.Action.copy_home, copyAction("gg").?);
+    try std.testing.expect(copyAction("g") == null); // prefix
+    try std.testing.expectEqual(protocol.Action.copy_word_end_prev, copyAction("ge").?);
+    try std.testing.expectEqual(protocol.Action.copy_big_word_end_prev, copyAction("gE").?);
+    try std.testing.expectEqual(protocol.Action.copy_paragraph_prev, copyAction("{").?);
+    try std.testing.expectEqual(protocol.Action.copy_paragraph_next, copyAction("}").?);
     try std.testing.expectEqual(protocol.Action.copy_end, copyAction("G").?);
     try std.testing.expectEqual(protocol.Action.copy_left, copyAction("h").?);
     try std.testing.expectEqual(protocol.Action.copy_left, copyAction("\x7f").?);
