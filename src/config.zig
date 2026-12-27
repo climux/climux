@@ -26,6 +26,7 @@ pub const Config = struct {
     theme: []const u8 = "dark",
     border_style: u8 = 1,
     pane_border_status: u8 = 1, // 0 off, 1 top, 2 bottom
+    clipboard_policy: u8 = 1, // 0 deny, 1 write-only, 2 allow (read queries)
     status_position: u8 = 0, // 0 bottom, 1 top
     status_left: []const u8 = "", // empty = "[#S] " default
     status_right: []const u8 = "", // empty = show cwd

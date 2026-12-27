@@ -185,6 +185,8 @@ pub fn rgbB(c: u32) u8 { return @intCast(c & 0xff); }
 pub const history_cap: usize = 2000; // default scrollback lines
 pub const history_max: usize = 100000; // upper bound for the configurable limit
 
+pub const PromptMark = struct { line: u64 = 0, kind: u8 = 0, exit_code: i16 = 0 }; // kind: 1=A 2=B 3=C 4=D
+
 /// Mouse tracking bits (`Grid.mouse_mode`): what the pane app enabled via
 /// DECSET/DECRST private modes.
 pub const mouse_x10: u8 = 1 << 0; // 9: press only, X10 encoding
@@ -579,6 +581,9 @@ pub const Grid = struct {
     sgr_stack: [16]SgrState = [_]SgrState{.{ .fg = default_color, .bg = default_color, .ul = default_color, .attrs = 0 }} ** 16,
     sgr_stack_len: u8 = 0,
     clipboard: ?[]u8 = null, // OSC 52 set (decoded), drained by server
+    clipboard_read: bool = false, // allow OSC 52 read queries (?); default write-only
+    prompt_marks: [64]PromptMark = [_]PromptMark{.{}} ** 64,
+    prompt_mark_len: u8 = 0,
     history: ?History = null, // enabled only for server-side panes
     history_limit: usize = history_cap, // scrollback lines, from the history-limit config key
     links: std.ArrayList([]u8) = .empty, // 1-based ids stored in Cell.link (0 = none)
@@ -1216,6 +1221,7 @@ pub const Grid = struct {
         g.alt = false;
         g.pending_wrap = false;
         g.scroll_top = 0; g.scroll_bottom = g.rows - 1;
+        g.kitty_kbd_flags = 0; g.kitty_kbd_stack_len = 0; // alt-screen app owns its keyboard mode
         g.repairWide(); // saved_main may have been truncated by a resize while on the alt screen
         if (restore_cursor) { // ?1049 restores cursor + rendition + charsets
             g.cx = @min(g.cols - 1, g.alt_cx); g.cy = @min(g.rows - 1, g.alt_cy);
@@ -1252,6 +1258,7 @@ pub const Grid = struct {
         g.bracketed_paste = false; g.focus_events = false; g.sync_update = false;
         g.irm = false; g.lnm = false;
         g.mouse_mode = 0;
+        g.kitty_kbd_flags = 0; g.kitty_kbd_stack_len = 0;
         g.cursor_style = 0; g.cursor_blink = true;
         g.saved_cx = 0; g.saved_cy = 0;
         g.saved_fg = default_color; g.saved_bg = default_color; g.saved_ul = default_color; g.saved_ul_style = 0; g.saved_attrs = 0;
@@ -1971,16 +1978,18 @@ pub const Grid = struct {
             const payload = rest[sep + 1 ..];
             if (payload.len == 0) return;
             if (std.mem.eql(u8, payload, "?")) {
-                // clipboard query passthrough richness: answer from stored clipboard if known.
-                if (g.clipboard) |clip| {
-                    const enc = std.base64.standard.Encoder;
-                    var out = std.ArrayList(u8).empty;
-                    defer out.deinit(alloc);
-                    out.appendSlice(alloc, "\x1b]52;c;") catch return;
-                    const b64 = out.addManyAsSlice(alloc, enc.calcSize(clip.len)) catch return;
-                    _ = enc.encode(b64, clip);
-                    out.append(alloc, 0x07) catch return;
-                    resp.appendSlice(alloc, out.items) catch {};
+                // clipboard query: gated by policy (default write-only denies reads)
+                if (g.clipboard_read) {
+                    if (g.clipboard) |clip| {
+                        const enc = std.base64.standard.Encoder;
+                        var out = std.ArrayList(u8).empty;
+                        defer out.deinit(alloc);
+                        out.appendSlice(alloc, "\x1b]52;c;") catch return;
+                        const b64 = out.addManyAsSlice(alloc, enc.calcSize(clip.len)) catch return;
+                        _ = enc.encode(b64, clip);
+                        out.append(alloc, 0x07) catch return;
+                        resp.appendSlice(alloc, out.items) catch {};
+                    }
                 }
                 return;
             }
@@ -1989,6 +1998,28 @@ pub const Grid = struct {
             std.base64.standard.Decoder.decode(buf, payload) catch { g.alloc.free(buf); return; };
             if (g.clipboard) |old| g.alloc.free(old);
             g.clipboard = buf;
+            return;
+        }
+        // OSC 133 semantic prompt markers: A/B/C/D[;exit_code]
+        if (p.len >= 5 and std.mem.startsWith(u8, p, "133;")) {
+            const m = p[4..];
+            if (m.len >= 1) {
+                const kind: u8 = switch (m[0]) { 'A' => 1, 'B' => 2, 'C' => 3, 'D' => 4, else => 0 };
+                if (kind != 0) {
+                    var ec: i16 = 0;
+                    if (kind == 4) {
+                        if (std.mem.indexOfScalar(u8, m, ';')) |ix| ec = std.fmt.parseInt(i16, m[ix + 1 ..], 10) catch 0;
+                    }
+                    const line: u64 = (if (g.history) |h| h.total else 0) + g.cy;
+                    if (g.prompt_mark_len < g.prompt_marks.len) {
+                        g.prompt_marks[g.prompt_mark_len] = .{ .line = line, .kind = kind, .exit_code = ec };
+                        g.prompt_mark_len += 1;
+                    } else {
+                        std.mem.copyForwards(PromptMark, g.prompt_marks[0 .. g.prompt_marks.len - 1], g.prompt_marks[1..]);
+                        g.prompt_marks[g.prompt_marks.len - 1] = .{ .line = line, .kind = kind, .exit_code = ec };
+                    }
+                }
+            }
             return;
         }
     }
@@ -4259,6 +4290,12 @@ test "OSC 52 clipboard query returns stored base64" {
     var resp = std.ArrayList(u8).empty;
     defer resp.deinit(a);
     try g.feed("\x1b]52;c;aGk=\x07", &resp);
+    // default write-only: query denied
+    resp.clearRetainingCapacity();
+    try g.feed("\x1b]52;c;?\x07", &resp);
+    try std.testing.expect(std.mem.indexOf(u8, resp.items, "\x1b]52;c;") == null);
+    // allow reads
+    g.clipboard_read = true;
     resp.clearRetainingCapacity();
     try g.feed("\x1b]52;c;?\x07", &resp);
     try std.testing.expect(std.mem.indexOf(u8, resp.items, "\x1b]52;c;aGk=\x07") != null);

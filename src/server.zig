@@ -15,6 +15,12 @@ const Tag = protocol.Tag;
 
 extern "c" fn time(t: ?*i64) i64;
 
+fn nowMs() i64 {
+    var ts: std.c.timespec = undefined;
+    if (std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts) != 0) return 0;
+    return @as(i64, @intCast(ts.sec)) * 1000 + @divTrunc(@as(i64, @intCast(ts.nsec)), 1_000_000);
+}
+
 // Self-pipe: signal handlers write one byte; the poll loop drains it.
 var sig_pipe_w: std.posix.fd_t = -1;
 fn onSignal(sig: std.posix.SIG) callconv(.c) void {
@@ -40,6 +46,7 @@ const Pane = struct {
     cwd_cache_ts: i64 = 0,
     comm_cache: []u8 = &.{},
     comm_cache_ts: i64 = 0,
+    sync_started_ms: i64 = 0,
 };
 const Window = struct {
     tree: *layout.Node,
@@ -1639,6 +1646,66 @@ pub const Server = struct {
                 }
                 if (act != .copy_top and act != .copy_middle and act != .copy_bottom) cp.want_col = cp.cursor.col;
                 s.sendSnapshot(sess) catch {};
+            },
+            .jump_prev_prompt, .jump_next_prompt => {
+                if (sess.copy == null) {
+                    if (s.activePane(sess)) |p| {
+                        const c0 = initialCopyCursor(p.grid);
+                        sess.copy = .{ .pane = p.id, .offset = 0, .cursor = c0, .want_col = c0.col, .anchor = null, .drop_seen = histDrops(p.grid) };
+                    }
+                }
+                const cp = if (sess.copy) |*cp| cp else return;
+                const pane = s.findPane(cp.pane) orelse { sess.copy = null; return; };
+                const g = pane.grid;
+                const hlen: usize = if (g.history) |h| h.len else 0;
+                const cur: u64 = @intCast(cp.cursor.line);
+                var best: ?u64 = null;
+                for (g.prompt_marks[0..g.prompt_mark_len]) |m| {
+                    if (m.kind != 1 and m.kind != 2) continue;
+                    if (act == .jump_prev_prompt) {
+                        if (m.line < cur) { if (best == null or m.line > best.?) best = m.line; }
+                    } else {
+                        if (m.line > cur) { if (best == null or m.line < best.?) best = m.line; }
+                    }
+                }
+                if (best) |line| {
+                    cp.cursor.line = @intCast(@min(line, @as(u64, @intCast(totalLines(g) -| 1))));
+                    cp.cursor.col = 0;
+                    cp.want_col = 0;
+                    cp.anchor = null;
+                    const top_id = hlen - @min(cp.offset, hlen);
+                    if (cp.cursor.line < top_id) cp.offset = @min(cp.offset + (top_id - cp.cursor.line), hlen)
+                    else if (cp.cursor.line > top_id + g.rows - 1) cp.offset -|= cp.cursor.line - (top_id + g.rows - 1);
+                    s.sendSnapshot(sess) catch {};
+                }
+            },
+            .copy_last_output => {
+                const pane = s.activePane(sess) orelse return;
+                const g = pane.grid;
+                var d_line: ?u64 = null;
+                var c_line: ?u64 = null;
+                var i: usize = g.prompt_mark_len;
+                while (i > 0) { i -= 1; const m = g.prompt_marks[i]; if (d_line == null and m.kind == 4) { d_line = m.line; continue; } if (d_line != null and m.kind == 3) { c_line = m.line; break; } }
+                if (d_line != null and c_line != null) {
+                    const start: usize = @intCast(@min(c_line.? + 1, @as(u64, @intCast(totalLines(g)))));
+                    const end: usize = @intCast(@min(d_line.?, @as(u64, @intCast(totalLines(g)))));
+                    if (start < end) {
+                        var out = std.ArrayList(u8).empty;
+                        defer out.deinit(s.alloc);
+                        var li: usize = start;
+                        while (li < end) : (li += 1) {
+                            var x: usize = 0;
+                            while (x < g.cols) : (x += 1) {
+                                const cell = absCell(g, li, x);
+                                if (cell.cp == 0) { out.append(s.alloc, ' ') catch {}; } else appendUtf8(&out, s.alloc, cell.cp) catch {};
+                            }
+                            while (out.items.len > 0 and out.items[out.items.len - 1] == ' ') _ = out.pop();
+                            out.append(s.alloc, '\n') catch {};
+                        }
+                        pushBuffer(sess, s.alloc, out.items);
+                        for (s.clients.items) |cl| if (attachedTo(cl, sess)) s.sendFrame(cl.fd, .clipboard, out.items);
+                    }
+                }
             },
             .copy_search_next, .copy_search_prev => {
                 const q = sess.last_search orelse return;
@@ -3811,8 +3878,15 @@ pub const Server = struct {
                         // Synchronized update (?2026): suppress incremental pane_output while
                         // active; send a snapshot when sync ends (or toggled within chunk) so clients catch up atomically.
                         if (p.grid.sync_update) {
-                            // buffered; client will be refreshed on sync end
+                            if (!sync_before) p.sync_started_ms = nowMs();
+                            if (nowMs() - p.sync_started_ms > 100) {
+                                p.grid.sync_update = false;
+                                p.sync_started_ms = 0;
+                                s.sendSnapshot(sess) catch {};
+                            }
+                            // else buffered; timeout flush handled on poll tick too
                         } else if (sync_before or p.grid.sync_seen) {
+                            p.sync_started_ms = 0;
                             p.grid.sync_seen = false;
                             s.sendSnapshot(sess) catch {};
                         } else {

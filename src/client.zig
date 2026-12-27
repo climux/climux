@@ -2462,6 +2462,8 @@ const MenuItem = struct {
     label: []const u8,
     action: ?protocol.Action = null,
     detach: bool = false,
+    session: []const u8 = "", // chooser: target session
+    window_index: ?u16 = null, // chooser: target window
 };
 
 const Menu = struct {
@@ -2932,6 +2934,8 @@ const Client = struct {
 
     /// Rebuild the visible items from the labels using the filter query.
     fn filterSessionMenu(self: *Client) void {
+        // tree/session chooser builds menu_owned_items directly; don't rebuild (would drop payloads)
+        if (self.menu_kind == .sessions and self.menu_owned_items.items.len > 0) return;
         self.menu_owned_items.clearRetainingCapacity();
         const q = self.menu_filter.items;
         for (self.menu_owned_labels.items) |name| {
@@ -2969,31 +2973,41 @@ const Client = struct {
         var it = std.mem.splitScalar(u8, raw, '\n');
         while (it.next()) |line| {
             if (line.len == 0) continue;
-            // format: "name: N windows"
+            // format: "name: N windows (attached)"
             const colon = std.mem.indexOf(u8, line, ":") orelse line.len;
             const name = line[0..colon];
             if (name.len == 0) continue;
             const attached = std.mem.indexOf(u8, line, "(attached") != null;
-            const dup = if (attached)
-                try std.fmt.allocPrint(self.alloc, "{s}\t(attached)", .{name})
-            else
-                try self.alloc.dupe(u8, name);
-            errdefer self.alloc.free(dup);
-            try self.menu_owned_labels.append(self.alloc, dup);
-        }
-        if (self.menu_owned_labels.items.len == 0) return;
-        self.menu = .{ .items = &.{}, .selected = 0, .x = anchor_x, .y = anchor_y };
-        self.menu_filter.clearRetainingCapacity();
-        self.filterSessionMenu();
-        // select current session if present
-        for (self.menu.?.items, 0..) |mi, i| {
-            if (std.mem.eql(u8, mi.label[0 .. std.mem.indexOfScalar(u8, mi.label, '\t') orelse mi.label.len], self.name)) {
-                self.menu.?.selected = i;
-                break;
+            const sname = try self.alloc.dupe(u8, name);
+            errdefer self.alloc.free(sname);
+            try self.menu_owned_labels.append(self.alloc, sname);
+            const sdup = try std.fmt.allocPrint(self.alloc, "{s}\t{s}", .{ sname, if (attached) "(attached)" else "" });
+            errdefer self.alloc.free(sdup);
+            try self.menu_owned_labels.append(self.alloc, sdup);
+            try self.menu_owned_items.append(self.alloc, .{ .label = sdup, .session = sname });
+
+            const wraw = queryCommand(self.alloc, sock_path, .list_windows, sname) catch continue;
+            defer self.alloc.free(wraw);
+            var wit = std.mem.splitScalar(u8, wraw, '\n');
+            while (wit.next()) |wline| {
+                if (wline.len == 0) continue;
+                const wcolon = std.mem.indexOfScalar(u8, wline, ':') orelse continue;
+                const widx = std.fmt.parseInt(u16, wline[0..wcolon], 10) catch continue;
+                const wdup = try std.fmt.allocPrint(self.alloc, "  {s}", .{wline});
+                errdefer self.alloc.free(wdup);
+                try self.menu_owned_labels.append(self.alloc, wdup);
+                try self.menu_owned_items.append(self.alloc, .{ .label = wdup, .session = sname, .window_index = widx });
             }
         }
+        if (self.menu_owned_items.items.len == 0) return;
+        self.menu = .{ .items = self.menu_owned_items.items, .selected = 0, .x = anchor_x, .y = anchor_y };
+        self.menu_filter.clearRetainingCapacity();
         self.menu_input = .{};
         self.menu_kind = .sessions;
+        // select current session row
+        for (self.menu.?.items, 0..) |mi, i| {
+            if (mi.window_index == null and std.mem.eql(u8, mi.session, self.name)) { self.menu.?.selected = i; break; }
+        }
     }
 
     /// Window chooser: one filtered row per window, Enter selects.
@@ -4047,11 +4061,12 @@ fn statusPad(avail: usize, label_len: usize, show: usize) usize {
             var out = std.ArrayList(u8).empty;
             defer out.deinit(self.alloc);
             const yoff: u16 = if (self.status_top) 1 else 0;
-            try out.appendSlice(self.alloc, "\x1b[?25l");
+            try out.appendSlice(self.alloc, "\x1b[?2026h\x1b[?25l");
             const sq: []const u8 = if (self.search_active) self.search_query.items else "";
             try drawPaneRows(&out, self.alloc, p, yoff, sq, self.search_case);
             const is_active = if (self.activePane()) |ap| ap.id == p.id else false;
             if (is_active) try cursorSeq(&out, self.alloc, p, yoff);
+            try out.appendSlice(self.alloc, "\x1b[?2026l");
             try pty.writeAllRaw(1, out.items);
             return;
         }
@@ -4417,20 +4432,33 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                             if (cl.menuItemAt(m.ev.x, m.ev.y)) |idx| {
                                 if (cl.menu) |*menu| menu.selected = idx;
                                 if (cl.menu_kind == .sessions) {
+                                    var want_switch: ?[]const u8 = null;
+                                    var want_win: ?u16 = null;
                                     if (cl.menu) |menu| {
                                         if (idx < menu.items.len) {
-                                            const full = menu.items[idx].label;
-                                            const target = full[0 .. std.mem.indexOfScalar(u8, full, '\t') orelse full.len];
-                                            if (!std.mem.eql(u8, target, cl.name)) {
-                                                switch_to.* = try alloc.dupe(u8, target);
+                                            const it = menu.items[idx];
+                                            if (it.session.len > 0) {
+                                                if (!std.mem.eql(u8, it.session, cl.name)) want_switch = try alloc.dupe(u8, it.session)
+                                                else if (it.window_index) |wi| want_win = wi;
+                                            } else {
+                                                const full = it.label;
+                                                const target = full[0 .. std.mem.indexOfScalar(u8, full, '\t') orelse full.len];
+                                                if (!std.mem.eql(u8, target, cl.name)) want_switch = try alloc.dupe(u8, target);
                                             }
                                         }
                                     }
                                     cl.clearMenu();
-                                    if (switch_to.* != null) {
+                                    if (want_switch) |t| {
+                                        switch_to.* = t;
                                         sendFrame(alloc, fd, .detach, "") catch {};
                                         exit_msg = "";
                                         break :outer;
+                                    }
+                                    if (want_win) |wi| {
+                                        var p: [3]u8 = undefined;
+                                        p[0] = @intFromEnum(protocol.Action.select_window);
+                                        std.mem.writeInt(u16, p[1..3], wi, .little);
+                                        sendFrame(alloc, fd, .action, &p) catch {};
                                     }
                                     cl.drawAll() catch {};
                                 } else if (cl.menu_kind == .windows) {
@@ -4662,22 +4690,27 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                 }
             }
             // Undo the outer terminal's kitty CSI-u encoding before the
-            // byte-based prefix/copy/prompt machines see the keys.
+            // byte-based prefix/copy/prompt machines see the keys. When the pane
+            // requested kitty keyboard, keep raw CSI-u so Ctrl+I/Tab etc stay distinct.
             var keybuf: []const u8 = keptbuf[0..kept];
             var ktmp = std.ArrayList(u8).empty; // holds kitty_carry + this read when decoding
             defer ktmp.deinit(alloc);
             if (outer_kitty) {
-                var kb: []u8 = keptbuf[0..kept];
-                if (cl.kitty_carry.items.len > 0) {
-                    ktmp.appendSlice(alloc, cl.kitty_carry.items) catch {};
-                    ktmp.appendSlice(alloc, kb) catch {};
-                    cl.kitty_carry.clearRetainingCapacity();
-                    kb = ktmp.items;
+                const pane_kitty = if (cl.activePane()) |ap| ap.kitty_flags != 0 else false;
+                const local_mode = cl.copy_mode or cl.search_mode or cl.command_mode or cl.rename_mode or cl.pane_pick_mode or cl.hist_search or cl.menu != null or cl.prefix;
+                if (!(pane_kitty and !local_mode)) {
+                    var kb: []u8 = keptbuf[0..kept];
+                    if (cl.kitty_carry.items.len > 0) {
+                        ktmp.appendSlice(alloc, cl.kitty_carry.items) catch {};
+                        ktmp.appendSlice(alloc, kb) catch {};
+                        cl.kitty_carry.clearRetainingCapacity();
+                        kb = ktmp.items;
+                    }
+                    const dec = decodeOuterKeys(kb);
+                    kept = dec.n;
+                    if (dec.tail > 0) cl.kitty_carry.appendSlice(alloc, kb[dec.n..][0..dec.tail]) catch {};
+                    keybuf = kb[0..kept];
                 }
-                const dec = decodeOuterKeys(kb);
-                kept = dec.n;
-                if (dec.tail > 0) cl.kitty_carry.appendSlice(alloc, kb[dec.n..][0..dec.tail]) catch {};
-                keybuf = kb[0..kept];
             }
             var fwd = std.ArrayList(u8).empty;
             defer fwd.deinit(alloc);
@@ -5297,19 +5330,32 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                                 if (cl.menu) |*menu| {
                                     const idx = menu.selected;
                                     if (cl.menu_kind == .sessions) {
+                                        var want_switch: ?[]const u8 = null;
+                                        var want_win: ?u16 = null;
                                         if (idx < menu.items.len) {
-                                            const label = menu.items[idx].label;
-                                            const target = if (std.mem.indexOfScalar(u8, label, '\t')) |ix| label[0..ix] else label;
-                                            if (!std.mem.eql(u8, target, cl.name)) {
-                                                switch_to.* = try alloc.dupe(u8, target);
+                                            const it = menu.items[idx];
+                                            if (it.session.len > 0) {
+                                                if (!std.mem.eql(u8, it.session, cl.name)) want_switch = try alloc.dupe(u8, it.session)
+                                                else if (it.window_index) |wi| want_win = wi;
+                                            } else {
+                                                const label = it.label;
+                                                const target = if (std.mem.indexOfScalar(u8, label, '\t')) |ix| label[0..ix] else label;
+                                                if (!std.mem.eql(u8, target, cl.name)) want_switch = try alloc.dupe(u8, target);
                                             }
                                         }
                                         cl.clearMenu();
-                                        if (switch_to.* != null) {
+                                        if (want_switch) |t| {
+                                            switch_to.* = t;
                                             if (fwd.items.len > 0) try sendFrame(alloc, fd, .input, fwd.items);
                                             sendFrame(alloc, fd, .detach, "") catch {};
                                             exit_msg = "";
                                             break :outer;
+                                        }
+                                        if (want_win) |wi| {
+                                            var p: [3]u8 = undefined;
+                                            p[0] = @intFromEnum(protocol.Action.select_window);
+                                            std.mem.writeInt(u16, p[1..3], wi, .little);
+                                            sendFrame(alloc, fd, .action, &p) catch {};
                                         }
                                         cl.drawAll() catch {};
                                     } else if (cl.menu_kind == .windows) {

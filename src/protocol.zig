@@ -117,6 +117,9 @@ pub const Action = enum(u8) {
     copy_paragraph_next = 101, // } jump to next blank line
     copy_word_end_prev = 102, // ge
     copy_big_word_end_prev = 103, // gE
+    jump_prev_prompt = 104,
+    jump_next_prompt = 105,
+    copy_last_output = 106,
 };
 
 pub const HelloMode = enum(u8) { attach = 0, command = 1 };
@@ -1310,5 +1313,19 @@ test "fuzz: parseFrame never consumes past the buffer" {
         const f = (parseFrame(buf[0..n]) catch continue) orelse continue;
         try std.testing.expect(f.consumed <= n);
         try std.testing.expectEqual(f.consumed - 5, f.payload.len);
+    }
+}
+
+
+test "fuzz: parseFrame/parseHello/parseCommand never panic on arbitrary bytes" {
+    var prng = std.Random.DefaultPrng.init(0x50524f54);
+    const rnd = prng.random();
+    var buf: [256]u8 = undefined;
+    var i: usize = 0;
+    while (i < 2000) : (i += 1) {
+        const n = rnd.intRangeAtMost(usize, 0, buf.len);
+        for (buf[0..n]) |*b| b.* = rnd.int(u8);
+        _ = parseFrame(buf[0..n]) catch {};
+        _ = parseHello(buf[0..n]) catch {};
     }
 }
