@@ -648,6 +648,9 @@ pub const Server = struct {
     state_warned: bool = false, // one warning when the state file cannot be saved
     state_interval_s: u16 = 60, // 0 disables periodic save
     last_state_save: i64 = 0,
+    resize_policy: u8 = 0, // 0 smallest, 1 largest, 2 latest
+    hook_pane_exit: []const u8 = "",
+    hook_bell: []const u8 = "",
     sock_path: []const u8 = "",
     channels: std.ArrayList(Channel) = .empty, // wait-for
     io: std.Io = undefined,
@@ -784,9 +787,10 @@ pub const Server = struct {
                 cols = cl.cols;
                 rows = cl.rows;
                 any = true;
-            } else {
-                cols = @min(cols, cl.cols);
-                rows = @min(rows, cl.rows);
+            } else switch (s.resize_policy) {
+                1 => { cols = @max(cols, cl.cols); rows = @max(rows, cl.rows); }, // largest
+                2 => { cols = cl.cols; rows = cl.rows; }, // latest
+                else => { cols = @min(cols, cl.cols); rows = @min(rows, cl.rows); }, // smallest
             }
         }
         if (any) {
@@ -1815,6 +1819,25 @@ pub const Server = struct {
                 }
                 s.relayout(sess) catch {};
             },
+            .next_attention => {
+                if (sess.windows.items.len > 0) {
+                    var i: usize = 1;
+                    while (i <= sess.windows.items.len) : (i += 1) {
+                        const idx = (sess.active_win + i) % sess.windows.items.len;
+                        const w = sess.windows.items[idx];
+                        if (w.bell or w.activity) {
+                            const old_pane = s.activePane(sess);
+                            sess.last_win = sess.active_win;
+                            sess.active_win = idx;
+                            w.activity = false; w.bell = false;
+                            if (old_pane) |p| s.sendFocus(p, false);
+                            if (s.activePane(sess)) |p| s.sendFocus(p, true);
+                            break;
+                        }
+                    }
+                }
+                s.relayout(sess) catch {};
+            },
             .toggle_sync => {
                 win.sync = !win.sync;
                 s.sendSnapshot(sess) catch {};
@@ -2419,6 +2442,72 @@ pub const Server = struct {
                             }
                         }
                         if (out.items.len == 0) try out.appendSlice(s.alloc, "no sessions\n");
+                        s.sendText(cl.fd, .result, out.items);
+                        cl.close_after = true;
+                    },
+                    .list_json => {
+                        var out = std.ArrayList(u8).empty;
+                        defer out.deinit(s.alloc);
+                        const J = struct {
+                            fn esc(o: *std.ArrayList(u8), a: std.mem.Allocator, str: []const u8) void {
+                                for (str) |ch| {
+                                    if (ch == '"' or ch == '\\') { o.append(a, '\\') catch {}; o.append(a, ch) catch {}; }
+                                    else if (ch == '\n') { o.appendSlice(a, "\\n") catch {}; }
+                                    else if (ch == '\r') { o.appendSlice(a, "\\r") catch {}; }
+                                    else if (ch == '\t') { o.appendSlice(a, "\\t") catch {}; }
+                                    else if (ch >= 0x20) { o.append(a, ch) catch {}; }
+                                }
+                            }
+                        };
+                        try out.appendSlice(s.alloc, "{\"sessions\":[");
+                        for (s.sessions.items, 0..) |sess, si| {
+                            if (si > 0) try out.append(s.alloc, ',');
+                            try out.appendSlice(s.alloc, "{\"name\":\""); J.esc(&out, s.alloc, sess.name); try out.appendSlice(s.alloc, "\",");
+                            var tmp: [256]u8 = undefined;
+                            var attached: usize = 0;
+                            for (s.clients.items) |ccl| { if (attachedTo(ccl, sess)) attached += 1; }
+                            const head = std.fmt.bufPrint(&tmp, "\"cols\":{d},\"rows\":{d},\"attached\":{d},\"windows\":[", .{ sess.cols, sess.rows, attached }) catch "";
+                            try out.appendSlice(s.alloc, head);
+                            for (sess.windows.items, 0..) |win, wi| {
+                                if (wi > 0) try out.append(s.alloc, ',');
+                                const wname = if (win.name.len > 0) win.name else "";
+                                const wh = std.fmt.bufPrint(&tmp, "{{\"index\":{d},\"name\":\"", .{wi}) catch "{";
+                                try out.appendSlice(s.alloc, wh); J.esc(&out, s.alloc, wname); try out.appendSlice(s.alloc, "\",");
+                                const wf = std.fmt.bufPrint(&tmp, "\"active\":{s},\"zoomed\":{s},\"panes\":[", .{ if (sess.active_win == wi) "true" else "false", if (win.zoomed) "true" else "false" }) catch "";
+                                try out.appendSlice(s.alloc, wf);
+                                var ids = std.ArrayList(u32).empty;
+                                defer ids.deinit(s.alloc);
+                                layout.collectIds(win.tree, &ids, s.alloc) catch {};
+                                for (ids.items, 0..) |pid, pi| {
+                                    const pane = s.findPane(pid) orelse continue;
+                                    if (pi > 0) try out.append(s.alloc, ',');
+                                    const cwd = s.paneCwd(pane);
+                                    const cmd = s.paneComm(pane);
+                                    const active = win.active_pane == pid;
+                                    try out.appendSlice(s.alloc, "{\"id\":");
+                                    const idb = std.fmt.bufPrint(&tmp, "{d}", .{pid}) catch "0";
+                                    try out.appendSlice(s.alloc, idb);
+                                    try out.appendSlice(s.alloc, ",\"pid\":");
+                                    const pidb = std.fmt.bufPrint(&tmp, "{d}", .{pane.pid}) catch "0";
+                                    try out.appendSlice(s.alloc, pidb);
+                                    try out.appendSlice(s.alloc, ",\"cols\":");
+                                    const cb = std.fmt.bufPrint(&tmp, "{d}", .{pane.grid.cols}) catch "0";
+                                    try out.appendSlice(s.alloc, cb);
+                                    try out.appendSlice(s.alloc, ",\"rows\":");
+                                    const rb = std.fmt.bufPrint(&tmp, "{d}", .{pane.grid.rows}) catch "0";
+                                    try out.appendSlice(s.alloc, rb);
+                                    try out.appendSlice(s.alloc, ",\"active\":");
+                                    try out.appendSlice(s.alloc, if (active) "true" else "false");
+                                    try out.appendSlice(s.alloc, ",\"dead\":");
+                                    try out.appendSlice(s.alloc, if (pane.dead) "true" else "false");
+                                    try out.appendSlice(s.alloc, ",\"cwd\":\""); J.esc(&out, s.alloc, cwd); try out.appendSlice(s.alloc, "\",");
+                                    try out.appendSlice(s.alloc, "\"command\":\""); J.esc(&out, s.alloc, cmd); try out.appendSlice(s.alloc, "\"}");
+                                }
+                                try out.appendSlice(s.alloc, "]}");
+                            }
+                            try out.appendSlice(s.alloc, "]}");
+                        }
+                        try out.appendSlice(s.alloc, "]}");
                         s.sendText(cl.fd, .result, out.items);
                         cl.close_after = true;
                     },
@@ -3754,6 +3843,20 @@ pub const Server = struct {
         if (max_id >= s.next_pane) s.next_pane = max_id + 1;
     }
 
+    fn runHook(_: *Server, cmd: []const u8) void {
+        if (cmd.len == 0) return;
+        const pid = c.fork();
+        if (pid != 0) return; // parent or error; SIGCHLD will reap
+        var buf: [1024]u8 = undefined;
+        const n = @min(cmd.len, buf.len - 1);
+        @memcpy(buf[0..n], cmd[0..n]);
+        buf[n] = 0;
+        const argv = [_:null]?[*:0]const u8{ "/bin/sh", "-c", @ptrCast(&buf), null };
+        const envp = [_:null]?[*:0]const u8{null};
+        _ = std.c.execve("/bin/sh", @ptrCast(&argv), @ptrCast(&envp));
+        std.c._exit(127);
+    }
+
     fn reap(s: *Server) void {
         while (true) {
             var status: c_int = 0;
@@ -3775,6 +3878,7 @@ pub const Server = struct {
                     if (p.session.copy) |cp| { if (cp.pane == p.id) p.session.copy = null; }
                     s.sendSnapshot(p.session) catch {};
                 } else {
+                    s.runHook(s.hook_pane_exit);
                     s.destroyPane(p, false);
                 }
             }

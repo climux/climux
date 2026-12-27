@@ -8,6 +8,7 @@ const pty = @import("pty.zig");
 const server_mod = @import("server.zig");
 const client = @import("client.zig");
 const cli = @import("args");
+const mcp = @import("mcp.zig");
 
 const version = @import("build_options").version;
 
@@ -120,12 +121,20 @@ pub fn main(init: std.process.Init) void {
             base_state;
         var extra_env = std.ArrayList(pty.EnvEntry).empty;
         for (file_cfg.env) |e| extra_env.append(arena_alloc, .{ .name = e.name, .value = e.value }) catch oom();
-        var srv = server_mod.Server{ .alloc = aa, .shell = shell, .version = version, .history_limit = @intCast(file_cfg.history_limit), .base_index = file_cfg.base_index, .extra_env = extra_env.items, .state_path = state_path, .state_interval_s = file_cfg.state_interval, .io = init.io };
+        var srv = server_mod.Server{ .alloc = aa, .shell = shell, .version = version, .history_limit = @intCast(file_cfg.history_limit), .base_index = file_cfg.base_index, .extra_env = extra_env.items, .state_path = state_path, .state_interval_s = file_cfg.state_interval, .hook_pane_exit = file_cfg.hook_pane_exit, .hook_bell = file_cfg.hook_bell, .io = init.io };
         srv.runSocket(sock) catch |e| die(e);
         return;
     }
 
     // version is handled by the command tree; keep it off the server path
+    if (items.len > 0 and std.mem.eql(u8, items[0], "mcp")) {
+        var read_only = false;
+        for (items[1..]) |a| if (std.mem.eql(u8, a, "--read-only")) { read_only = true; };
+        const sock = pty.socketPathNamed(alloc, socket_name, socket_path_opt) catch |e| die(e);
+        client.ensureServer(alloc, sock) catch |e| die(e);
+        mcp.run(init.io, alloc, sock, read_only) catch |e| die(e);
+        return;
+    }
     const wants_help = items.len > 0 and (std.mem.eql(u8, items[0], "help") or std.mem.eql(u8, items[0], "--help") or std.mem.eql(u8, items[0], "-h"));
     const skip_server = !wants_help and items.len > 0 and (
         std.mem.eql(u8, items[0], "version") or
@@ -140,6 +149,14 @@ pub fn main(init: std.process.Init) void {
         client.ensureServer(alloc, sock_path) catch |e| die(e);
         if (init.environ_map.get("CLIMUX_HOOK") == null) {
             cfg = config.load(init.arena.allocator(), init.io, init.environ_map); // hook: server is up
+        }
+    }
+    if (!wants_help and items.len > 0 and std.mem.eql(u8, items[0], "list")) {
+        var json = false;
+        for (items[1..]) |a| if (std.mem.eql(u8, a, "--json")) { json = true; };
+        if (json) {
+            const code = client.runCommand(alloc, sock_path, .list_json, "") catch |e| die(e);
+            std.process.exit(code);
         }
     }
     var target_buf: [24]u8 = undefined;
@@ -503,7 +520,23 @@ fn runSessionNew(ctx: *cli.Context) !u8 {
         std.debug.print("climux: bad session name\n", .{});
         return 1;
     }
-    const dir = ctx.flag("directory") orelse "";
+    var dir_owned: ?[]u8 = null;
+    defer if (dir_owned) |b| a.alloc.free(b);
+    var dir: []const u8 = ctx.flag("directory") orelse "";
+    const wt = ctx.flag("worktree") orelse "";
+    if (wt.len > 0) {
+        var safe: [128]u8 = undefined;
+        var sn: usize = 0;
+        for (wt) |ch| { if (sn >= safe.len) break; safe[sn] = if (std.ascii.isAlphanumeric(ch) or ch == '-' or ch == '_' or ch == '.') ch else '-'; sn += 1; }
+        const base = try std.fmt.allocPrint(a.alloc, ".climux-worktrees/{s}", .{safe[0..sn]});
+        dir_owned = base;
+        std.Io.Dir.cwd().access(a.init.io, base, .{}) catch {
+            const cmd = try std.fmt.allocPrint(a.alloc, "mkdir -p .climux-worktrees && git worktree add {s} {s} 2>/dev/null || git worktree add -b {s} {s}", .{ base, wt, safe[0..sn], base });
+            defer a.alloc.free(cmd);
+            _ = std.process.run(a.alloc, a.init.io, .{ .argv = &.{ "sh", "-c", cmd } }) catch {};
+        };
+        dir = base;
+    }
     const dir_arg: []const u8 = if (dir.len == 0) "" else (std.Io.Dir.cwd().realPathFileAlloc(a.init.io, dir, a.alloc) catch |e| {
         std.debug.print("climux: bad directory '{s}': {s}\n", .{ dir, @errorName(e) });
         return 1;
@@ -511,7 +544,12 @@ fn runSessionNew(ctx: *cli.Context) !u8 {
     defer if (dir_arg.len > 0) a.alloc.free(dir_arg);
     const rc = try client.runCommandWithDir(a.alloc, a.sock_path, .new_session, n, dir_arg);
     if (rc != 0) return rc;
-    const attach = ctx.flagBool("attach") or ctx.flagBool("attach-or-create");
+    if (wt.len > 0) {
+        const gname = try std.fmt.allocPrint(a.alloc, "wt:{s}", .{wt});
+        defer a.alloc.free(gname);
+        _ = client.runCommandWithDir(a.alloc, a.sock_path, .group_session, n, gname) catch 0;
+    }
+    const attach = ctx.flagBool("attach") or ctx.flagBool("detach-others") or ctx.flagBool("attach-or-create");
     if (attach) return try runAttachLoop(a, n, ctx.flagBool("detach-others"), ctx.flagBool("readonly"));
     return 0;
 }
@@ -535,7 +573,26 @@ fn runSessionKill(ctx: *cli.Context) !u8 {
         std.debug.print("climux: bad session name\n", .{});
         return 1;
     }
-    return try client.runCommand(a.alloc, a.sock_path, .kill_session, ctx.positionals[0]);
+    const clean = ctx.flagBool("clean-worktree");
+    const wt_dir = ctx.flag("directory") orelse "";
+    if (clean) {
+        const dir = if (wt_dir.len > 0) wt_dir else ".";
+        const r = std.process.run(a.alloc, a.init.io, .{ .argv = &.{ "git", "-C", dir, "status", "--porcelain" } }) catch { std.debug.print("climux: cannot check worktree\n", .{}); return 1; };
+        defer a.alloc.free(r.stdout);
+        defer a.alloc.free(r.stderr);
+        if (std.mem.trim(u8, r.stdout, " \t\r\n").len > 0) {
+            std.debug.print("climux: worktree has uncommitted changes; not removing\n", .{});
+            return 1;
+        }
+    }
+    const rc = try client.runCommand(a.alloc, a.sock_path, .kill_session, ctx.positionals[0]);
+    if (rc != 0) return rc;
+    if (clean and wt_dir.len > 0) {
+        const r2 = std.process.run(a.alloc, a.init.io, .{ .argv = &.{ "git", "worktree", "remove", wt_dir } }) catch { std.debug.print("climux: worktree remove failed\n", .{}); return 1; };
+        defer a.alloc.free(r2.stdout);
+        defer a.alloc.free(r2.stderr);
+    }
+    return 0;
 }
 
 fn runServerKill(ctx: *cli.Context) !u8 {
@@ -1070,13 +1127,22 @@ const session_new = cli.Command{
         .{ .name = "attach", .short = 'a', .kind = .bool, .about = "Attach after creating" },
         .{ .name = "attach-or-create", .short = 'A', .kind = .bool, .about = "Attach if exists, else create and attach" },
         .{ .name = "directory", .short = 'd', .kind = .string, .about = "Start directory" },
+        .{ .name = "worktree", .short = 'w', .kind = .string, .about = "Create/use git worktree for branch" },
         .{ .name = "detach-others", .kind = .bool, .about = "Detach other clients when attaching" },
         .{ .name = "readonly", .kind = .bool, .about = "Attach read-only (no input/control)" },
     },
 };
 
 const session_list = cli.Command{ .name = "list", .about = "List sessions", .run = runSessionList };
-const session_kill = cli.Command{ .name = "kill", .about = "Kill session NAME", .run = runSessionKill };
+const session_kill = cli.Command{
+    .name = "kill",
+    .about = "Kill session NAME",
+    .run = runSessionKill,
+    .flags = &.{
+        .{ .name = "clean-worktree", .kind = .bool, .about = "Remove git worktree if clean" },
+        .{ .name = "directory", .short = 'd', .kind = .string, .about = "Worktree directory to remove" },
+    },
+};
 
 fn runSession(ctx: *cli.Context) !u8 {
     _ = ctx;

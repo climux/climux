@@ -260,6 +260,34 @@ pub fn runCommandWithDir(alloc: std.mem.Allocator, sock_path: []const u8, cmd: p
     }
 }
 
+pub fn runCommandCapture(alloc: std.mem.Allocator, sock_path: []const u8, cmd: protocol.CmdKind, name: []const u8) ![]u8 {
+    return runCommandCaptureWithDir(alloc, sock_path, cmd, name, "");
+}
+
+pub fn runCommandCaptureWithDir(alloc: std.mem.Allocator, sock_path: []const u8, cmd: protocol.CmdKind, name: []const u8, dir: []const u8) ![]u8 {
+    try ensureServer(alloc, sock_path);
+    const fd = try pty.connectUnix(sock_path);
+    defer pty.closeFd(fd);
+    try sendHello(alloc, fd, .{ .mode = .command, .cmd = cmd, .cols = 0, .rows = 0, .name = name, .dir = dir });
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(alloc);
+    var tmp: [8192]u8 = undefined;
+    while (true) {
+        if (try protocol.parseFrame(buf.items)) |f| {
+            switch (f.tag) {
+                .result => return try alloc.dupe(u8, f.payload),
+                .err => return error.CommandFailed,
+                else => {},
+            }
+            try buf.replaceRange(alloc, 0, f.consumed, &.{});
+            continue;
+        }
+        const n = pty.readFd(fd, &tmp) catch return error.CommandFailed;
+        if (n == 0) return error.CommandFailed;
+        try buf.appendSlice(alloc, tmp[0..n]);
+    }
+}
+
 pub fn runAction(alloc: std.mem.Allocator, sock_path: []const u8, target: []const u8, action_payload: []const u8) !u8 {
     return runCommandWithDir(alloc, sock_path, .do_action, target, action_payload);
 }
@@ -2968,14 +2996,14 @@ const Client = struct {
     fn scanHints(self: *Client) void {
         self.clearHints();
         const p = self.activePane() orelse return;
-        const rows: usize = @min(@as(usize, p.rows), @as(usize, self.rows -| @as(u16, if (self.status_top) 1 else 0)));
+        const rows: usize = @min(@as(usize, p.h), @as(usize, self.rows -| @as(u16, if (self.status_top) 1 else 0)));
         var y: usize = 0;
         while (y < rows) : (y += 1) {
             var line_buf: [1024]u8 = undefined;
             var n: usize = 0;
             var x: usize = 0;
-            while (x < p.cols and n < line_buf.len) : (x += 1) {
-                const cell = p.cells[y * @as(usize, p.cols) + x];
+            while (x < p.w and n < line_buf.len) : (x += 1) {
+                const cell = p.grid.cellAt(x, y);
                 line_buf[n] = if (cell.cp > 0 and cell.cp < 0x7f) @intCast(cell.cp) else ' ';
                 n += 1;
             }
@@ -3861,10 +3889,13 @@ fn statusPad(avail: usize, label_len: usize, show: usize) usize {
         var mdrbuf: [96]u8 = undefined;
         var mll: usize = 0;
         var mdr: usize = 0;
+        var attn: usize = 0;
+        for (self.win_flags.items) |wf| { if (wf & (protocol.WindowFlags.bell | protocol.WindowFlags.activity) != 0) attn += 1; }
         const mode_label: []const u8 = if (self.prefix) "[prefix] " else if (in_copy) copy_label else if (self.readonly) "[RO] " else blk: {
             if (dead_pane) { const t = "[dead] "; @memcpy(mlbuf[mll..][0..t.len], t); mll += t.len; const d = "\x1b[1m[dead]\x1b[22m "; @memcpy(mdrbuf[mdr..][0..d.len], d); mdr += d.len; }
             if (remain_failed) { const t = "[remain-failed] "; @memcpy(mlbuf[mll..][0..t.len], t); mll += t.len; const d = "\x1b[2m[remain-failed]\x1b[22m "; @memcpy(mdrbuf[mdr..][0..d.len], d); mdr += d.len; }
             else if (remain_on) { const t = "[remain] "; @memcpy(mlbuf[mll..][0..t.len], t); mll += t.len; const d = "\x1b[2m[remain]\x1b[22m "; @memcpy(mdrbuf[mdr..][0..d.len], d); mdr += d.len; }
+            if (attn > 0) { const t = "[!] "; @memcpy(mlbuf[mll..][0..t.len], t); mll += t.len; const d = "\x1b[1;33m[!]\x1b[22;39m "; @memcpy(mdrbuf[mdr..][0..d.len], d); mdr += d.len; }
             if (zoomed) { const t = "[zoom] "; @memcpy(mlbuf[mll..][0..t.len], t); mll += t.len; const d = "\x1b[1m[zoom]\x1b[22m "; @memcpy(mdrbuf[mdr..][0..d.len], d); mdr += d.len; }
             if (synced) { const t = "[sync] "; @memcpy(mlbuf[mll..][0..t.len], t); mll += t.len; const d = "\x1b[1m[sync]\x1b[22m "; @memcpy(mdrbuf[mdr..][0..d.len], d); mdr += d.len; }
             if (mouse_on) { const t = "[mouse] "; @memcpy(mlbuf[mll..][0..t.len], t); mll += t.len; const d = "\x1b[2m[mouse]\x1b[22m "; @memcpy(mdrbuf[mdr..][0..d.len], d); mdr += d.len; }
@@ -4552,7 +4583,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                             if (cl.menuItemAt(m.ev.x, m.ev.y)) |idx| {
                                 if (cl.menu) |*menu| menu.selected = idx;
                                 if (cl.menu_kind == .sessions) {
-                                    var want_switch: ?[]const u8 = null;
+                                    var want_switch: ?[]u8 = null;
                                     var want_win: ?u16 = null;
                                     if (cl.menu) |menu| {
                                         if (idx < menu.items.len) {
@@ -5495,7 +5526,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                                 if (cl.menu) |*menu| {
                                     const idx = menu.selected;
                                     if (cl.menu_kind == .sessions) {
-                                        var want_switch: ?[]const u8 = null;
+                                        var want_switch: ?[]u8 = null;
                                         var want_win: ?u16 = null;
                                         if (idx < menu.items.len) {
                                             const it = menu.items[idx];
@@ -5771,6 +5802,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                             cl.scanHints();
                             cl.drawAll() catch {};
                         },
+                        'b' => try actions.append(alloc, @intFromEnum(protocol.Action.next_attention)),
                         '=' => {
                             Client.openBufferMenuImpl(&cl, sock_path, 1, cl.rows) catch {};
                             cl.drawAll() catch {};
@@ -5999,13 +6031,11 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                         } else pty.writeAllRaw(1, "\x07") catch {};
                     },
                     .reload_config => {
-                        cl.cfg = config.read(alloc, io, env);
-                        cl.binds = cl.cfg.binds;
-                        cl.copy_binds = cl.cfg.copy_binds;
-                        cl.prefix_byte = cl.cfg.prefix;
-                        cl.visual_bell = cl.cfg.visual_bell;
-                        cl.copy_on_select = cl.cfg.copy_on_select;
-                        if (cl.status) |*st| { st.theme = cl.cfg.theme; st.position_top = cl.cfg.status_position == 1; st.left_fmt = cl.cfg.status_left; st.right_fmt = cl.cfg.status_right; st.interval = cl.cfg.status_interval; }
+                        const new_cfg = config.read(alloc, io, env);
+                        cl.binds = new_cfg.binds;
+                        cl.copy_binds = new_cfg.copy_binds;
+                        cl.prefix_byte = new_cfg.prefix;
+                        cl.visual_bell = new_cfg.visual_bell;
                         cl.drawAll() catch {};
                     },
                     else => {},

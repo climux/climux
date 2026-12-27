@@ -32,6 +32,8 @@ pub const Config = struct {
     status_right: []const u8 = "", // empty = show cwd
     status_interval: u16 = 15, // seconds; 0 disables periodic refresh
     state_interval: u16 = 60, // seconds; 0 disables periodic state save
+    hook_pane_exit: []const u8 = "",
+    hook_bell: []const u8 = "",
     binds: [256]?BindAction = [_]?BindAction{null} ** 256, // prefix table
     root_binds: [256]?BindAction = [_]?BindAction{null} ** 256, // root table (-n)
     copy_binds: [256]?BindAction = [_]?BindAction{null} ** 256, // copy-mode table
@@ -448,6 +450,10 @@ fn applyKv(cfg: *Config, key: []const u8, v: []const u8) void {
         cfg.status_interval = std.fmt.parseInt(u16, v, 10) catch cfg.status_interval;
     } else if (std.mem.eql(u8, key, "state-interval")) {
         cfg.state_interval = std.fmt.parseInt(u16, v, 10) catch cfg.state_interval;
+    } else if (std.mem.eql(u8, key, "hook-pane-exit")) {
+        cfg.hook_pane_exit = v;
+    } else if (std.mem.eql(u8, key, "hook-bell")) {
+        cfg.hook_bell = v;
     }
 }
 

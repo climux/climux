@@ -1893,6 +1893,11 @@ pub const Grid = struct {
             g.notify = true;
             return;
         }
+        // OSC 777 (rxvt/urxvt notify) / OSC 99 (kitty notifications)
+        if ((p.len > 4 and std.mem.startsWith(u8, p, "777;")) or (p.len > 3 and std.mem.startsWith(u8, p, "99;"))) {
+            g.notify = true;
+            return;
+        }
         // OSC 7: report cwd as file://host/path (shell integration).
         if (p.len > 2 and std.mem.startsWith(u8, p, "7;")) {
             const uri = p[2..];

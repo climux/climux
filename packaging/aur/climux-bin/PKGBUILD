@@ -1,0 +1,23 @@
+# Maintainer: climux maintainers
+pkgname=climux-bin
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Terminal multiplexer (prebuilt binary)"
+arch=('x86_64' 'aarch64')
+url="https://github.com/climux/climux"
+license=('MIT')
+provides=('climux')
+conflicts=('climux' 'climux-git')
+source_x86_64=("climux-${pkgver}-x86_64.tar.gz::${url}/releases/download/v${pkgver}/climux-x86_64-linux-musl.tar.gz")
+source_aarch64=("climux-${pkgver}-aarch64.tar.gz::${url}/releases/download/v${pkgver}/climux-aarch64-linux-musl.tar.gz")
+sha256sums_x86_64=('SKIP')
+sha256sums_aarch64=('SKIP')
+
+package() {
+  local target
+  case "$CARCH" in
+    x86_64) target=x86_64-linux-musl ;;
+    aarch64) target=aarch64-linux-musl ;;
+  esac
+  install -Dm755 "$srcdir/climux-${target}" "$pkgdir/usr/bin/climux"
+}

@@ -121,6 +121,7 @@ pub const Action = enum(u8) {
     jump_prev_prompt = 104,
     jump_next_prompt = 105,
     copy_last_output = 106,
+    next_attention = 107,
 };
 
 pub const HelloMode = enum(u8) { attach = 0, command = 1 };
@@ -159,6 +160,7 @@ pub const CmdKind = enum(u8) {
     group_session = 34, // name = session, dir = group (empty clears)
     restore_state = 35, // reload persisted state (skip existing session names)
     reload_config = 36, // broadcast config reload to clients
+    list_json = 37, // JSON dump of sessions/windows/panes
 };
 
 /// Semantic mouse event carried by Tag.mouse:

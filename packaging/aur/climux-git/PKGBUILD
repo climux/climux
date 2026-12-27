@@ -1,0 +1,29 @@
+# Maintainer: climux maintainers
+pkgname=climux-git
+pkgver=r0.0.0
+pkgrel=1
+pkgdesc="Terminal multiplexer (git)"
+arch=('x86_64' 'aarch64')
+url="https://github.com/climux/climux"
+license=('MIT')
+depends=('glibc')
+makedepends=('git' 'zig')
+provides=('climux')
+conflicts=('climux' 'climux-bin')
+source=("git+${url}.git")
+sha256sums=('SKIP')
+
+pkgver() {
+  cd climux
+  printf "r%s.%s" "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
+}
+
+build() {
+  cd climux
+  zig build -Doptimize=ReleaseSmall
+}
+
+package() {
+  cd climux
+  install -Dm755 zig-out/bin/climux "$pkgdir/usr/bin/climux"
+}

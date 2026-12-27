@@ -39,7 +39,14 @@ jobs:
         run: |
           cp zig-out/bin/climux climux-${{ matrix.target }}
           tar -czf climux-${{ matrix.target }}.tar.gz climux-${{ matrix.target }}
+      - name: Checksum
+        run: |
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum climux-${{ matrix.target }}.tar.gz > climux-${{ matrix.target }}.tar.gz.sha256
+          else
+            shasum -a 256 climux-${{ matrix.target }}.tar.gz > climux-${{ matrix.target }}.tar.gz.sha256
+          fi
       - name: Upload
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "${{ github.event.release.tag_name }}" "climux-${{ matrix.target }}.tar.gz" --clobber
+        run: gh release upload "${{ github.event.release.tag_name }}" "climux-${{ matrix.target }}.tar.gz" "climux-${{ matrix.target }}.tar.gz.sha256" --clobber
