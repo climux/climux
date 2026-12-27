@@ -175,7 +175,6 @@ fn copyExternal(io: std.Io, text: []const u8) void {
         &.{ "xclip", "-selection", "clipboard", "-in" },
         &.{ "xsel", "-b", "-i" },
         &.{"wl-copy"},
-        &.{"pbcopy"}, // macOS; the others are usually absent there
     };
     for (tries) |argv| {
         var child = std.process.spawn(io, .{
@@ -294,6 +293,37 @@ pub fn runAction(alloc: std.mem.Allocator, sock_path: []const u8, target: []cons
     return runCommandWithDir(alloc, sock_path, .do_action, target, action_payload);
 }
 
+/// Stream server events as JSON lines until disconnected.
+pub fn runEvents(alloc: std.mem.Allocator, sock_path: []const u8) !u8 {
+    try ensureServer(alloc, sock_path);
+    const fd = try pty.connectUnix(sock_path);
+    defer pty.closeFd(fd);
+    try sendHello(alloc, fd, .{ .mode = .command, .cmd = .events, .cols = 0, .rows = 0, .name = "" });
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(alloc);
+    var tmp: [8192]u8 = undefined;
+    while (true) {
+        if (try protocol.parseFrame(buf.items)) |f| {
+            switch (f.tag) {
+                .event => {
+                    try pty.writeAllRaw(1, f.payload);
+                    if (f.payload.len == 0 or f.payload[f.payload.len - 1] != '\n') try pty.writeAllRaw(1, "\n");
+                },
+                .err => {
+                    std.debug.print("climux: {s}\n", .{f.payload});
+                    return 1;
+                },
+                else => {},
+            }
+            try buf.replaceRange(alloc, 0, f.consumed, &.{});
+            continue;
+        }
+        const n = pty.readFd(fd, &tmp) catch return 1;
+        if (n == 0) return 0;
+        try buf.appendSlice(alloc, tmp[0..n]);
+    }
+}
+
 // ---- rendering ----
 const PaneState = struct {
     id: u32,
@@ -368,8 +398,7 @@ fn borderAccent(theme: []const u8, active: bool) []const u8 {
 fn openUri(io: std.Io, uri: []const u8) void {
     if (!(std.mem.startsWith(u8, uri, "http://") or std.mem.startsWith(u8, uri, "https://") or
         std.mem.startsWith(u8, uri, "mailto:") or std.mem.startsWith(u8, uri, "ftp://"))) return;
-    const opener = if (@import("builtin").os.tag == .macos) "open" else "xdg-open";
-    var child = std.process.spawn(io, .{ .argv = &.{ opener, uri }, .stdout = .ignore, .stderr = .ignore }) catch return;
+    var child = std.process.spawn(io, .{ .argv = &.{ "xdg-open", uri }, .stdout = .ignore, .stderr = .ignore }) catch return;
     _ = child.wait(io) catch {};
 }
 
@@ -2673,6 +2702,15 @@ test "parseMouseAt saturates huge SGR numbers" {
     try std.testing.expect(r != null);
 }
 
+test "attention inbox reports numeric unread count" {
+    const flags = [_]u8{ 0, protocol.WindowFlags.bell, protocol.WindowFlags.activity, protocol.WindowFlags.bell | protocol.WindowFlags.activity, 0 };
+    try std.testing.expectEqual(@as(usize, 3), Client.attentionCount(&flags));
+    try std.testing.expectEqual(@as(usize, 0), Client.attentionCount(&[_]u8{}));
+    var buf: [24]u8 = undefined;
+    try std.testing.expectEqualStrings("", Client.attentionLabel(0, &buf));
+    try std.testing.expectEqualStrings("[!3] ", Client.attentionLabel(3, &buf));
+}
+
 test "session menu filters by typed query" {
     const a = std.testing.allocator;
     var cl = Client{ .alloc = a };
@@ -2693,6 +2731,32 @@ test "session menu filters by typed query" {
     cl.menu_filter.clearRetainingCapacity();
     cl.filterSessionMenu();
     try std.testing.expectEqual(@as(usize, 3), cl.menu.?.items.len);
+}
+
+test "fuzzy filter matches subsequence and ranks word starts" {
+    try std.testing.expect(Client.fuzzyScore("ma", "main") != null);
+    try std.testing.expect(Client.fuzzyScore("mn", "main") != null);
+    try std.testing.expect(Client.fuzzyScore("xyz", "main") == null);
+    const a = std.testing.allocator;
+    var cl = Client{ .alloc = a };
+    defer {
+        for (cl.menu_owned_labels.items) |s| a.free(s);
+        cl.menu_owned_labels.deinit(a);
+        cl.menu_owned_items.deinit(a);
+        cl.menu_filter.deinit(a);
+    }
+    for ([_][]const u8{ "my-main", "main", "admin" }) |name| {
+        try cl.menu_owned_labels.append(a, try a.dupe(u8, name));
+    }
+    cl.menu = .{ .items = &.{}, .selected = 0, .x = 0, .y = 0 };
+    try cl.menu_filter.appendSlice(a, "mn");
+    cl.filterSessionMenu();
+    try std.testing.expectEqual(@as(usize, 3), cl.menu.?.items.len);
+    try std.testing.expectEqualStrings("main", cl.menu.?.items[0].label);
+    cl.menu_filter.clearRetainingCapacity();
+    try cl.menu_filter.appendSlice(a, "m-x");
+    cl.filterSessionMenu();
+    try std.testing.expectEqual(@as(usize, 0), cl.menu.?.items.len);
 }
 
 test "menuStart keeps the selected item visible" {
@@ -3054,16 +3118,54 @@ const Client = struct {
         if (self.hint_matches.items.len > 0) self.hint_mode = true;
     }
 
+    /// Case-insensitive subsequence match; prefers contiguous and word-start hits.
+    fn fuzzyScore(query: []const u8, cand: []const u8) ?i32 {
+        if (query.len == 0) return 0;
+        var qi: usize = 0;
+        var score: i32 = 0;
+        var last: usize = 0;
+        var matched = false;
+        for (cand, 0..) |ch, i| {
+            if (qi >= query.len) break;
+            if (std.ascii.toLower(ch) != std.ascii.toLower(query[qi])) continue;
+            score += 1;
+            if (matched and i == last + 1) score += 8;
+            if (i == 0 or cand[i - 1] == '-' or cand[i - 1] == '_' or cand[i - 1] == '/' or cand[i - 1] == ' ' or cand[i - 1] == ':') score += 6;
+            last = i;
+            qi += 1;
+            matched = true;
+        }
+        if (qi < query.len) return null;
+        score -= @intCast(cand.len);
+        return score;
+    }
+
     /// Rebuild the visible items from the labels using the filter query.
     fn filterSessionMenu(self: *Client) void {
         // tree/session chooser builds menu_owned_items directly; don't rebuild (would drop payloads)
         if (self.menu_kind == .sessions and self.menu_owned_items.items.len > 0) return;
         self.menu_owned_items.clearRetainingCapacity();
         const q = self.menu_filter.items;
-        for (self.menu_owned_labels.items) |name| {
+        const Scored = struct { score: i32, idx: usize, label: []const u8 };
+        var scored = std.ArrayList(Scored).empty;
+        defer scored.deinit(self.alloc);
+        for (self.menu_owned_labels.items, 0..) |name, idx| {
             const shown = if (std.mem.indexOfScalar(u8, name, '\t')) |ix| name[0..ix] else name;
-            if (q.len > 0 and std.mem.indexOf(u8, shown, q) == null) continue;
-            self.menu_owned_items.append(self.alloc, .{ .label = name }) catch {};
+            const sc = fuzzyScore(q, shown) orelse continue;
+            scored.append(self.alloc, .{ .score = sc, .idx = idx, .label = name }) catch {};
+        }
+        // Stable insertion sort: higher score first, original order on ties.
+        var i: usize = 1;
+        while (i < scored.items.len) : (i += 1) {
+            const cur = scored.items[i];
+            var j = i;
+            while (j > 0 and (scored.items[j - 1].score < cur.score or (scored.items[j - 1].score == cur.score and scored.items[j - 1].idx > cur.idx))) : (j -= 1) {
+                scored.items[j] = scored.items[j - 1];
+            }
+            scored.items[j] = cur;
+        }
+        for (scored.items) |sc| {
+            self.menu_owned_items.append(self.alloc, .{ .label = sc.label }) catch {};
         }
         if (self.menu) |*m| {
             m.items = self.menu_owned_items.items;
@@ -3151,7 +3253,20 @@ const Client = struct {
         self.menu_kind = .windows;
     }
 
-    /// #h: hostname up to the first dot (tmux short form).
+    fn attentionCount(flags: []const u8) usize {
+    var n: usize = 0;
+    for (flags) |wf| {
+        if (wf & (protocol.WindowFlags.bell | protocol.WindowFlags.activity) != 0) n += 1;
+    }
+    return n;
+}
+
+fn attentionLabel(attn: usize, buf: []u8) []const u8 {
+    if (attn == 0) return "";
+    return std.fmt.bufPrint(buf, "[!{d}] ", .{attn}) catch "[!] ";
+}
+
+/// #h: hostname up to the first dot (tmux short form).
 fn hostShort(h: []const u8) []const u8 {
     return h[0 .. std.mem.indexOfScalar(u8, h, '.') orelse h.len];
 }
@@ -3891,13 +4006,19 @@ fn statusPad(avail: usize, label_len: usize, show: usize) usize {
         var mdrbuf: [96]u8 = undefined;
         var mll: usize = 0;
         var mdr: usize = 0;
-        var attn: usize = 0;
-        for (self.win_flags.items) |wf| { if (wf & (protocol.WindowFlags.bell | protocol.WindowFlags.activity) != 0) attn += 1; }
+        const attn = Client.attentionCount(self.win_flags.items);
         const mode_label: []const u8 = if (self.prefix) "[prefix] " else if (in_copy) copy_label else if (self.readonly) "[RO] " else blk: {
             if (dead_pane) { const t = "[dead] "; @memcpy(mlbuf[mll..][0..t.len], t); mll += t.len; const d = "\x1b[1m[dead]\x1b[22m "; @memcpy(mdrbuf[mdr..][0..d.len], d); mdr += d.len; }
             if (remain_failed) { const t = "[remain-failed] "; @memcpy(mlbuf[mll..][0..t.len], t); mll += t.len; const d = "\x1b[2m[remain-failed]\x1b[22m "; @memcpy(mdrbuf[mdr..][0..d.len], d); mdr += d.len; }
             else if (remain_on) { const t = "[remain] "; @memcpy(mlbuf[mll..][0..t.len], t); mll += t.len; const d = "\x1b[2m[remain]\x1b[22m "; @memcpy(mdrbuf[mdr..][0..d.len], d); mdr += d.len; }
-            if (attn > 0) { const t = "[!] "; @memcpy(mlbuf[mll..][0..t.len], t); mll += t.len; const d = "\x1b[1;33m[!]\x1b[22;39m "; @memcpy(mdrbuf[mdr..][0..d.len], d); mdr += d.len; }
+            if (attn > 0) {
+                var abuf: [24]u8 = undefined;
+                var adraw: [48]u8 = undefined;
+                const t = Client.attentionLabel(attn, &abuf);
+                if (mll + t.len <= mlbuf.len) { @memcpy(mlbuf[mll..][0..t.len], t); mll += t.len; }
+                const d = std.fmt.bufPrint(&adraw, "\x1b[1;33m[!{d}]\x1b[22;39m ", .{attn}) catch "\x1b[1;33m[!]\x1b[22;39m ";
+                if (mdr + d.len <= mdrbuf.len) { @memcpy(mdrbuf[mdr..][0..d.len], d); mdr += d.len; }
+            }
             if (zoomed) { const t = "[zoom] "; @memcpy(mlbuf[mll..][0..t.len], t); mll += t.len; const d = "\x1b[1m[zoom]\x1b[22m "; @memcpy(mdrbuf[mdr..][0..d.len], d); mdr += d.len; }
             if (synced) { const t = "[sync] "; @memcpy(mlbuf[mll..][0..t.len], t); mll += t.len; const d = "\x1b[1m[sync]\x1b[22m "; @memcpy(mdrbuf[mdr..][0..d.len], d); mdr += d.len; }
             if (mouse_on) { const t = "[mouse] "; @memcpy(mlbuf[mll..][0..t.len], t); mll += t.len; const d = "\x1b[2m[mouse]\x1b[22m "; @memcpy(mdrbuf[mdr..][0..d.len], d); mdr += d.len; }

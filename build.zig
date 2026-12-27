@@ -13,7 +13,7 @@ pub fn build(b: *std.Build) void {
     // for restricting supported target set are available.
     // On Linux default to musl: this machine's glibc crt1.o carries .sframe
     // relocations Zig 0.16's linker rejects; musl (bundled/static) links
-    // forkpty cleanly. Other hosts build for themselves (macOS/BSD need libutil).
+    // forkpty cleanly. Other hosts build for themselves (BSD needs libutil).
     // `-Dtarget=...` still overrides.
     const host = @import("builtin");
     const target = b.standardTargetOptions(.{
@@ -187,10 +187,10 @@ pub fn build(b: *std.Build) void {
     // and reading its source code will allow you to master it.
 }
 
-/// forkpty lives in libutil on BSD (not Darwin; macOS has it in libSystem).
+/// forkpty lives in libutil on BSD.
 fn linkPlatformLibs(step: *std.Build.Step.Compile, target: std.Build.ResolvedTarget) void {
     const tag = target.result.os.tag;
-    if (tag.isBSD() and !tag.isDarwin()) {
+    if (tag.isBSD()) {
         step.root_module.linkSystemLibrary("util", .{});
     }
 }

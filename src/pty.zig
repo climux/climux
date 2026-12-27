@@ -19,8 +19,7 @@ const AF_UNIX: c_int = 1;
 const SOCK_STREAM: c_int = 1;
 const un_path_max = @sizeOf(std.posix.sockaddr.un) - @offsetOf(std.posix.sockaddr.un, "path");
 const TIOCGWINSZ = std.posix.T.IOCGWINSZ;
-// Darwin's std.c.T defines only the get counterpart.
-const TIOCSWINSZ = if (@hasDecl(std.posix.T, "IOCSWINSZ")) std.posix.T.IOCSWINSZ else 0x80087467;
+const TIOCSWINSZ = std.posix.T.IOCSWINSZ;
 extern "c" fn socket(domain: c_int, ty: c_int, protocol: c_int) c_int;
 extern "c" fn bind(fd: c_int, addr: *const std.posix.sockaddr.un, len: std.posix.socklen_t) c_int;
 extern "c" fn listen(fd: c_int, backlog: c_int) c_int;
@@ -30,7 +29,6 @@ extern "c" fn chmod(path: [*:0]const u8, mode: u32) c_int;
 extern "c" fn umask(mask: c_uint) c_uint;
 extern "c" fn pipe(fds: *[2]c_int) c_int;
 extern "c" fn getenv(name: [*:0]const u8) ?[*:0]u8;
-extern "c" fn proc_pidinfo(pid: c_int, flavor: c_int, arg: u64, buffer: *anyopaque, buffersize: c_int) c_int;
 
 fn setCloexec(fd: c_int) void {
     _ = std.c.fcntl(fd, @as(c_int, std.posix.F.SETFD), @as(c_int, std.posix.FD_CLOEXEC));
@@ -43,7 +41,7 @@ fn setNonblock(fd: c_int) void {
     _ = std.c.fcntl(fd, @as(c_int, std.posix.F.SETFL), @as(c_int, @bitCast(@as(u32, @bitCast(o)))));
 }
 
-// ioctl request numbers are unsigned long on Darwin; std.c.ioctl takes c_int.
+// std.c.ioctl takes c_int request numbers; truncate wider platform constants.
 fn ioctlReq(req: usize) c_int {
     return @bitCast(@as(u32, @truncate(req)));
 }
@@ -245,7 +243,7 @@ pub fn connectUnix(path: []const u8) !i32 {
     return fd;
 }
 
-// macOS has no MSG_NOSIGNAL; SIGPIPE must be ignored there instead (see ignoreSigpipe).
+// Platforms without MSG_NOSIGNAL rely on ignoreSigpipe() (see main).
 const no_signal: c_int = if (@hasDecl(std.posix.MSG, "NOSIGNAL")) std.posix.MSG.NOSIGNAL else 0;
 /// Bound blocking sends so one stalled peer cannot wedge the server forever.
 pub fn setSendTimeout(fd: i32, seconds: isize) void {
@@ -325,25 +323,10 @@ pub fn selfExePath(buf: []u8) ?[]u8 {
             if (n <= 0) return null;
             return buf[0..@intCast(n)];
         },
-        .macos, .ios, .tvos, .watchos, .visionos, .maccatalyst => {
-            var cap: u32 = @intCast(buf.len);
-            if (c._NSGetExecutablePath(buf.ptr, &cap) != 0) return null;
-            return std.mem.sliceTo(buf, 0);
-        },
         // shortcut: BSD needs sysctl(KERN_PROC_PATHNAME); add when a BSD host exists
         else => return null,
     }
 }
-
-// XNU proc_info.h layout: vinfo_stat (112) + vi_type/vi_pad/fsid (16) + MAXPATHLEN.
-const VnodeInfoPath = extern struct {
-    stat: [112]u8,
-    vi_type: c_int,
-    vi_pad: c_int,
-    vi_fsid: [2]c_int,
-    path: [1024]u8,
-};
-const ProcVnodePathInfo = extern struct { cdir: VnodeInfoPath, rdir: VnodeInfoPath };
 
 pub fn readCwd(alloc: std.mem.Allocator, pid: i32) ?[]u8 {
     switch (builtin.os.tag) {
@@ -358,14 +341,6 @@ pub fn readCwd(alloc: std.mem.Allocator, pid: i32) ?[]u8 {
             const n = c.readlink(@ptrCast(&z), &out, out.len);
             if (n <= 0) return null;
             return alloc.dupe(u8, out[0..@intCast(n)]) catch null;
-        },
-        .macos, .ios, .tvos, .watchos, .visionos, .maccatalyst => {
-            var info: ProcVnodePathInfo = undefined;
-            const n = proc_pidinfo(pid, 9, 0, &info, @sizeOf(ProcVnodePathInfo)); // PROC_PIDVNODEPATHINFO
-            if (n <= 0) return null;
-            const p = std.mem.sliceTo(&info.cdir.path, 0);
-            if (p.len == 0 or p[0] != '/') return null; // reject a layout mismatch
-            return alloc.dupe(u8, p) catch null;
         },
         // shortcut: no BSD cwd reader; restored panes start in the server cwd
         else => return null,

@@ -9,6 +9,7 @@ const server_mod = @import("server.zig");
 const client = @import("client.zig");
 const cli = @import("args");
 const mcp = @import("mcp.zig");
+const service = @import("service.zig");
 
 const version = @import("build_options").version;
 
@@ -26,7 +27,7 @@ fn getApp(ctx: *cli.Context) *App {
 }
 
 pub fn main(init: std.process.Init) void {
-    pty.ignoreSigpipe(); // Darwin has no MSG_NOSIGNAL; a closed peer must not kill us
+    pty.ignoreSigpipe(); // a closed peer must not kill us
     const alloc = init.gpa;
     var it = std.process.Args.Iterator.init(init.minimal.args);
     _ = it.next() orelse "climux";
@@ -129,10 +130,31 @@ pub fn main(init: std.process.Init) void {
     // version is handled by the command tree; keep it off the server path
     if (items.len > 0 and std.mem.eql(u8, items[0], "mcp")) {
         var read_only = false;
-        for (items[1..]) |a| if (std.mem.eql(u8, a, "--read-only")) { read_only = true; };
+        var token: ?[]const u8 = null;
+        var allow_list = std.ArrayList([]const u8).empty;
+        defer allow_list.deinit(alloc);
+        var mi: usize = 1;
+        while (mi < items.len) : (mi += 1) {
+            const arg = items[mi];
+            if (std.mem.eql(u8, arg, "--")) continue;
+            if (std.mem.eql(u8, arg, "--read-only")) { read_only = true; }
+            else if (std.mem.eql(u8, arg, "--allow-tool") and mi + 1 < items.len) { mi += 1; allow_list.append(alloc, items[mi]) catch oom(); }
+            else if (std.mem.startsWith(u8, arg, "--allow-tool=")) { allow_list.append(alloc, arg["--allow-tool=".len..]) catch oom(); }
+            else if (std.mem.eql(u8, arg, "--token") and mi + 1 < items.len) { mi += 1; token = items[mi]; }
+            else if (std.mem.startsWith(u8, arg, "--token=")) { token = arg["--token=".len..]; }
+            else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
+                std.debug.print("usage: climux mcp [--read-only] [--allow-tool NAME]... [--token TOKEN]\n", .{});
+                return;
+            } else {
+                std.debug.print("climux: mcp: unknown argument '{s}'\n", .{arg});
+                std.process.exit(1);
+            }
+        }
+        if (token == null) token = init.environ_map.get("CLIMUX_MCP_TOKEN");
         const sock = pty.socketPathNamed(alloc, socket_name, socket_path_opt) catch |e| die(e);
         client.ensureServer(alloc, sock) catch |e| die(e);
-        mcp.run(init.io, alloc, sock, read_only) catch |e| die(e);
+        const allow: ?[]const []const u8 = if (allow_list.items.len > 0) allow_list.items else null;
+        mcp.run(init.io, alloc, sock, read_only, allow, token) catch |e| die(e);
         return;
     }
     const wants_help = items.len > 0 and (std.mem.eql(u8, items[0], "help") or std.mem.eql(u8, items[0], "--help") or std.mem.eql(u8, items[0], "-h"));
@@ -808,6 +830,38 @@ fn runPaneCapture(ctx: *cli.Context) !u8 {
     if (save_path.len > 0) try dir.appendSlice(a.alloc, save_path);
     return try client.runCommandWithDir(a.alloc, a.sock_path, .capture_pane, t, dir.items);
 }
+fn runPaneWaitIdle(ctx: *cli.Context) !u8 {
+    const a = getApp(ctx);
+    var t: []const u8 = a.default_target;
+    var timeout_ms: u32 = 5000;
+    var i: usize = 0;
+    const pos = ctx.positionals;
+    while (i < pos.len) : (i += 1) {
+        const p = pos[i];
+        if (std.mem.eql(u8, p, "--timeout") and i + 1 < pos.len) {
+            i += 1;
+            timeout_ms = std.fmt.parseInt(u32, pos[i], 10) catch { std.debug.print("climux: invalid timeout '{s}'\n", .{pos[i]}); return 1; };
+        } else if (std.mem.startsWith(u8, p, "--timeout=")) {
+            timeout_ms = std.fmt.parseInt(u32, p["--timeout=".len..], 10) catch { std.debug.print("climux: invalid timeout '{s}'\n", .{p}); return 1; };
+        } else if (std.mem.eql(u8, p, "--")) {
+            continue;
+        } else if (p.len > 0 and p[0] != '-') {
+            t = p;
+        }
+    }
+    if (timeout_ms > 600000) timeout_ms = 600000;
+    var tbuf: [16]u8 = undefined;
+    const ts = std.fmt.bufPrint(&tbuf, "{d}", .{timeout_ms}) catch "5000";
+    return try client.runCommandWithDir(a.alloc, a.sock_path, .wait_idle, t, ts);
+}
+fn runEvents(ctx: *cli.Context) !u8 {
+    const a = getApp(ctx);
+    if (ctx.positionals.len > 0) {
+        std.debug.print("climux: events takes no arguments\n", .{});
+        return 1;
+    }
+    return try client.runEvents(a.alloc, a.sock_path);
+}
 fn runPaneId(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
     const t = if (ctx.positionals.len > 0) ctx.positionals[0] else a.default_target;
@@ -1178,6 +1232,33 @@ const server_reload = cli.Command{ .name = "reload", .about = "Reload config in 
 const server_path = cli.Command{ .name = "path", .about = "Print socket path", .run = runServerPath };
 const server_status = cli.Command{ .name = "status", .about = "Check if server is running", .run = runServerStatus };
 const server_info_cmd = cli.Command{ .name = "info", .about = "Show server version, pid and counts", .run = runServerInfo };
+const service_install_cmd = cli.Command{ .name = "install", .about = "Install and enable the systemd user service", .run = runServiceInstall };
+const service_uninstall_cmd = cli.Command{ .name = "uninstall", .about = "Disable and remove the systemd user service", .run = runServiceUninstall };
+const service_status_cmd = cli.Command{ .name = "status", .about = "Show service install and server run state", .run = runServiceStatus };
+
+fn runServiceInstall(ctx: *cli.Context) !u8 {
+    const a = getApp(ctx);
+    if (ctx.positionals.len > 0) { std.debug.print("climux: unknown argument '{s}'\n", .{ctx.positionals[0]}); return 1; }
+    var exe_buf: [4096]u8 = undefined;
+    const exe = pty.selfExePath(&exe_buf) orelse { std.debug.print("climux: service: cannot determine executable path\n", .{}); return 1; };
+    return try service.install(a.alloc, a.init.io, a.init.environ_map, exe);
+}
+fn runServiceUninstall(ctx: *cli.Context) !u8 {
+    const a = getApp(ctx);
+    if (ctx.positionals.len > 0) { std.debug.print("climux: unknown argument '{s}'\n", .{ctx.positionals[0]}); return 1; }
+    return try service.uninstall(a.alloc, a.init.io, a.init.environ_map);
+}
+fn runServiceStatus(ctx: *cli.Context) !u8 {
+    const a = getApp(ctx);
+    if (ctx.positionals.len > 0) { std.debug.print("climux: unknown argument '{s}'\n", .{ctx.positionals[0]}); return 1; }
+    return try service.status(a.alloc, a.init.io, a.init.environ_map, a.sock_path);
+}
+fn runService(ctx: *cli.Context) !u8 {
+    _ = ctx;
+    std.debug.print("climux: unknown command 'service'\n", .{});
+    try service_cmd.printHelp();
+    return 1;
+}
 
 fn runServerPath(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
@@ -1347,6 +1428,7 @@ const set_alias_cmd = cli.Command{ .name = "set", .about = "Set a config key: se
 const show_alias_cmd = cli.Command{ .name = "show", .about = "Show config: show [KEY...]", .run = runShowAlias };
 // tmux-style top-level aliases
 const kill_server_alias = cli.Command{ .name = "kill-server", .about = "Stop server", .run = runServerKill };
+const events_cmd = cli.Command{ .name = "events", .about = "Stream server events as JSON lines", .run = runEvents };
 const ls_alias = cli.Command{ .name = "ls", .about = "List sessions", .run = runSessionList };
 const list_sessions_alias = cli.Command{ .name = "list-sessions", .about = "List sessions", .run = runSessionList };
 const detach_client_alias = cli.Command{ .name = "detach-client", .about = "Detach attached clients", .run = runSessionDetach };
@@ -1412,18 +1494,29 @@ const pane_select = cli.Command{ .name = "select", .about = "Select pane: pane s
 const pane_send = cli.Command{ .name = "send", .about = "Send text: pane send [-t TARGET] TEXT...", .run = runPaneSend };
 const pane_capture = cli.Command{ .name = "capture", .about = "Capture pane text: pane capture [TARGET]", .run = runPaneCapture };
 const pane_id = cli.Command{ .name = "id", .about = "Print active pane id: pane id [TARGET]", .run = runPaneId };
+const pane_wait_idle = cli.Command{ .name = "wait-idle", .about = "Wait for pane output to settle: pane wait-idle [--timeout MS] [TARGET]", .run = runPaneWaitIdle };
 const pane_title = cli.Command{ .name = "title", .about = "Print active pane title: pane title [TARGET]", .run = runPaneTitle };
 const pane_rename = cli.Command{ .name = "rename", .about = "Rename pane: pane rename TARGET [NEW-NAME]", .run = runPaneRename };
 const pane_path = cli.Command{ .name = "path", .about = "Print active pane path: pane path [TARGET]", .run = runPanePath };
 const pane_pid = cli.Command{ .name = "pid", .about = "Print active pane pid: pane pid [TARGET]", .run = runPanePid };
 
 const window_cmd = cli.Command{ .name = "window", .about = "Manage windows", .run = runWindow, .on_unknown_command = unknownWindow, .commands = &.{ &window_new, &window_list, &window_kill, &window_select, &window_id, &window_name_cmd, &window_rename, &window_next, &window_prev, &window_last, &window_respawn, &window_monitor, &window_remain, &window_sync, &window_rotate, &window_layout, &window_move, &window_swap } };
-const pane_cmd = cli.Command{ .name = "pane", .about = "Manage panes", .run = runPane, .on_unknown_command = unknownPane, .commands = &.{ &pane_list, &pane_kill, &pane_select, &pane_send, &pane_capture, &pane_id, &pane_title, &pane_rename, &pane_path, &pane_pid, &pane_swap, &pane_resize, &pane_split, &pane_break, &pane_join, &pane_pipe, &pane_respawn, &pane_last, &pane_zoom, &pane_clear, &pane_copy_mode, &pane_paste, &pane_copy_exit, &pane_search_next, &pane_search_prev } };
+const pane_cmd = cli.Command{ .name = "pane", .about = "Manage panes", .run = runPane, .on_unknown_command = unknownPane, .commands = &.{ &pane_list, &pane_kill, &pane_select, &pane_send, &pane_capture, &pane_id, &pane_title, &pane_rename, &pane_path, &pane_pid, &pane_swap, &pane_resize, &pane_split, &pane_break, &pane_join, &pane_pipe, &pane_respawn, &pane_last, &pane_zoom, &pane_clear, &pane_copy_mode, &pane_paste, &pane_copy_exit, &pane_search_next, &pane_search_prev, &pane_wait_idle } };
+
+const service_cmd = cli.Command{
+    .name = "service",
+    .about = "Manage systemd user service",
+    .run = runService,
+    .on_unknown_command = unknownService,
+    .commands = &.{ &service_install_cmd, &service_uninstall_cmd, &service_status_cmd },
+};
+
+fn unknownService(cmd: *const cli.Command, name: []const u8) anyerror!u8 { std.debug.print("climux: unknown command 'service {s}'\n", .{name}); try cmd.printHelp(); return 1; }
 
 const root = cli.Command{
     .name = "climux",
     .about = "Terminal multiplexer",
     .run = runDefault,
     .on_unknown_command = unknownRoot,
-    .commands = &.{ &session_cmd, &attach_cmd, &window_cmd, &pane_cmd, &client_cmd, &buffer_cmd, &server_cmd, &layout_cmd, &version_cmd, &run_shell_cmd, &list_commands_cmd, &completion_cmd, &wait_for_cmd, &if_shell_cmd, &source_file_top_cmd, &set_alias_cmd, &show_alias_cmd, &kill_server_alias, &ls_alias, &list_sessions_alias, &detach_client_alias },
+    .commands = &.{ &session_cmd, &attach_cmd, &window_cmd, &pane_cmd, &client_cmd, &buffer_cmd, &server_cmd, &layout_cmd, &version_cmd, &run_shell_cmd, &list_commands_cmd, &completion_cmd, &wait_for_cmd, &if_shell_cmd, &source_file_top_cmd, &set_alias_cmd, &show_alias_cmd, &kill_server_alias, &ls_alias, &list_sessions_alias, &detach_client_alias, &events_cmd, &service_cmd },
 };

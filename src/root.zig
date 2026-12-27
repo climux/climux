@@ -9,6 +9,8 @@ pub const layout = @import("layout.zig");
 pub const pty = @import("pty.zig");
 pub const server = @import("server.zig");
 pub const client = @import("client.zig");
+pub const mcp = @import("mcp.zig");
+pub const service = @import("service.zig");
 
 test {
     std.testing.refAllDecls(@This());

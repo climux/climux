@@ -21,6 +21,7 @@ pub const Tag = enum(u8) {
     mouse = 28, // client->server: [u8 kind][u8 button][u8 mods][u16 x][u16 y]
     search = 30, // client->server: [u8 dir][query bytes] dir:0=next 1=prev
     reload_config = 35, // server->client: reload config
+    event = 36, // server->client: JSON event line for `climux events`
     _,
 };
 
@@ -161,6 +162,8 @@ pub const CmdKind = enum(u8) {
     restore_state = 35, // reload persisted state (skip existing session names)
     reload_config = 36, // broadcast config reload to clients
     list_json = 37, // JSON dump of sessions/windows/panes
+    wait_idle = 38, // name = target, dir = timeout_ms; replies when pane is quiet
+    events = 39, // stream server events as JSON lines (no result, stays open)
 };
 
 /// Semantic mouse event carried by Tag.mouse:

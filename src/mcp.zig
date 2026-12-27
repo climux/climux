@@ -36,7 +36,20 @@ fn toolOk(w: *std.Io.Writer, id: std.json.Value, text: []const u8) !void {
     try w.flush();
 }
 
-fn runTool(w: *std.Io.Writer, alloc: std.mem.Allocator, sock_path: []const u8, id: std.json.Value, name: []const u8, args: std.json.ObjectMap, read_only: bool) !void {
+fn toolAllowed(allow: ?[]const []const u8, name: []const u8) bool {
+    const list = allow orelse return true;
+    for (list) |a| if (std.mem.eql(u8, a, name)) return true;
+    return false;
+}
+
+fn requestToken(params: ?std.json.ObjectMap) ?[]const u8 {
+    const p = params orelse return null;
+    const meta_v = p.get("_meta") orelse return null;
+    const meta = switch (meta_v) { .object => |o| o, else => return null };
+    return getStr(meta, "token");
+}
+
+fn runTool(w: *std.Io.Writer, alloc: std.mem.Allocator, sock_path: []const u8, id: std.json.Value, name: []const u8, args: std.json.ObjectMap, read_only: bool, allow: ?[]const []const u8) !void {
     var known = false;
     for (tools) |t| {
         if (std.mem.eql(u8, t.name, name)) {
@@ -45,9 +58,9 @@ fn runTool(w: *std.Io.Writer, alloc: std.mem.Allocator, sock_path: []const u8, i
             break;
         }
     }
-    if (!known) {
-        if (read_only) { try toolOk(w, id, "denied: unknown tool in read-only mode"); return; }
-        try toolOk(w, id, "unknown tool"); return;
+    if (!known or !toolAllowed(allow, name)) {
+        if (read_only) { try toolOk(w, id, "denied: unknown or disallowed tool in read-only mode"); return; }
+        try toolOk(w, id, "denied: unknown or disallowed tool"); return;
     }
     if (std.mem.eql(u8, name, "list_panes")) {
         const r = client.runCommandCapture(alloc, sock_path, .list_json, "") catch |e| { try toolOk(w, id, @errorName(e)); return; };
@@ -88,12 +101,13 @@ fn runTool(w: *std.Io.Writer, alloc: std.mem.Allocator, sock_path: []const u8, i
     }
 }
 
-pub fn run(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, read_only: bool) !void {
+pub fn run(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, read_only: bool, allow: ?[]const []const u8, token: ?[]const u8) !void {
     var in_buf: [1024 * 64]u8 = undefined;
     var stdin_r = std.Io.File.stdin().reader(io, &in_buf);
     var out_buf: [1024 * 16]u8 = undefined;
     var stdout_w = std.Io.File.stdout().writer(io, &out_buf);
     const w = &stdout_w.interface;
+    var initialized = false;
 
     while (true) {
         const line = stdin_r.interface.takeDelimiterExclusive('\n') catch |e| switch (e) {
@@ -112,32 +126,66 @@ pub fn run(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, read_onl
         const obj = rootv.object;
         const id = obj.get("id") orelse .null;
         const method = getStr(obj, "method") orelse continue;
+        const params_v = obj.get("params") orelse std.json.Value.null;
+        const params_obj: ?std.json.ObjectMap = switch (params_v) { .object => |o| o, else => null };
+        if (token) |want| {
+            if (!std.mem.eql(u8, method, "notifications/initialized")) {
+                const got = requestToken(params_obj) orelse "";
+                if (!std.mem.eql(u8, got, want)) {
+                    if (obj.get("id") != null) try sendErr(w, id, -32001, "unauthorized");
+                    continue;
+                }
+            }
+        }
         if (std.mem.eql(u8, method, "initialize")) {
+            initialized = true;
             try w.writeAll("{\"jsonrpc\":\"2.0\",\"id\":");
             try std.json.Stringify.value(id, .{}, w);
             try w.writeAll(",\"result\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"climux\",\"version\":\"0.1.0\"}}}\n");
             try w.flush();
         } else if (std.mem.eql(u8, method, "notifications/initialized")) {
             // no response
+        } else if (std.mem.eql(u8, method, "ping")) {
+            try w.writeAll("{\"jsonrpc\":\"2.0\",\"id\":");
+            try std.json.Stringify.value(id, .{}, w);
+            try w.writeAll(",\"result\":{}}\n");
+            try w.flush();
         } else if (std.mem.eql(u8, method, "tools/list")) {
+            if (!initialized) { try sendErr(w, id, -32002, "Server not initialized"); continue; }
             try w.writeAll("{\"jsonrpc\":\"2.0\",\"id\":");
             try std.json.Stringify.value(id, .{}, w);
             try w.writeAll(",\"result\":{\"tools\":[");
-            for (tools, 0..) |t, i| {
-                if (i > 0) try w.writeByte(',');
+            var first = true;
+            for (tools) |t| {
+                if (!toolAllowed(allow, t.name)) continue;
+                if (!first) try w.writeByte(',');
+                first = false;
                 try w.print("{{\"name\":\"{s}\",\"description\":\"{s}\",\"inputSchema\":{s}}}", .{ t.name, t.desc, t.schema });
             }
             try w.writeAll("]}}\n");
             try w.flush();
         } else if (std.mem.eql(u8, method, "tools/call")) {
-            const params_v = obj.get("params") orelse std.json.Value.null;
-            const params = switch (params_v) { .object => |o| o, else => std.json.ObjectMap{} };
+            if (!initialized) { try sendErr(w, id, -32002, "Server not initialized"); continue; }
+            const params = params_obj orelse std.json.ObjectMap{};
             const tname = getStr(params, "name") orelse { try sendErr(w, id, -32602, "missing tool name"); continue; };
             const args_v = params.get("arguments") orelse std.json.Value.null;
             const targs = switch (args_v) { .object => |o| o, else => std.json.ObjectMap{} };
-            try runTool(w, alloc, sock_path, id, tname, targs, read_only);
+            try runTool(w, alloc, sock_path, id, tname, targs, read_only, allow);
         } else if (obj.get("id") != null) {
             try sendErr(w, id, -32601, "Method not found");
         }
     }
+}
+
+
+test "mcp allowlist filters tools and token lookup reads _meta" {
+    try std.testing.expect(toolAllowed(null, "list_panes"));
+    const allow = [_][]const u8{ "list_panes", "read_pane_output" };
+    try std.testing.expect(toolAllowed(&allow, "list_panes"));
+    try std.testing.expect(!toolAllowed(&allow, "close_pane"));
+    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"_meta\":{\"token\":\"abc\"}}", .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    try std.testing.expectEqualStrings("abc", requestToken(obj).?);
+    try std.testing.expect(requestToken(null) == null);
 }

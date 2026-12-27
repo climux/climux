@@ -14,7 +14,7 @@ climux
 - **One binary, three roles.** `climux` is the attached client, the one-shot command client, and the `server start` daemon. No separate install steps.
 - **Sessions that stay alive.** Detach and come back later; the server owns the PTYs.
 - **Feels familiar.** `Ctrl-A` prefix, splits, windows, copy mode, status line, mouse, command prompt — the muscle memory mostly transfers.
-- **Small and honest.** Linux/macOS/FreeBSD, single static-ish Zig binary, no plugin runtime. Built for the common case, not every tmux corner.
+- **Small and honest.** Linux/FreeBSD, single static-ish Zig binary, no plugin runtime. Built for the common case, not every tmux corner.
 - **Good terminal behavior.** 256-color + truecolor, alt-screen TUIs, scrollback, search, bracketed paste, mouse forwarding, DEC line-drawing boxes.
 
 ## Install
@@ -25,7 +25,7 @@ curl -fsSL https://raw.githubusercontent.com/climux/climux/master/install.sh | s
 
 Installs the latest release to `$HOME/.local/bin` (`INSTALL_DIR` overrides).
 
-Release targets: `x86_64-linux-musl`, `aarch64-linux-musl`, `x86_64-macos`, `aarch64-macos`, `x86_64-freebsd`, `aarch64-freebsd`.
+Release targets: `x86_64-linux-musl`, `aarch64-linux-musl`, `x86_64-freebsd`, `aarch64-freebsd`.
 
 ## 30-second start
 
@@ -47,8 +47,9 @@ Multiple clients can attach to the same session (shared view/input; sized to the
 - `session new|list|kill|has|rename|name|group|detach`
 - `attach [NAME] [-d|-r]`
 - `window new|list|kill|select|rename|monitor|remain|sync|rotate|layout|move|swap|respawn`
-- `pane split|list|kill|select|send|capture|rename|resize|zoom|swap|join|break|pipe|respawn|copy-mode|paste`
+- `pane split|list|kill|select|send|capture|rename|resize|zoom|swap|join|break|pipe|respawn|copy-mode|paste|wait-idle`
 - `buffer list|show|save|load|clear`, `client list`, `server start|status|info|path|kill|restart`
+- `service install|uninstall|status` (systemd user unit), `events` (JSON event stream)
 - `layout new|use|list`, `config set|get|list|unset|reset|which|edit|bind|unbind|source-file|path`
 - `env list|set|unset`, `set KEY VALUE`, `show [KEY...]`, `wait-for NAME [lock|unlock]`
 - `run-shell [-b] CMD`, `completion bash|zsh`, `source-file PATH`
@@ -96,7 +97,7 @@ Prefix is `Ctrl-A` (change with `climux config set prefix C-b`).
 
 Line editing: `Ctrl-A`/`Ctrl-E` home/end, `Ctrl-K`/`Ctrl-U` kill to end/start, `Ctrl-W` delete word, `Tab` completes the command. `Ctrl-P`/`Ctrl-N` recall older/newer commands, and `Ctrl-R` starts a reverse history search (type to narrow, `Ctrl-R` again for an older match, `Enter` accepts, `Esc` cancels).
 
-`choose-session` and `choose-window` open the session and window pickers from the prompt (same as `prefix+s` / `prefix+w`). In a picker, type to filter, arrows move, `Enter` selects, `Esc` closes; in the window picker `Ctrl-X` kills the selected window.
+`choose-session` and `choose-window` open the session and window pickers from the prompt (same as `prefix+s` / `prefix+w`). In a picker, type to fuzzy-filter, arrows move, `Enter` selects, `Esc` closes; in the window picker `Ctrl-X` kills the selected window.
 
 ## Mouse
 
@@ -134,9 +135,9 @@ Status tokens: `#S` session, `#W` window, `#I` index, `#P` pane, `#T` title, `#H
 
 Resize: `prefix + H/J/K/L` (repeatable within 500ms, no re-prefix) or Shift+arrows. Mouse drag on a border resizes splits.
 
-Copy/mouse: mouse is on by default (click focus, drag select, wheel scroll copy mode, right-click menus). `copy-on-select on` yanks on mouse release. Yank goes to server buffer + OSC 52 + `xclip`/`xsel`/`wl-copy`/`pbcopy` when available.
+Copy/mouse: mouse is on by default (click focus, drag select, wheel scroll copy mode, right-click menus). `copy-on-select on` yanks on mouse release. Yank goes to server buffer + OSC 52 + `xclip`/`xsel`/`wl-copy` when available.
 
-`~/.config/climux/autostart` is an optional POSIX shell hook run on client/argv invocations (not by `server start`; `CLIMUX_HOOK=1` prevents re-entry).
+`~/.config/climux/autostart` is an optional POSIX shell hook run on client/argv invocations (not by `server start`; `CLIMUX_HOOK=1` prevents re-entry). Pane-exit/bell hooks also receive `CLIMUX_SESSION`, `CLIMUX_PANE_ID`, `CLIMUX_HOOK` and (on exit) `CLIMUX_EXIT_CODE`, with a 30s runtime cap.
 
 ## Build from source
 
@@ -162,7 +163,7 @@ Grounded in tmux's change history, but kept small:
 
 ## Notes
 
-- Platforms: Linux, macOS, FreeBSD. Windows not supported.
+- Platforms: Linux, FreeBSD. macOS and Windows not supported.
 - Socket: `CLIMUX_SOCKET` or `$XDG_RUNTIME_DIR/climux-<uid>.sock` or `/tmp/climux-<uid>.sock`.
 - Panes use `config shell`, else `$SHELL`, else `/bin/bash`.
 - climux is intentionally small; it covers the core multiplexer workflow, not every tmux feature.

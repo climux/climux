@@ -14,6 +14,14 @@ const c = std.c;
 const Tag = protocol.Tag;
 
 extern "c" fn time(t: ?*i64) i64;
+extern "c" var environ: [*:null]?[*:0]u8;
+
+fn exitCodeOf(status_raw: c_int) i32 {
+    const st: u32 = @bitCast(status_raw);
+    if (c.W.IFEXITED(st)) return @intCast(c.W.EXITSTATUS(st));
+    if (c.W.IFSIGNALED(st)) return -@as(i32, @intCast(@intFromEnum(c.W.TERMSIG(st))));
+    return 0;
+}
 
 fn nowMs() i64 {
     var ts: std.c.timespec = undefined;
@@ -50,6 +58,7 @@ const Pane = struct {
     comm_cache: []u8 = &.{},
     comm_cache_ts: i64 = 0,
     sync_started_ms: i64 = 0,
+    last_output_ms: i64 = 0,
 };
 const Window = struct {
     tree: *layout.Node,
@@ -198,8 +207,10 @@ const Client = struct {
     greeted: bool = false,
     close_after: bool = false,
     copy_on_select: bool = false,
+    events: bool = false,
 };
 
+const IdleWaiter = struct { fd: i32, pane_id: u32, deadline_ms: i64, quiet_ms: i64 = 120 };
 const SelRect = struct { x0: usize, x1: usize, y0: usize, y1: usize };
 const VPos = struct { row: usize, col: usize };
 
@@ -653,6 +664,7 @@ pub const Server = struct {
     hook_bell: []const u8 = "",
     sock_path: []const u8 = "",
     channels: std.ArrayList(Channel) = .empty, // wait-for
+    idle_waiters: std.ArrayList(IdleWaiter) = .empty, // wait-idle
     io: std.Io = undefined,
 
     /// Write to a client; on failure (e.g. the send timeout of a stalled peer)
@@ -824,7 +836,7 @@ pub const Server = struct {
         try grid.enableHistory(); // scrollback lives only in server-side grids
         const p = try s.alloc.create(Pane);
         errdefer s.alloc.destroy(p);
-        p.* = .{ .id = id, .pid = sp.pid, .fd = sp.fd, .grid = grid, .session = sess, .window = win };
+        p.* = .{ .id = id, .pid = sp.pid, .fd = sp.fd, .grid = grid, .session = sess, .window = win, .last_output_ms = nowMs() };
         try s.panes.append(s.alloc, p);
         return p;
     }
@@ -2811,7 +2823,7 @@ pub const Server = struct {
                     .send_keys => {
                         const t = s.resolveTarget(h.name) orelse { s.sendText(cl.fd, .err, "no such target"); cl.close_after = true; return; };
                         const p = t.pane orelse { s.sendText(cl.fd, .err, "no such pane"); cl.close_after = true; return; };
-                        if (!p.dead and h.dir.len > 0) pty.writeAllWait(p.fd, h.dir, 100);
+                        if (!p.dead and h.dir.len > 0) { pty.writeAllWait(p.fd, h.dir, 100); p.last_output_ms = nowMs(); }
                         s.sendText(cl.fd, .result, "ok");
                         cl.close_after = true;
                     },
@@ -3097,6 +3109,25 @@ pub const Server = struct {
                         }
                         s.sendText(cl.fd, .result, "ok");
                         cl.close_after = true;
+                    },
+                    .wait_idle => {
+                        const t = s.resolveTarget(if (h.name.len > 0) h.name else "default") orelse { s.sendText(cl.fd, .err, "no such target"); cl.close_after = true; return; };
+                        const p = t.pane orelse { s.sendText(cl.fd, .err, "no such pane"); cl.close_after = true; return; };
+                        const timeout_ms = std.fmt.parseInt(i64, h.dir, 10) catch 5000;
+                        if (p.dead or nowMs() - p.last_output_ms >= 120) {
+                            s.sendText(cl.fd, .result, "idle");
+                            cl.close_after = true;
+                            return;
+                        }
+                        s.idle_waiters.append(s.alloc, .{ .fd = cl.fd, .pane_id = p.id, .deadline_ms = nowMs() + @max(@min(timeout_ms, 600000), 0) }) catch {
+                            s.sendText(cl.fd, .err, "out of memory");
+                            cl.close_after = true;
+                            return;
+                        };
+                    },
+                    .events => {
+                        cl.events = true;
+                        cl.close_after = false;
                     },
                     .server_info => {
                         var wins: usize = 0;
@@ -3581,6 +3612,12 @@ pub const Server = struct {
                 if (ch.waiters.items[i] == cl.fd) _ = ch.waiters.swapRemove(i) else i += 1;
             }
         }
+        {
+            var i: usize = 0;
+            while (i < s.idle_waiters.items.len) {
+                if (s.idle_waiters.items[i].fd == cl.fd) _ = s.idle_waiters.swapRemove(i) else i += 1;
+            }
+        }
         s.saveState();
         pty.closeFd(cl.fd);
         if (cl.session_name) |name| s.alloc.free(name);
@@ -3845,17 +3882,45 @@ pub const Server = struct {
         if (max_id >= s.next_pane) s.next_pane = max_id + 1;
     }
 
-    fn runHook(_: *Server, cmd: []const u8) void {
+    const HookCtx = struct {
+        session: []const u8 = "",
+        pane_id: u32 = 0,
+        exit_code: ?i32 = null,
+        kind: []const u8 = "",
+    };
+
+    fn runHook(s: *Server, cmd: []const u8, ctx: HookCtx) void {
         if (cmd.len == 0) return;
-        const pid = c.fork();
-        if (pid != 0) return; // parent or error; SIGCHLD will reap
         var buf: [1024]u8 = undefined;
         const n = @min(cmd.len, buf.len - 1);
         @memcpy(buf[0..n], cmd[0..n]);
         buf[n] = 0;
+
+        var sess_buf: [320]u8 = undefined;
+        var pane_buf: [64]u8 = undefined;
+        var exit_buf: [64]u8 = undefined;
+        var kind_buf: [64]u8 = undefined;
+        const sess_env = std.fmt.bufPrintZ(&sess_buf, "CLIMUX_SESSION={s}", .{ctx.session}) catch null;
+        const pane_env = std.fmt.bufPrintZ(&pane_buf, "CLIMUX_PANE_ID={d}", .{ctx.pane_id}) catch null;
+        const exit_env = if (ctx.exit_code) |ec| (std.fmt.bufPrintZ(&exit_buf, "CLIMUX_EXIT_CODE={d}", .{ec}) catch null) else null;
+        const kind_env = std.fmt.bufPrintZ(&kind_buf, "CLIMUX_HOOK={s}", .{ctx.kind}) catch null;
+
+        // Build envp before fork: inherited env plus hook context vars.
+        var env_list = std.ArrayList(?[*:0]const u8).empty;
+        defer env_list.deinit(s.alloc);
+        var it: usize = 0;
+        while (environ[it]) |e| : (it += 1) env_list.append(s.alloc, @ptrCast(e)) catch return;
+        if (sess_env) |v| env_list.append(s.alloc, @ptrCast(v.ptr)) catch return;
+        if (pane_env) |v| env_list.append(s.alloc, @ptrCast(v.ptr)) catch return;
+        if (exit_env) |v| env_list.append(s.alloc, @ptrCast(v.ptr)) catch return;
+        if (kind_env) |v| env_list.append(s.alloc, @ptrCast(v.ptr)) catch return;
+        env_list.append(s.alloc, null) catch return;
+
+        const pid = c.fork();
+        if (pid != 0) return; // parent or error; SIGCHLD will reap
+        _ = std.c.alarm(30); // bounded hook runtime
         const argv = [_:null]?[*:0]const u8{ "/bin/sh", "-c", @ptrCast(&buf), null };
-        const envp = [_:null]?[*:0]const u8{null};
-        _ = std.c.execve("/bin/sh", @ptrCast(&argv), @ptrCast(&envp));
+        _ = std.c.execve("/bin/sh", @ptrCast(&argv), @ptrCast(env_list.items.ptr));
         std.c._exit(127);
     }
 
@@ -3878,12 +3943,71 @@ pub const Server = struct {
                     setDeadTitle(s.alloc, p.grid, status);
                     p.pid = -1;
                     if (p.session.copy) |cp| { if (cp.pane == p.id) p.session.copy = null; }
+                    const ec = exitCodeOf(status);
+                    s.emitEvent("pane-exit", p.session, p, ec);
+                    s.runHook(s.hook_pane_exit, .{ .session = p.session.name, .pane_id = p.id, .exit_code = ec, .kind = "pane-exit" });
                     s.sendSnapshot(p.session) catch {};
                 } else {
-                    s.runHook(s.hook_pane_exit);
+                    const ec = exitCodeOf(status);
+                    s.emitEvent("pane-exit", p.session, p, ec);
+                    s.runHook(s.hook_pane_exit, .{ .session = p.session.name, .pane_id = p.id, .exit_code = ec, .kind = "pane-exit" });
                     s.destroyPane(p, false);
                 }
             }
+        }
+    }
+
+    fn jsonSanitize(src: []const u8, dst: []u8) []const u8 {
+        var n: usize = 0;
+        for (src) |b| {
+            if (b == '"' or b == '\\') {
+                if (n + 2 > dst.len) break;
+                dst[n] = '\\'; dst[n + 1] = b; n += 2;
+            } else {
+                if (n + 1 > dst.len) break;
+                dst[n] = if (b < 0x20) ' ' else b; n += 1;
+            }
+        }
+        return dst[0..n];
+    }
+
+    fn emitEvent(s: *Server, kind: []const u8, sess: *Session, pane: *Pane, exit_code: ?i32) void {
+        var any = false;
+        for (s.clients.items) |cl| if (cl.events) { any = true; break; };
+        if (!any) return;
+        var esc_buf: [280]u8 = undefined;
+        const name = jsonSanitize(sess.name, &esc_buf);
+        var w_idx: usize = 0;
+        for (sess.windows.items, 0..) |w, i| if (w == pane.window) { w_idx = i; break; };
+        var buf: [512]u8 = undefined;
+        const line = if (exit_code) |ec|
+            (std.fmt.bufPrint(&buf, "{{\"event\":\"{s}\",\"session\":\"{s}\",\"window\":{d},\"pane\":{d},\"exit_code\":{d}}}\n", .{ kind, name, w_idx, pane.id, ec }) catch return)
+        else
+            (std.fmt.bufPrint(&buf, "{{\"event\":\"{s}\",\"session\":\"{s}\",\"window\":{d},\"pane\":{d}}}\n", .{ kind, name, w_idx, pane.id }) catch return);
+        for (s.clients.items) |cl| if (cl.events) s.sendFrame(cl.fd, .event, line);
+    }
+
+    fn checkIdleWaiters(s: *Server) void {
+        if (s.idle_waiters.items.len == 0) return;
+        const now = nowMs();
+        var i: usize = 0;
+        while (i < s.idle_waiters.items.len) {
+            const w = s.idle_waiters.items[i];
+            const p = s.findPane(w.pane_id);
+            const done = if (p) |pp| (pp.dead or now - pp.last_output_ms >= w.quiet_ms) else true;
+            if (done) {
+                _ = s.idle_waiters.swapRemove(i);
+                s.sendText(w.fd, .result, "idle");
+                _ = std.c.shutdown(w.fd, std.posix.SHUT.WR);
+                continue;
+            }
+            if (now >= w.deadline_ms) {
+                _ = s.idle_waiters.swapRemove(i);
+                s.sendText(w.fd, .err, "timeout");
+                _ = std.c.shutdown(w.fd, std.posix.SHUT.WR);
+                continue;
+            }
+            i += 1;
         }
     }
 
@@ -3949,7 +4073,8 @@ pub const Server = struct {
                 try kinds.append(s.alloc, 3); try refs.append(s.alloc, fd);
             }
 
-            const nready = std.posix.poll(pollfds.items, 1000) catch continue;
+            const poll_timeout: i32 = if (s.idle_waiters.items.len > 0) 20 else 1000;
+            const nready = std.posix.poll(pollfds.items, poll_timeout) catch continue;
             _ = nready;
             // walk a copy of kinds/refs
             const ks = try s.alloc.dupe(u8, kinds.items);
@@ -4034,17 +4159,21 @@ pub const Server = struct {
                         const sess = p.session;
                         const win = p.window;
                         const is_active_win = (sess.windows.items.len > 0 and sess.windows.items[@min(sess.active_win, sess.windows.items.len - 1)] == win);
-                        if (!is_active_win and win.monitor_activity) win.activity = true;
+                        if (!is_active_win and win.monitor_activity) {
+                            if (!win.activity) { win.activity = true; s.emitEvent("activity", sess, p, null); }
+                        }
                         const had_bel = std.mem.indexOfScalar(u8, data, 0x07) != null;
                         if (had_bel) {
                             const active_pane = s.activePane(sess);
                             if (!is_active_win) {
-                                if (win.monitor_bell) { win.bell = true; s.runHook(s.hook_bell); }
+                                if (win.monitor_bell) { win.bell = true; s.runHook(s.hook_bell, .{ .session = sess.name, .pane_id = p.id, .kind = "bell" }); }
                             } else if (active_pane == p) {
                                 for (s.clients.items) |cl| if (attachedTo(cl, sess)) s.sendFrame(cl.fd, .bell, "");
                             }
+                            s.emitEvent("bell", sess, p, null);
                         }
                         win.last_output = time(null);
+                        p.last_output_ms = nowMs();
                         s.resp_scratch.clearRetainingCapacity();
                         const total_before: u64 = if (p.grid.history) |h| h.total else 0;
                         const sync_before = p.grid.sync_update;
@@ -4054,7 +4183,8 @@ pub const Server = struct {
                             p.grid.notify = false;
                             if (!had_bel and is_active_win and s.activePane(sess) == p) {
                                 for (s.clients.items) |cl| if (attachedTo(cl, sess)) s.sendFrame(cl.fd, .bell, "");
-                            } else if (win.monitor_bell) { win.bell = true; s.runHook(s.hook_bell); }
+                            } else if (win.monitor_bell) { win.bell = true; s.runHook(s.hook_bell, .{ .session = sess.name, .pane_id = p.id, .kind = "bell" }); }
+                            if (!had_bel) s.emitEvent("bell", sess, p, null);
                         }
                         if (p.grid.clipboard) |clip| {
                             p.grid.clipboard = null;
@@ -4104,6 +4234,7 @@ pub const Server = struct {
                 }
                 if (s.exit) break;
             }
+            s.checkIdleWaiters();
             if (s.state_interval_s > 0) {
                 const now = time(null);
                 const elapsed = now - s.last_state_save;
@@ -4122,6 +4253,7 @@ pub const Server = struct {
             ch.waiters.deinit(s.alloc);
         }
         s.channels.deinit(s.alloc);
+        s.idle_waiters.deinit(s.alloc);
         for (s.panes.items) |p| { pty.closeFd(p.fd); if (p.pid > 0) pty.killPid(p.pid, 9); }
         for (s.clients.items) |cl| pty.closeFd(cl.fd);
         pty.closeFd(listener);
@@ -6121,7 +6253,7 @@ test "integration: restart restores session/layout/cwd/scrollback from state fil
     const state_path = std.fmt.bufPrint(&state_buf, "/tmp/climux-it-persist-{d}/state.bin", .{pty.myPid()}) catch unreachable;
 
     const expected_cwd = pty.readCwd(alloc, pty.myPid()) orelse switch (@import("builtin").os.tag) {
-        .linux, .macos => return error.NoCwd,
+        .linux => return error.NoCwd,
         else => return error.SkipZigTest,
     };
     defer alloc.free(expected_cwd);
