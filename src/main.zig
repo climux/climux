@@ -121,7 +121,7 @@ pub fn main(init: std.process.Init) void {
             base_state;
         var extra_env = std.ArrayList(pty.EnvEntry).empty;
         for (file_cfg.env) |e| extra_env.append(arena_alloc, .{ .name = e.name, .value = e.value }) catch oom();
-        var srv = server_mod.Server{ .alloc = aa, .shell = shell, .version = version, .history_limit = @intCast(file_cfg.history_limit), .base_index = file_cfg.base_index, .extra_env = extra_env.items, .state_path = state_path, .state_interval_s = file_cfg.state_interval, .hook_pane_exit = file_cfg.hook_pane_exit, .hook_bell = file_cfg.hook_bell, .io = init.io };
+        var srv = server_mod.Server{ .alloc = aa, .shell = shell, .version = version, .history_limit = @intCast(file_cfg.history_limit), .base_index = file_cfg.base_index, .extra_env = extra_env.items, .state_path = state_path, .state_interval_s = file_cfg.state_interval, .hook_pane_exit = file_cfg.hook_pane_exit, .hook_bell = file_cfg.hook_bell, .resize_policy = file_cfg.resize_policy, .io = init.io };
         srv.runSocket(sock) catch |e| die(e);
         return;
     }
@@ -152,11 +152,13 @@ pub fn main(init: std.process.Init) void {
         }
     }
     if (!wants_help and items.len > 0 and std.mem.eql(u8, items[0], "list")) {
-        var json = false;
-        for (items[1..]) |a| if (std.mem.eql(u8, a, "--json")) { json = true; };
-        if (json) {
+        if (items.len == 2 and std.mem.eql(u8, items[1], "--json")) {
             const code = client.runCommand(alloc, sock_path, .list_json, "") catch |e| die(e);
             std.process.exit(code);
+        }
+        if (items.len > 1 and std.mem.eql(u8, items[1], "--json")) {
+            std.debug.print("climux: list --json takes no arguments\n", .{});
+            std.process.exit(1);
         }
     }
     var target_buf: [24]u8 = undefined;
@@ -527,13 +529,13 @@ fn runSessionNew(ctx: *cli.Context) !u8 {
     if (wt.len > 0) {
         var safe: [128]u8 = undefined;
         var sn: usize = 0;
-        for (wt) |ch| { if (sn >= safe.len) break; safe[sn] = if (std.ascii.isAlphanumeric(ch) or ch == '-' or ch == '_' or ch == '.') ch else '-'; sn += 1; }
+        for (wt) |ch| { if (sn >= safe.len) break; safe[sn] = if (std.ascii.isAlphanumeric(ch) or ch == '-' or ch == '_' or ch == '.' or ch == '/') ch else '-'; sn += 1; }
         const base = try std.fmt.allocPrint(a.alloc, ".climux-worktrees/{s}", .{safe[0..sn]});
         dir_owned = base;
         std.Io.Dir.cwd().access(a.init.io, base, .{}) catch {
-            const cmd = try std.fmt.allocPrint(a.alloc, "mkdir -p .climux-worktrees && git worktree add {s} {s} 2>/dev/null || git worktree add -b {s} {s}", .{ base, wt, safe[0..sn], base });
-            defer a.alloc.free(cmd);
-            _ = std.process.run(a.alloc, a.init.io, .{ .argv = &.{ "sh", "-c", cmd } }) catch {};
+            _ = std.process.run(a.alloc, a.init.io, .{ .argv = &.{ "git", "worktree", "add", base, wt } }) catch {
+                _ = std.process.run(a.alloc, a.init.io, .{ .argv = &.{ "git", "worktree", "add", "-b", safe[0..sn], base, wt } }) catch {};
+            };
         };
         dir = base;
     }
@@ -576,8 +578,8 @@ fn runSessionKill(ctx: *cli.Context) !u8 {
     const clean = ctx.flagBool("clean-worktree");
     const wt_dir = ctx.flag("directory") orelse "";
     if (clean) {
-        const dir = if (wt_dir.len > 0) wt_dir else ".";
-        const r = std.process.run(a.alloc, a.init.io, .{ .argv = &.{ "git", "-C", dir, "status", "--porcelain" } }) catch { std.debug.print("climux: cannot check worktree\n", .{}); return 1; };
+        if (wt_dir.len == 0) { std.debug.print("climux: --clean-worktree requires -d <worktree-dir>\n", .{}); return 1; }
+        const r = std.process.run(a.alloc, a.init.io, .{ .argv = &.{ "git", "-C", wt_dir, "status", "--porcelain" } }) catch { std.debug.print("climux: cannot check worktree\n", .{}); return 1; };
         defer a.alloc.free(r.stdout);
         defer a.alloc.free(r.stderr);
         if (std.mem.trim(u8, r.stdout, " \t\r\n").len > 0) {
@@ -587,7 +589,7 @@ fn runSessionKill(ctx: *cli.Context) !u8 {
     }
     const rc = try client.runCommand(a.alloc, a.sock_path, .kill_session, ctx.positionals[0]);
     if (rc != 0) return rc;
-    if (clean and wt_dir.len > 0) {
+    if (clean) {
         const r2 = std.process.run(a.alloc, a.init.io, .{ .argv = &.{ "git", "worktree", "remove", wt_dir } }) catch { std.debug.print("climux: worktree remove failed\n", .{}); return 1; };
         defer a.alloc.free(r2.stdout);
         defer a.alloc.free(r2.stderr);

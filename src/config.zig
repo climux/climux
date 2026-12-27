@@ -34,6 +34,7 @@ pub const Config = struct {
     state_interval: u16 = 60, // seconds; 0 disables periodic state save
     hook_pane_exit: []const u8 = "",
     hook_bell: []const u8 = "",
+    resize_policy: u8 = 0, // 0 smallest, 1 largest, 2 latest
     binds: [256]?BindAction = [_]?BindAction{null} ** 256, // prefix table
     root_binds: [256]?BindAction = [_]?BindAction{null} ** 256, // root table (-n)
     copy_binds: [256]?BindAction = [_]?BindAction{null} ** 256, // copy-mode table
@@ -454,6 +455,8 @@ fn applyKv(cfg: *Config, key: []const u8, v: []const u8) void {
         cfg.hook_pane_exit = v;
     } else if (std.mem.eql(u8, key, "hook-bell")) {
         cfg.hook_bell = v;
+    } else if (std.mem.eql(u8, key, "resize-policy")) {
+        cfg.resize_policy = if (std.mem.eql(u8, v, "largest")) 1 else if (std.mem.eql(u8, v, "latest")) 2 else 0;
     }
 }
 
@@ -712,6 +715,8 @@ pub fn read(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Enviro
     if (cfg.theme.ptr != def.theme.ptr) cfg.theme = alloc.dupe(u8, cfg.theme) catch def.theme;
     if (cfg.status_left.ptr != def.status_left.ptr) cfg.status_left = alloc.dupe(u8, cfg.status_left) catch def.status_left;
     if (cfg.status_right.ptr != def.status_right.ptr) cfg.status_right = alloc.dupe(u8, cfg.status_right) catch def.status_right;
+    if (cfg.hook_pane_exit.ptr != def.hook_pane_exit.ptr) cfg.hook_pane_exit = alloc.dupe(u8, cfg.hook_pane_exit) catch def.hook_pane_exit;
+    if (cfg.hook_bell.ptr != def.hook_bell.ptr) cfg.hook_bell = alloc.dupe(u8, cfg.hook_bell) catch def.hook_bell;
     const env_entries = parseEnvEntries(alloc, merged);
     if (env_entries.len > 0) {
         // replace (not just discard) the setenv-derived entries: name/value are owned dupes
@@ -890,6 +895,11 @@ fn validValue(key: []const u8, v: []const u8) bool {
         const n = std.fmt.parseInt(u16, v, 10) catch return false;
         return n <= 3600;
     }
+    if (std.mem.eql(u8, key, "resize-policy")) return std.mem.eql(u8, v, "smallest") or std.mem.eql(u8, v, "largest") or std.mem.eql(u8, v, "latest");
+    if (std.mem.eql(u8, key, "hook-pane-exit") or std.mem.eql(u8, key, "hook-bell")) {
+        for (v) |b| if (b == 0 or b == '\n' or b == '\r') return false;
+        return true;
+    }
     if (isBindKey(key)) return parseActionName(v) != null or isNoneAction(v);
     if (isEnvKey(key)) {
         for (v) |b| if (b == 0 or b == '\n' or b == '\r') return false;
@@ -1016,6 +1026,12 @@ fn showCfg(io: std.Io, out: std.Io.File, cfg: *const Config, key: ?[]const u8) !
             try out.writeStreamingAll(io, std.fmt.bufPrint(&nbuf, "{d}", .{cfg.status_interval}) catch "15");
         } else if (std.mem.eql(u8, k, "state-interval")) {
             try out.writeStreamingAll(io, std.fmt.bufPrint(&nbuf, "{d}", .{cfg.state_interval}) catch "60");
+        } else if (std.mem.eql(u8, k, "resize-policy")) {
+            try out.writeStreamingAll(io, switch (cfg.resize_policy) { 1 => "largest", 2 => "latest", else => "smallest" });
+        } else if (std.mem.eql(u8, k, "hook-pane-exit")) {
+            try out.writeStreamingAll(io, cfg.hook_pane_exit);
+        } else if (std.mem.eql(u8, k, "hook-bell")) {
+            try out.writeStreamingAll(io, cfg.hook_bell);
         } else if (isBindKey(k)) {
             const table: Table = if (std.mem.startsWith(u8, k, "bindn")) .root else if (std.mem.startsWith(u8, k, "bindc")) .copy_mode else .prefix;
             const bt = bindTableConst(cfg, table);
@@ -1078,6 +1094,12 @@ fn showCfg(io: std.Io, out: std.Io.File, cfg: *const Config, key: ?[]const u8) !
         try out.writeStreamingAll(io, std.fmt.bufPrint(&nbuf, "{d}", .{cfg.status_interval}) catch "15");
         try out.writeStreamingAll(io, "\nstate-interval=");
         try out.writeStreamingAll(io, std.fmt.bufPrint(&nbuf, "{d}", .{cfg.state_interval}) catch "60");
+        try out.writeStreamingAll(io, "\nresize-policy=");
+        try out.writeStreamingAll(io, switch (cfg.resize_policy) { 1 => "largest", 2 => "latest", else => "smallest" });
+        try out.writeStreamingAll(io, "\nhook-pane-exit=");
+        try out.writeStreamingAll(io, cfg.hook_pane_exit);
+        try out.writeStreamingAll(io, "\nhook-bell=");
+        try out.writeStreamingAll(io, cfg.hook_bell);
         for (cfg.env) |e| {
             try out.writeStreamingAll(io, "\nenv_");
             try out.writeStreamingAll(io, e.name);
@@ -1875,7 +1897,7 @@ test "runCommand: no path in env: set fails, get/list print defaults" {
     const shell = try captureRun(a, io, &env, &tmp, &.{ "get", "shell" });
     try std.testing.expectEqualStrings("/bin/bash\n", shell);
     const listed = try captureRun(a, io, &env, &tmp, &.{ "list" });
-    try std.testing.expectEqualStrings("prefix=C-a\nshell=/bin/bash\nmouse=on\ncopy-on-select=off\nvisual-bell=off\nhistory-limit=2000\nbase-index=1\ntheme=dark\nborder-style=single\npane-border-status=top\nstatus-position=bottom\nstatus-left=\nstatus-right=\nstatus-interval=15\nstate-interval=60\n", listed);
+    try std.testing.expectEqualStrings("prefix=C-a\nshell=/bin/bash\nmouse=on\ncopy-on-select=off\nvisual-bell=off\nhistory-limit=2000\nbase-index=1\ntheme=dark\nborder-style=single\npane-border-status=top\nstatus-position=bottom\nstatus-left=\nstatus-right=\nstatus-interval=15\nstate-interval=60\nresize-policy=smallest\nhook-pane-exit=\nhook-bell=\n", listed);
 }
 
 test "bind-key command lines and key tables" {
@@ -2056,4 +2078,26 @@ test "runCommand: set/unset on a messy settings file keeps it parseable" {
     const after_unset = try tmp.dir.readFileAlloc(io, "settings", a, .limited(1 << 20));
     try std.testing.expectEqualStrings("/bin/bash", parseOutput(after_unset).shell); // default restored
     try std.testing.expectEqual(@as(u8, 0x03), parseOutput(after_unset).prefix);
+}
+
+
+test "config: resize-policy and hooks parse" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const plen = try tmp.dir.realPath(io, &pbuf);
+    try tmp.dir.writeFile(io, .{ .sub_path = "config", .data = "resize-policy=latest\nhook-pane-exit=echo bye\nhook-bell=echo bell\n" });
+    const cfg_path = try std.fmt.allocPrint(a, "{s}/config", .{pbuf[0..plen]});
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put("XDG_CONFIG_HOME", "/nope");
+    try env.put("CLIMUX_CONFIG", cfg_path);
+    const got = load(a, io, &env);
+    try std.testing.expectEqual(@as(u8, 2), got.resize_policy);
+    try std.testing.expectEqualStrings("echo bye", got.hook_pane_exit);
+    try std.testing.expectEqualStrings("echo bell", got.hook_bell);
 }

@@ -781,16 +781,15 @@ pub const Server = struct {
         var cols: u16 = 0;
         var rows: u16 = 0;
         var any = false;
-        for (s.clients.items) |cl| {
-            if (!attachedTo(cl, sess)) continue;
-            if (!any) {
-                cols = cl.cols;
-                rows = cl.rows;
-                any = true;
-            } else switch (s.resize_policy) {
-                1 => { cols = @max(cols, cl.cols); rows = @max(rows, cl.rows); }, // largest
-                2 => { cols = cl.cols; rows = cl.rows; }, // latest
-                else => { cols = @min(cols, cl.cols); rows = @min(rows, cl.rows); }, // smallest
+        if (s.resize_policy == 2) {
+            var i: usize = s.clients.items.len;
+            while (i > 0) { i -= 1; const cl = s.clients.items[i]; if (attachedTo(cl, sess)) { cols = cl.cols; rows = cl.rows; any = true; break; } }
+        } else {
+            for (s.clients.items) |cl| {
+                if (!attachedTo(cl, sess)) continue;
+                if (!any) { cols = cl.cols; rows = cl.rows; any = true; }
+                else if (s.resize_policy == 1) { cols = @max(cols, cl.cols); rows = @max(rows, cl.rows); }
+                else { cols = @min(cols, cl.cols); rows = @min(rows, cl.rows); }
             }
         }
         if (any) {
@@ -2478,9 +2477,11 @@ pub const Server = struct {
                                 var ids = std.ArrayList(u32).empty;
                                 defer ids.deinit(s.alloc);
                                 layout.collectIds(win.tree, &ids, s.alloc) catch {};
-                                for (ids.items, 0..) |pid, pi| {
+                                var emitted: usize = 0;
+                                for (ids.items) |pid| {
                                     const pane = s.findPane(pid) orelse continue;
-                                    if (pi > 0) try out.append(s.alloc, ',');
+                                    if (emitted > 0) try out.append(s.alloc, ',');
+                                    emitted += 1;
                                     const cwd = s.paneCwd(pane);
                                     const cmd = s.paneComm(pane);
                                     const active = win.active_pane == pid;
@@ -3734,15 +3735,16 @@ pub const Server = struct {
     fn restoreState(s: *Server) void {
         if (s.state_path.len == 0) return;
         const snap = state_mod.load(s.alloc, s.io, s.state_path) orelse return;
-        // snap memory is owned by s.alloc (arena) - no need to free explicitly
+        defer state_mod.freeSnapshot(s.alloc, snap);
         var max_id: u32 = 0;
         for (snap.sessions) |ss| {
             var exists = false;
             for (s.sessions.items) |ex| { if (std.mem.eql(u8, ex.name, ss.name)) { exists = true; break; } }
-            if (exists) continue;
+            if (exists) { std.debug.print("climux: restore: skip existing session '{s}'\n", .{ss.name}); continue; }
             const sess = s.alloc.create(Session) catch continue;
+            const name = s.alloc.dupe(u8, ss.name) catch { s.alloc.destroy(sess); continue; };
             sess.* = .{
-                .name = s.alloc.dupe(u8, ss.name) catch continue,
+                .name = name,
                 .group = if (ss.group.len > 0) (s.alloc.dupe(u8, ss.group) catch &.{}) else &.{},
                 .cols = if (ss.cols == 0) 80 else ss.cols,
                 .rows = if (ss.rows == 0) 24 else ss.rows,
@@ -4037,7 +4039,7 @@ pub const Server = struct {
                         if (had_bel) {
                             const active_pane = s.activePane(sess);
                             if (!is_active_win) {
-                                if (win.monitor_bell) win.bell = true;
+                                if (win.monitor_bell) { win.bell = true; s.runHook(s.hook_bell); }
                             } else if (active_pane == p) {
                                 for (s.clients.items) |cl| if (attachedTo(cl, sess)) s.sendFrame(cl.fd, .bell, "");
                             }
@@ -4052,7 +4054,7 @@ pub const Server = struct {
                             p.grid.notify = false;
                             if (!had_bel and is_active_win and s.activePane(sess) == p) {
                                 for (s.clients.items) |cl| if (attachedTo(cl, sess)) s.sendFrame(cl.fd, .bell, "");
-                            } else if (!had_bel and win.monitor_bell) win.bell = true;
+                            } else if (win.monitor_bell) { win.bell = true; s.runHook(s.hook_bell); }
                         }
                         if (p.grid.clipboard) |clip| {
                             p.grid.clipboard = null;
@@ -4104,7 +4106,8 @@ pub const Server = struct {
             }
             if (s.state_interval_s > 0) {
                 const now = time(null);
-                if (now - s.last_state_save >= @as(i64, s.state_interval_s)) {
+                const elapsed = now - s.last_state_save;
+                if (elapsed < 0 or elapsed >= @as(i64, s.state_interval_s)) {
                     s.saveState();
                     s.last_state_save = now;
                 }

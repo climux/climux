@@ -260,11 +260,13 @@ pub fn runCommandWithDir(alloc: std.mem.Allocator, sock_path: []const u8, cmd: p
     }
 }
 
-pub fn runCommandCapture(alloc: std.mem.Allocator, sock_path: []const u8, cmd: protocol.CmdKind, name: []const u8) ![]u8 {
+pub fn runCommandCapture(alloc: std.mem.Allocator, sock_path: []const u8, cmd: protocol.CmdKind, name: []const u8) !CommandCapture {
     return runCommandCaptureWithDir(alloc, sock_path, cmd, name, "");
 }
 
-pub fn runCommandCaptureWithDir(alloc: std.mem.Allocator, sock_path: []const u8, cmd: protocol.CmdKind, name: []const u8, dir: []const u8) ![]u8 {
+pub const CommandCapture = struct { ok: bool, text: []u8 };
+
+pub fn runCommandCaptureWithDir(alloc: std.mem.Allocator, sock_path: []const u8, cmd: protocol.CmdKind, name: []const u8, dir: []const u8) !CommandCapture {
     try ensureServer(alloc, sock_path);
     const fd = try pty.connectUnix(sock_path);
     defer pty.closeFd(fd);
@@ -275,8 +277,8 @@ pub fn runCommandCaptureWithDir(alloc: std.mem.Allocator, sock_path: []const u8,
     while (true) {
         if (try protocol.parseFrame(buf.items)) |f| {
             switch (f.tag) {
-                .result => return try alloc.dupe(u8, f.payload),
-                .err => return error.CommandFailed,
+                .result => return .{ .ok = true, .text = try alloc.dupe(u8, f.payload) },
+                .err => return .{ .ok = false, .text = try alloc.dupe(u8, f.payload) },
                 else => {},
             }
             try buf.replaceRange(alloc, 0, f.consumed, &.{});
@@ -3003,7 +3005,7 @@ const Client = struct {
             var n: usize = 0;
             var x: usize = 0;
             while (x < p.w and n < line_buf.len) : (x += 1) {
-                const cell = p.grid.cellAt(x, y);
+                const cell = if (p.copy_offset > 0) p.grid.viewCell(x, y, p.copy_offset) else p.grid.cellAt(x, y);
                 line_buf[n] = if (cell.cp > 0 and cell.cp < 0x7f) @intCast(cell.cp) else ' ';
                 n += 1;
             }
@@ -4150,15 +4152,18 @@ fn statusPad(avail: usize, label_len: usize, show: usize) usize {
             try out.appendSlice(self.alloc, "\x1b[0m");
         }
         if (self.hint_mode) {
+            const ap = self.activePane();
             const hyoff: u16 = if (self.status_top) 1 else 0;
+            const px: u16 = if (ap) |p| p.x else 0;
+            const py: u16 = if (ap) |p| p.y else 0;
             var hi: usize = 0;
             while (hi < self.hint_matches.items.len) : (hi += 1) {
                 const hm = self.hint_matches.items[hi];
                 var lbuf: [2]u8 = undefined;
                 const lab = Client.hintLabel(hi, &lbuf);
                 if (self.hint_filter_len > 0 and !std.mem.startsWith(u8, lab, self.hint_filter[0..self.hint_filter_len])) continue;
-                const row: u16 = hyoff + hm.y + 1;
-                const col: u16 = hm.x + 1;
+                const row: u16 = hyoff + py + hm.y + 1;
+                const col: u16 = px + hm.x + 1;
                 if (row == 0 or row > self.rows or col == 0 or col > self.cols) continue;
                 const seq = std.fmt.bufPrint(&tmp, "\x1b[{d};{d}H\x1b[30;43;1m{s}\x1b[0m", .{ row, col, lab }) catch continue;
                 try out.appendSlice(self.alloc, seq);
@@ -6034,8 +6039,17 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
                         const new_cfg = config.read(alloc, io, env);
                         cl.binds = new_cfg.binds;
                         cl.copy_binds = new_cfg.copy_binds;
+                        cl.root_binds = new_cfg.root_binds;
                         cl.prefix_byte = new_cfg.prefix;
                         cl.visual_bell = new_cfg.visual_bell;
+                        cl.mouse = new_cfg.mouse;
+                        cl.theme = new_cfg.theme;
+                        cl.pane_border_status = new_cfg.pane_border_status;
+                        cl.status_top = new_cfg.status_position == 1;
+                        cl.status_left = new_cfg.status_left;
+                        cl.status_right = new_cfg.status_right;
+                        cl.status_interval = new_cfg.status_interval;
+                        cl.base_index = new_cfg.base_index;
                         cl.drawAll() catch {};
                     },
                     else => {},

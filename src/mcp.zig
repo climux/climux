@@ -2,15 +2,15 @@ const std = @import("std");
 const protocol = @import("protocol.zig");
 const client = @import("client.zig");
 
-const Tool = struct { name: []const u8, desc: []const u8, mut: bool };
+const Tool = struct { name: []const u8, desc: []const u8, mut: bool, schema: []const u8 };
 
 const tools = [_]Tool{
-    .{ .name = "list_panes", .desc = "List sessions/windows/panes as JSON", .mut = false },
-    .{ .name = "create_pane", .desc = "Create a new window/pane in a session", .mut = true },
-    .{ .name = "send_input", .desc = "Send keys/text to a pane", .mut = true },
-    .{ .name = "read_pane_output", .desc = "Capture pane output", .mut = false },
-    .{ .name = "close_pane", .desc = "Kill a pane", .mut = true },
-    .{ .name = "wait_for_prompt", .desc = "Wait briefly for pane idle", .mut = false },
+    .{ .name = "list_panes", .desc = "List sessions/windows/panes as JSON", .mut = false, .schema = "{\"type\":\"object\",\"properties\":{}}" },
+    .{ .name = "create_pane", .desc = "Create a new window/pane in a session", .mut = true, .schema = "{\"type\":\"object\",\"properties\":{\"session\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"}}}" },
+    .{ .name = "send_input", .desc = "Send keys/text to a pane", .mut = true, .schema = "{\"type\":\"object\",\"properties\":{\"pane\":{\"type\":\"string\"},\"keys\":{\"type\":\"string\"}},\"required\":[\"keys\"]}" },
+    .{ .name = "read_pane_output", .desc = "Capture pane output", .mut = false, .schema = "{\"type\":\"object\",\"properties\":{\"pane\":{\"type\":\"string\"},\"lines\":{\"type\":\"string\"}}}" },
+    .{ .name = "close_pane", .desc = "Kill a pane", .mut = true, .schema = "{\"type\":\"object\",\"properties\":{\"pane\":{\"type\":\"string\"}}}" },
+    .{ .name = "wait_for_prompt", .desc = "Wait briefly for pane idle", .mut = false, .schema = "{\"type\":\"object\",\"properties\":{\"pane\":{\"type\":\"string\"}}}" },
 };
 
 fn sendErr(w: *std.Io.Writer, id: std.json.Value, code: i32, msg: []const u8) !void {
@@ -37,41 +37,54 @@ fn toolOk(w: *std.Io.Writer, id: std.json.Value, text: []const u8) !void {
 }
 
 fn runTool(w: *std.Io.Writer, alloc: std.mem.Allocator, sock_path: []const u8, id: std.json.Value, name: []const u8, args: std.json.ObjectMap, read_only: bool) !void {
+    var known = false;
     for (tools) |t| {
         if (std.mem.eql(u8, t.name, name)) {
+            known = true;
             if (read_only and t.mut) { try toolOk(w, id, "denied: read-only mode"); return; }
             break;
         }
     }
+    if (!known) {
+        if (read_only) { try toolOk(w, id, "denied: unknown tool in read-only mode"); return; }
+        try toolOk(w, id, "unknown tool"); return;
+    }
     if (std.mem.eql(u8, name, "list_panes")) {
-        const out = client.runCommandCapture(alloc, sock_path, .list_json, "") catch |e| { try toolOk(w, id, @errorName(e)); return; };
-        try toolOk(w, id, out);
+        const r = client.runCommandCapture(alloc, sock_path, .list_json, "") catch |e| { try toolOk(w, id, @errorName(e)); return; };
+        try toolOk(w, id, r.text);
     } else if (std.mem.eql(u8, name, "create_pane")) {
         const session = getStr(args, "session") orelse "default";
-        const out = client.runCommandCapture(alloc, sock_path, .new_window, session) catch |e| { try toolOk(w, id, @errorName(e)); return; };
-        try toolOk(w, id, out);
+        const dir = getStr(args, "cwd") orelse "";
+        const r = client.runCommandCaptureWithDir(alloc, sock_path, .new_window, session, dir) catch |e| { try toolOk(w, id, @errorName(e)); return; };
+        try toolOk(w, id, r.text);
     } else if (std.mem.eql(u8, name, "send_input")) {
         const target = getStr(args, "pane") orelse getStr(args, "session") orelse "default";
         const keys = getStr(args, "keys") orelse getStr(args, "text") orelse "";
-        const out = client.runCommandCaptureWithDir(alloc, sock_path, .send_keys, target, keys) catch |e| { try toolOk(w, id, @errorName(e)); return; };
-        try toolOk(w, id, out);
+        const r = client.runCommandCaptureWithDir(alloc, sock_path, .send_keys, target, keys) catch |e| { try toolOk(w, id, @errorName(e)); return; };
+        try toolOk(w, id, r.text);
     } else if (std.mem.eql(u8, name, "read_pane_output")) {
         const target = getStr(args, "pane") orelse "default";
-        const lines = getStr(args, "lines") orelse "";
-        var dir_buf: [64]u8 = undefined;
-        const dir = if (lines.len > 0) (std.fmt.bufPrint(&dir_buf, "-n {s}", .{lines}) catch "") else "";
-        const out = client.runCommandCaptureWithDir(alloc, sock_path, .capture_pane, target, dir) catch |e| { try toolOk(w, id, @errorName(e)); return; };
-        try toolOk(w, id, out);
+        const lines_s = getStr(args, "lines") orelse "";
+        var dir_buf: [9]u8 = undefined;
+        dir_buf[0] = 0; // plain
+        const nlines: i32 = if (lines_s.len > 0) (std.fmt.parseInt(i32, lines_s, 10) catch 0) else 0;
+        const start: i32 = if (nlines > 0) -nlines else 0;
+        std.mem.writeInt(i32, dir_buf[1..5], start, .little);
+        std.mem.writeInt(i32, dir_buf[5..9], -1, .little);
+        const r = client.runCommandCaptureWithDir(alloc, sock_path, .capture_pane, target, dir_buf[0..]) catch |e| { try toolOk(w, id, @errorName(e)); return; };
+        try toolOk(w, id, r.text);
     } else if (std.mem.eql(u8, name, "close_pane")) {
         const target = getStr(args, "pane") orelse "default";
-        const out = client.runCommandCapture(alloc, sock_path, .kill_pane, target) catch |e| { try toolOk(w, id, @errorName(e)); return; };
-        try toolOk(w, id, out);
+        const r = client.runCommandCapture(alloc, sock_path, .kill_pane, target) catch |e| { try toolOk(w, id, @errorName(e)); return; };
+        try toolOk(w, id, r.text);
     } else if (std.mem.eql(u8, name, "wait_for_prompt")) {
         const target = getStr(args, "pane") orelse "default";
-        const out = client.runCommandCaptureWithDir(alloc, sock_path, .capture_pane, target, "-n 20") catch |e| { try toolOk(w, id, @errorName(e)); return; };
-        try toolOk(w, id, out);
-    } else {
-        try toolOk(w, id, "unknown tool");
+        var dir_buf: [9]u8 = undefined;
+        dir_buf[0] = 0;
+        std.mem.writeInt(i32, dir_buf[1..5], -20, .little);
+        std.mem.writeInt(i32, dir_buf[5..9], -1, .little);
+        const r = client.runCommandCaptureWithDir(alloc, sock_path, .capture_pane, target, dir_buf[0..]) catch |e| { try toolOk(w, id, @errorName(e)); return; };
+        try toolOk(w, id, r.text);
     }
 }
 
@@ -85,7 +98,7 @@ pub fn run(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, read_onl
     while (true) {
         const line = stdin_r.interface.takeDelimiterExclusive('\n') catch |e| switch (e) {
             error.EndOfStream => break,
-            else => return e,
+            else => break,
         };
         if (line.len == 0) continue;
         var parsed = std.json.parseFromSlice(std.json.Value, alloc, line, .{}) catch {
@@ -112,7 +125,7 @@ pub fn run(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, read_onl
             try w.writeAll(",\"result\":{\"tools\":[");
             for (tools, 0..) |t, i| {
                 if (i > 0) try w.writeByte(',');
-                try w.print("{{\"name\":\"{s}\",\"description\":\"{s}\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{}}}}}}", .{ t.name, t.desc });
+                try w.print("{{\"name\":\"{s}\",\"description\":\"{s}\",\"inputSchema\":{s}}}", .{ t.name, t.desc, t.schema });
             }
             try w.writeAll("]}}\n");
             try w.flush();
