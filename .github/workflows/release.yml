@@ -1,8 +1,9 @@
 name: release
 
 on:
-  release:
-    types: [published]
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
 
 permissions:
   contents: write
@@ -25,7 +26,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: ${{ github.event.release.tag_name }}
+          ref: ${{ github.ref }}
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.16.0
@@ -42,7 +43,13 @@ jobs:
           else
             shasum -a 256 climux-${{ matrix.target }}.tar.gz > climux-${{ matrix.target }}.tar.gz.sha256
           fi
+      - name: Ensure release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${{ github.ref_name }}"
+          gh release view "$tag" >/dev/null 2>&1 || gh release create "$tag" --generate-notes --verify-tag || gh release view "$tag" >/dev/null
       - name: Upload
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "${{ github.event.release.tag_name }}" "climux-${{ matrix.target }}.tar.gz" "climux-${{ matrix.target }}.tar.gz.sha256" --clobber
+        run: gh release upload "${{ github.ref_name }}" "climux-${{ matrix.target }}.tar.gz" "climux-${{ matrix.target }}.tar.gz.sha256" --clobber
