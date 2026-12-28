@@ -147,6 +147,7 @@ pub fn encode(alloc: std.mem.Allocator, snap: Snapshot) ![]u8 {
                 if (p.command.len > 256) return error.NameTooLong;
                 if (p.scrollback_text.len > max_file) return error.TooLarge;
                 if (p.hist_cols > max_dim) return error.TooLarge;
+                if (p.hist_cols == 0 and p.hist_cells.len != 0) return error.BadLayout;
                 if (p.hist_cells.len % @max(@as(usize, p.hist_cols), 1) != 0) return error.BadLayout;
                 const hist_len = if (p.hist_cols == 0) 0 else p.hist_cells.len / p.hist_cols;
                 if (hist_len > vt.history_max) return error.TooLarge;
@@ -296,12 +297,32 @@ pub fn decode(alloc: std.mem.Allocator, bytes: []const u8) ?Snapshot {
                         return null;
                     };
                 }
-                const hist_cols = r.u16v() orelse return null;
-                const hist_len = r.u16v() orelse return null;
-                if (hist_cols > max_dim) return null;
-                if (hist_len > vt.history_max) return null;
+                const hist_cols = r.u16v() orelse {
+                    if (command.len > 0) alloc.free(command);
+                    if (scrollback_text.len > 0) alloc.free(scrollback_text);
+                    return null;
+                };
+                const hist_len = r.u16v() orelse {
+                    if (command.len > 0) alloc.free(command);
+                    if (scrollback_text.len > 0) alloc.free(scrollback_text);
+                    return null;
+                };
+                if (hist_cols > max_dim) {
+                    if (command.len > 0) alloc.free(command);
+                    if (scrollback_text.len > 0) alloc.free(scrollback_text);
+                    return null;
+                }
+                if (hist_len > vt.history_max) {
+                    if (command.len > 0) alloc.free(command);
+                    if (scrollback_text.len > 0) alloc.free(scrollback_text);
+                    return null;
+                }
                 const cell_count = @as(usize, hist_cols) * @as(usize, hist_len);
-                if (cell_count > max_file / @sizeOf(Cell)) return null;
+                if (cell_count > max_file / @sizeOf(Cell)) {
+                    if (command.len > 0) alloc.free(command);
+                    if (scrollback_text.len > 0) alloc.free(scrollback_text);
+                    return null;
+                }
 
                 const cwd = alloc.dupe(u8, cwd_bytes) catch {
                     if (command.len > 0) alloc.free(command);
@@ -551,6 +572,47 @@ test "state decode rejects missing/truncated/wrong-magic/wrong-version" {
     @memcpy(junk[0..bytes.len], bytes);
     junk[bytes.len] = 0;
     try std.testing.expect(decode(a, junk) == null);
+}
+
+test "state encode rejects hist_cols=0 with non-empty hist_cells" {
+    const a = std.testing.allocator;
+    const cells = [_]Cell{.{ .cp = 'A', .fg = 0, .bg = 0, .attrs = 0 }};
+    const panes = [_]Pane{.{ .id = 1, .grid_cols = 80, .grid_rows = 24, .cwd = "/x", .hist_cols = 0, .hist_cells = &cells }};
+    const tree = [_]u8{ 0x00, 1, 0, 0, 0 };
+    const windows = [_]Window{.{ .zoomed = false, .active_pane = 1, .tree = &tree, .panes = &panes }};
+    const sessions = [_]Session{.{ .name = "s", .cols = 80, .rows = 24, .active_win = 0, .windows = &windows }};
+    try std.testing.expectError(error.BadLayout, encode(a, .{ .sessions = &sessions }));
+}
+
+test "state decode frees strings on truncated stream" {
+    const a = std.testing.allocator;
+    const cells = [_]Cell{
+        .{ .cp = 'a', .fg = 1, .bg = 2, .attrs = 0 },
+        .{ .cp = 'b', .fg = 1, .bg = 2, .attrs = 0 },
+    };
+    const panes = [_]Pane{.{
+        .id = 7,
+        .grid_cols = 80,
+        .grid_rows = 24,
+        .cwd = "/tmp/work",
+        .command = "echo hello",
+        .scrollback_text = "line one\nline two\n",
+        .hist_cols = 2,
+        .hist_cells = &cells,
+    }};
+    const tree = [_]u8{ 0x00, 7, 0, 0, 0 };
+    const windows = [_]Window{.{ .zoomed = false, .active_pane = 7, .tree = &tree, .panes = &panes, .name = "w" }};
+    const sessions = [_]Session{.{ .name = "s", .group = "grp", .cols = 80, .rows = 24, .active_win = 0, .windows = &windows }};
+    const bytes = try encode(a, .{ .sessions = &sessions });
+    defer a.free(bytes);
+    var i: usize = 0;
+    while (i < bytes.len) : (i += 1) {
+        try std.testing.expect(decode(a, bytes[0..i]) == null);
+    }
+    const got = decode(a, bytes) orelse return error.TestUnexpectedResult;
+    defer freeSnapshot(a, got);
+    try std.testing.expectEqualStrings("echo hello", got.sessions[0].windows[0].panes[0].command);
+    try std.testing.expectEqualStrings("line one\nline two\n", got.sessions[0].windows[0].panes[0].scrollback_text);
 }
 
 test "state save writes mode 0600 atomically and load missing returns null" {

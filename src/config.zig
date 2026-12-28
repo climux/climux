@@ -344,51 +344,53 @@ fn applySetEnv(cfg: *Config, alloc: std.mem.Allocator, toks: []const []const u8,
 }
 
 fn setEnvEntry(cfg: *Config, alloc: std.mem.Allocator, name: []const u8, value: ?[]const u8) void {
-    var list = std.ArrayList(EnvEntry).empty;
-    for (cfg.env) |e| list.append(alloc, e) catch return;
-    if (value) |v| {
-        var replaced = false;
-        for (list.items) |*e| {
-            if (std.mem.eql(u8, e.name, name)) {
-                const n = alloc.dupe(u8, name) catch return;
-                const val = alloc.dupe(u8, v) catch {
-                    alloc.free(n);
-                    return;
-                };
-                alloc.free(e.name);
-                alloc.free(e.value);
-                e.* = .{ .name = n, .value = val };
-                replaced = true;
-                break;
-            }
-        }
-        if (!replaced) {
-            const n = alloc.dupe(u8, name) catch return;
-            const val = alloc.dupe(u8, v) catch {
-                alloc.free(n);
-                return;
-            };
-            list.append(alloc, .{ .name = n, .value = val }) catch {
-                alloc.free(n);
-                alloc.free(val);
-            };
-        }
-    } else {
-        var i: usize = 0;
-        while (i < list.items.len) {
-            if (std.mem.eql(u8, list.items[i].name, name)) {
-                const gone = list.swapRemove(i);
-                alloc.free(gone.name);
-                alloc.free(gone.value);
-            } else i += 1;
-        }
+    var found_idx: ?usize = null;
+    for (cfg.env, 0..) |e, idx| {
+        if (std.mem.eql(u8, e.name, name)) { found_idx = idx; break; }
     }
-    const old = cfg.env;
-    cfg.env = list.toOwnedSlice(alloc) catch {
-        list.deinit(alloc);
+    if (value == null and found_idx == null) return;
+    var new_name: ?[]u8 = null;
+    var new_val: ?[]u8 = null;
+    if (value) |v| {
+        const n = alloc.dupe(u8, name) catch return;
+        const val = alloc.dupe(u8, v) catch {
+            alloc.free(n);
+            return;
+        };
+        new_name = n;
+        new_val = val;
+    }
+    const new_len = if (value != null)
+        (if (found_idx == null) cfg.env.len + 1 else cfg.env.len)
+    else
+        cfg.env.len - 1;
+    const new_slice = alloc.alloc(EnvEntry, new_len) catch {
+        if (new_name) |n| alloc.free(n);
+        if (new_val) |v| alloc.free(v);
         return;
     };
-    if (old.len > 0) alloc.free(old);
+    var out_i: usize = 0;
+    for (cfg.env, 0..) |e, idx| {
+        if (idx == found_idx) {
+            if (new_name) |n| {
+                new_slice[out_i] = .{ .name = n, .value = new_val.? };
+                out_i += 1;
+            }
+            continue;
+        }
+        new_slice[out_i] = e;
+        out_i += 1;
+    }
+    if (value != null and found_idx == null) {
+        new_slice[out_i] = .{ .name = new_name.?, .value = new_val.? };
+        out_i += 1;
+    }
+    if (found_idx) |idx| {
+        alloc.free(cfg.env[idx].name);
+        alloc.free(cfg.env[idx].value);
+    }
+    if (cfg.env.len > 0) alloc.free(cfg.env);
+    cfg.env = new_slice;
 }
 
 fn applyCommandLine(cfg: *Config, alloc: std.mem.Allocator, line: []const u8) void {
@@ -749,6 +751,7 @@ pub fn load(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Enviro
         .argv = &argv,
         .environ_map = &child_env,
         .stdout_limit = .limited(64 * 1024),
+        .stderr_limit = .limited(64 * 1024),
         .timeout = .{ .duration = .{ .raw = std.Io.Duration.fromSeconds(2), .clock = .awake } },
     }) catch |e| {
         warn("evaluation error: {s}", .{@errorName(e)});
@@ -859,6 +862,9 @@ fn knownKey(key: []const u8) bool {
         std.mem.eql(u8, key, "status-right") or
         std.mem.eql(u8, key, "status-interval") or
         std.mem.eql(u8, key, "state-interval") or
+        std.mem.eql(u8, key, "resize-policy") or
+        std.mem.eql(u8, key, "hook-pane-exit") or
+        std.mem.eql(u8, key, "hook-bell") or
         isBindKey(key) or
         isEnvKey(key);
 }
@@ -909,7 +915,7 @@ fn validValue(key: []const u8, v: []const u8) bool {
 }
 
 fn unknownKey(key: []const u8) u8 {
-    std.debug.print("climux: config: unknown key '{s}' (known: prefix, shell, mouse, copy-on-select, visual-bell, history-limit, base-index, theme, border-style, pane-border-status, status-position, status-left, status-right, status-interval, state-interval, bind_<key>, bindn_<key>, bindc_<key>, env_<NAME>)\n", .{key});
+    std.debug.print("climux: config: unknown key '{s}' (known: prefix, shell, mouse, copy-on-select, visual-bell, history-limit, base-index, theme, border-style, pane-border-status, status-position, status-left, status-right, status-interval, state-interval, resize-policy, hook-pane-exit, hook-bell, bind_<key>, bindn_<key>, bindc_<key>, env_<NAME>)\n", .{key});
     return 1;
 }
 
@@ -1427,6 +1433,27 @@ test "setenv replace owns the name and frees the old entry" {
     try std.testing.expectEqual(@as(usize, 1), cfg.env.len);
     try std.testing.expectEqualStrings("FOO", cfg.env[0].name);
     try std.testing.expectEqualStrings("second", cfg.env[0].value);
+}
+
+test "setenv OOM leaves the previous env intact" {
+    const a = std.testing.allocator;
+    var fail: usize = 0;
+    while (true) : (fail += 1) {
+        var fa = std.testing.FailingAllocator.init(a, .{ .fail_index = fail });
+        const al = fa.allocator();
+        var cfg = Config{};
+        setEnvEntry(&cfg, al, "FOO", "first");
+        setEnvEntry(&cfg, al, "BAR", "keep");
+        setEnvEntry(&cfg, al, "FOO", "second");
+        setEnvEntry(&cfg, al, "BAR", null);
+        for (cfg.env) |e| {
+            al.free(e.name);
+            al.free(e.value);
+        }
+        if (cfg.env.len > 0) al.free(cfg.env);
+        try std.testing.expectEqual(fa.allocated_bytes, fa.freed_bytes);
+        if (!fa.has_induced_failure) break;
+    }
 }
 
 test "path precedence: CLIMUX_CONFIG > XDG > HOME, empty treated as unset" {
@@ -2082,6 +2109,9 @@ test "runCommand: set/unset on a messy settings file keeps it parseable" {
 
 
 test "config: resize-policy and hooks parse" {
+    try std.testing.expect(knownKey("resize-policy"));
+    try std.testing.expect(knownKey("hook-pane-exit"));
+    try std.testing.expect(knownKey("hook-bell"));
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();

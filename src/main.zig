@@ -150,7 +150,14 @@ pub fn main(init: std.process.Init) void {
                 std.process.exit(1);
             }
         }
-        if (token == null) token = init.environ_map.get("CLIMUX_MCP_TOKEN");
+        if (token) |t| {
+            if (t.len == 0) {
+                std.debug.print("climux: mcp: --token must not be empty\n", .{});
+                std.process.exit(1);
+            }
+        } else if (init.environ_map.get("CLIMUX_MCP_TOKEN")) |t| {
+            if (t.len > 0) token = t;
+        }
         const sock = pty.socketPathNamed(alloc, socket_name, socket_path_opt) catch |e| die(e);
         client.ensureServer(alloc, sock) catch |e| die(e);
         const allow: ?[]const []const u8 = if (allow_list.items.len > 0) allow_list.items else null;
@@ -160,8 +167,14 @@ pub fn main(init: std.process.Init) void {
     const wants_help = items.len > 0 and (std.mem.eql(u8, items[0], "help") or std.mem.eql(u8, items[0], "--help") or std.mem.eql(u8, items[0], "-h"));
     const skip_server = !wants_help and items.len > 0 and (
         std.mem.eql(u8, items[0], "version") or
+        std.mem.eql(u8, items[0], "service") or
+        std.mem.eql(u8, items[0], "set") or
+        std.mem.eql(u8, items[0], "show") or
+        std.mem.eql(u8, items[0], "source-file") or
+        std.mem.eql(u8, items[0], "completion") or
+        std.mem.eql(u8, items[0], "list-commands") or
         (std.mem.eql(u8, items[0], "server") and items.len >= 2 and (std.mem.eql(u8, items[1], "status") or std.mem.eql(u8, items[1], "path") or std.mem.eql(u8, items[1], "restart"))) or
-        (std.mem.eql(u8, items[0], "layout") and items.len >= 2 and std.mem.eql(u8, items[1], "new"))
+        (std.mem.eql(u8, items[0], "layout") and items.len >= 2 and (std.mem.eql(u8, items[1], "new") or std.mem.eql(u8, items[1], "list")))
     );
 
     const sock_path = if (wants_help) "" else pty.socketPathNamed(alloc, socket_name, socket_path_opt) catch |e| die(e);
@@ -264,6 +277,11 @@ fn validLabel(name: []const u8) bool {
     if (name.len > 64) return false;
     for (name) |b| if (b < 0x20 or b == 0x7f) return false;
     return true;
+}
+fn hasParentRef(path: []const u8) bool {
+    var it = std.mem.splitScalar(u8, path, '/');
+    while (it.next()) |part| if (std.mem.eql(u8, part, "..")) return true;
+    return false;
 }
 
 fn runAttachLoop(a: *App, name: []const u8, detach_others: bool, readonly: bool) !u8 {
@@ -430,7 +448,8 @@ fn runWaitFor(ctx: *cli.Context) !u8 {
     return try client.runCommandWithDir(a.alloc, a.sock_path, .wait_for, "", buf.items);
 }
 
-fn splitCommandLine(line: []const u8, out: [][]const u8) usize {
+fn splitCommandLine(line: []const u8, out: [][]const u8, truncated: *bool) usize {
+    truncated.* = false;
     var n: usize = 0;
     var i: usize = 0;
     while (i < line.len and n < out.len) {
@@ -451,6 +470,8 @@ fn splitCommandLine(line: []const u8, out: [][]const u8) usize {
             n += 1;
         }
     }
+    while (i < line.len and (line[i] == ' ' or line[i] == '\t')) i += 1;
+    if (i < line.len) truncated.* = true;
     return n;
 }
 
@@ -479,7 +500,12 @@ fn runIfShell(ctx: *cli.Context) !u8 {
     };
     const branch: []const u8 = if (ok) ctx.positionals[1] else if (ctx.positionals.len == 3) ctx.positionals[2] else return 0;
     var toks: [32][]const u8 = undefined;
-    const n = splitCommandLine(branch, &toks);
+    var truncated = false;
+    const n = splitCommandLine(branch, &toks, &truncated);
+    if (truncated) {
+        std.debug.print("climux: if-shell: branch command has too many tokens (max 32)\n", .{});
+        return 1;
+    }
     if (n == 0) return 0;
     a.if_depth += 1;
     defer a.if_depth -= 1;
@@ -549,15 +575,33 @@ fn runSessionNew(ctx: *cli.Context) !u8 {
     var dir: []const u8 = ctx.flag("directory") orelse "";
     const wt = ctx.flag("worktree") orelse "";
     if (wt.len > 0) {
+        if (wt[0] == '-' or hasParentRef(wt)) {
+            std.debug.print("climux: bad worktree name '{s}'\n", .{wt});
+            return 1;
+        }
         var safe: [128]u8 = undefined;
         var sn: usize = 0;
         for (wt) |ch| { if (sn >= safe.len) break; safe[sn] = if (std.ascii.isAlphanumeric(ch) or ch == '-' or ch == '_' or ch == '.' or ch == '/') ch else '-'; sn += 1; }
         const base = try std.fmt.allocPrint(a.alloc, ".climux-worktrees/{s}", .{safe[0..sn]});
         dir_owned = base;
         std.Io.Dir.cwd().access(a.init.io, base, .{}) catch {
-            _ = std.process.run(a.alloc, a.init.io, .{ .argv = &.{ "git", "worktree", "add", base, wt } }) catch {
-                _ = std.process.run(a.alloc, a.init.io, .{ .argv = &.{ "git", "worktree", "add", "-b", safe[0..sn], base, wt } }) catch {};
-            };
+            var ok = false;
+            if (std.process.run(a.alloc, a.init.io, .{ .argv = &.{ "git", "worktree", "add", "--", base, wt } })) |r| {
+                defer a.alloc.free(r.stdout);
+                defer a.alloc.free(r.stderr);
+                ok = switch (r.term) { .exited => |code| code == 0, else => false };
+            } else |_| {}
+            if (!ok) {
+                if (std.process.run(a.alloc, a.init.io, .{ .argv = &.{ "git", "worktree", "add", "-b", safe[0..sn], "--", base, wt } })) |r| {
+                    defer a.alloc.free(r.stdout);
+                    defer a.alloc.free(r.stderr);
+                    ok = switch (r.term) { .exited => |code| code == 0, else => false };
+                } else |_| {}
+            }
+            if (!ok) {
+                std.debug.print("climux: failed to create git worktree for '{s}'\n", .{wt});
+                return 1;
+            }
         };
         dir = base;
     }
@@ -604,6 +648,10 @@ fn runSessionKill(ctx: *cli.Context) !u8 {
         const r = std.process.run(a.alloc, a.init.io, .{ .argv = &.{ "git", "-C", wt_dir, "status", "--porcelain" } }) catch { std.debug.print("climux: cannot check worktree\n", .{}); return 1; };
         defer a.alloc.free(r.stdout);
         defer a.alloc.free(r.stderr);
+        if (switch (r.term) { .exited => |code| code != 0, else => true }) {
+            std.debug.print("climux: cannot check worktree\n", .{});
+            return 1;
+        }
         if (std.mem.trim(u8, r.stdout, " \t\r\n").len > 0) {
             std.debug.print("climux: worktree has uncommitted changes; not removing\n", .{});
             return 1;
@@ -615,6 +663,10 @@ fn runSessionKill(ctx: *cli.Context) !u8 {
         const r2 = std.process.run(a.alloc, a.init.io, .{ .argv = &.{ "git", "worktree", "remove", wt_dir } }) catch { std.debug.print("climux: worktree remove failed\n", .{}); return 1; };
         defer a.alloc.free(r2.stdout);
         defer a.alloc.free(r2.stderr);
+        if (switch (r2.term) { .exited => |code| code != 0, else => true }) {
+            std.debug.print("climux: worktree remove failed\n", .{});
+            return 1;
+        }
     }
     return 0;
 }
@@ -794,7 +846,12 @@ fn runPaneSend(ctx: *cli.Context) !u8 {
     const pos = ctx.positionals;
     while (i < pos.len) : (i += 1) {
         const p = pos[i];
-        if (std.mem.eql(u8, p, "-t") and i + 1 < pos.len) { i += 1; t = pos[i]; continue; }
+        if (std.mem.eql(u8, p, "-t")) {
+            if (i + 1 >= pos.len) { std.debug.print("climux: -t needs a value\n", .{}); return 1; }
+            i += 1;
+            t = pos[i];
+            continue;
+        }
         if (std.mem.eql(u8, p, "-l")) continue; // literal (default)
         if (text.items.len > 0) try text.append(a.alloc, ' ');
         try text.appendSlice(a.alloc, p);
@@ -814,11 +871,33 @@ fn runPaneCapture(ctx: *cli.Context) !u8 {
     const pos = ctx.positionals;
     while (i < pos.len) : (i += 1) {
         const p = pos[i];
-        if (std.mem.eql(u8, p, "-e") or std.mem.eql(u8, p, "--escape")) { esc = true; } else if (std.mem.eql(u8, p, "-t") and i + 1 < pos.len) { i += 1; t = pos[i]; }
-        else if ((std.mem.eql(u8, p, "-S") or std.mem.eql(u8, p, "--start")) and i + 1 < pos.len) { i += 1; s_start = std.fmt.parseInt(i32, pos[i], 10) catch 0; have_range = true; }
-        else if ((std.mem.eql(u8, p, "-E") or std.mem.eql(u8, p, "--end")) and i + 1 < pos.len) { i += 1; s_end = std.fmt.parseInt(i32, pos[i], 10) catch 2147483647; have_range = true; }
-        else if ((std.mem.eql(u8, p, "--save") or std.mem.eql(u8, p, "-f")) and i + 1 < pos.len) { i += 1; save_path = pos[i]; have_range = true; }
-        else if (p.len > 0 and p[0] != '-') t = p;
+        if (std.mem.eql(u8, p, "-e") or std.mem.eql(u8, p, "--escape")) { esc = true; }
+        else if (std.mem.eql(u8, p, "-t")) {
+            if (i + 1 >= pos.len) { std.debug.print("climux: -t needs a value\n", .{}); return 1; }
+            i += 1;
+            if (pos[i].len == 0) { std.debug.print("climux: -t needs a non-empty target\n", .{}); return 1; }
+            t = pos[i];
+        } else if (std.mem.eql(u8, p, "-S") or std.mem.eql(u8, p, "--start")) {
+            if (i + 1 >= pos.len) { std.debug.print("climux: {s} needs a value\n", .{p}); return 1; }
+            i += 1;
+            s_start = std.fmt.parseInt(i32, pos[i], 10) catch { std.debug.print("climux: pane capture: invalid start '{s}'\n", .{pos[i]}); return 1; };
+            have_range = true;
+        } else if (std.mem.eql(u8, p, "-E") or std.mem.eql(u8, p, "--end")) {
+            if (i + 1 >= pos.len) { std.debug.print("climux: {s} needs a value\n", .{p}); return 1; }
+            i += 1;
+            s_end = std.fmt.parseInt(i32, pos[i], 10) catch { std.debug.print("climux: pane capture: invalid end '{s}'\n", .{pos[i]}); return 1; };
+            have_range = true;
+        } else if (std.mem.eql(u8, p, "--save") or std.mem.eql(u8, p, "-f")) {
+            if (i + 1 >= pos.len) { std.debug.print("climux: {s} needs a value\n", .{p}); return 1; }
+            i += 1;
+            if (pos[i].len == 0) { std.debug.print("climux: {s} needs a non-empty path\n", .{p}); return 1; }
+            save_path = pos[i];
+            have_range = true;
+        } else if (std.mem.eql(u8, p, "--")) { continue; }
+        else if (p.len > 0 and p[0] == '-') {
+            std.debug.print("climux: pane capture: unknown option '{s}'\n", .{p});
+            return 1;
+        } else if (p.len > 0) t = p;
     }
     if (!have_range and !esc) return try client.runCommand(a.alloc, a.sock_path, .capture_pane, t);
     var dir = std.ArrayList(u8).empty;
@@ -838,7 +917,8 @@ fn runPaneWaitIdle(ctx: *cli.Context) !u8 {
     const pos = ctx.positionals;
     while (i < pos.len) : (i += 1) {
         const p = pos[i];
-        if (std.mem.eql(u8, p, "--timeout") and i + 1 < pos.len) {
+        if (std.mem.eql(u8, p, "--timeout")) {
+            if (i + 1 >= pos.len) { std.debug.print("climux: --timeout needs a value\n", .{}); return 1; }
             i += 1;
             timeout_ms = std.fmt.parseInt(u32, pos[i], 10) catch { std.debug.print("climux: invalid timeout '{s}'\n", .{pos[i]}); return 1; };
         } else if (std.mem.startsWith(u8, p, "--timeout=")) {
@@ -908,6 +988,8 @@ fn runPaneResize(ctx: *cli.Context) !u8 {
     var dir: u8 = 3;
     var pct: u8 = 5;
     var zoom = false;
+    var have_pct = false;
+    var have_target = false;
     var i: usize = 0;
     const pos = ctx.positionals;
     while (i < pos.len) : (i += 1) {
@@ -917,10 +999,32 @@ fn runPaneResize(ctx: *cli.Context) !u8 {
         else if (std.mem.eql(u8, p, "-U")) dir = 2
         else if (std.mem.eql(u8, p, "-R")) dir = 3
         else if (std.mem.eql(u8, p, "-Z")) { zoom = true; }
-        else if ((std.mem.eql(u8, p, "-t")) and i + 1 < pos.len) { i += 1; t = pos[i]; }
+        else if (std.mem.eql(u8, p, "-t")) {
+            if (i + 1 >= pos.len) { std.debug.print("climux: -t needs a value\n", .{}); return 1; }
+            i += 1;
+            if (pos[i].len == 0) { std.debug.print("climux: -t needs a non-empty target\n", .{}); return 1; }
+            t = pos[i];
+            have_target = true;
+        } else if (std.mem.eql(u8, p, "--")) { continue; }
         else if (p.len > 0 and p[0] != '-') {
-            // could be target or percent
-            if (std.fmt.parseInt(u8, p, 10)) |v| { pct = v; } else |_| { t = p; }
+            if (!have_pct) {
+                const v = std.fmt.parseInt(u8, p, 10) catch {
+                    std.debug.print("climux: pane resize: invalid percent '{s}'\n", .{p});
+                    return 1;
+                };
+                if (v == 0 or v > 100) {
+                    std.debug.print("climux: pane resize: percent out of range (1-100): '{s}'\n", .{p});
+                    return 1;
+                }
+                pct = v;
+                have_pct = true;
+            } else if (!have_target) {
+                t = p;
+                have_target = true;
+            } else {
+                std.debug.print("climux: pane resize: too many arguments\n", .{});
+                return 1;
+            }
         }
     }
     if (zoom) {
@@ -946,9 +1050,30 @@ fn runPaneSplit(ctx: *cli.Context) !u8 {
         else if (std.mem.eql(u8, p, "-h")) { vertical = true; }
         else if (std.mem.eql(u8, p, "-b")) { before = true; }
         else if (std.mem.eql(u8, p, "-f")) { full = true; }
-        else if (std.mem.eql(u8, p, "-p") and i + 1 < pos.len) { i += 1; pct = std.fmt.parseInt(u8, pos[i], 10) catch 0; }
-        else if (std.mem.eql(u8, p, "-c") and i + 1 < pos.len) { i += 1; cwd = pos[i]; }
-        else if (std.mem.eql(u8, p, "-t") and i + 1 < pos.len) { i += 1; t = pos[i]; }
+        else if (std.mem.eql(u8, p, "-p")) {
+            if (i + 1 >= pos.len) { std.debug.print("climux: -p needs a value\n", .{}); return 1; }
+            i += 1;
+            const v = std.fmt.parseInt(u8, pos[i], 10) catch {
+                std.debug.print("climux: pane split: invalid percent '{s}'\n", .{pos[i]});
+                return 1;
+            };
+            if (v == 0 or v >= 100) {
+                std.debug.print("climux: pane split: percent out of range (1-99): '{s}'\n", .{pos[i]});
+                return 1;
+            }
+            pct = v;
+        }
+        else if (std.mem.eql(u8, p, "-c")) {
+            if (i + 1 >= pos.len) { std.debug.print("climux: -c needs a value\n", .{}); return 1; }
+            i += 1;
+            cwd = pos[i];
+        }
+        else if (std.mem.eql(u8, p, "-t")) {
+            if (i + 1 >= pos.len) { std.debug.print("climux: -t needs a value\n", .{}); return 1; }
+            i += 1;
+            t = pos[i];
+        }
+        else if (std.mem.eql(u8, p, "--")) { continue; }
         else if (p.len > 0 and p[0] != '-') t = p;
     }
     var buf = std.ArrayList(u8).empty;
@@ -971,21 +1096,40 @@ fn runPaneBreak(ctx: *cli.Context) !u8 {
 }
 fn runPaneJoin(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
-    var src: []const u8 = a.default_target;
-    var dst: ?[]const u8 = null;
+    var explicit_dst: ?[]const u8 = null;
+    var pos_args: [2][]const u8 = undefined;
+    var pos_n: usize = 0;
     var i: usize = 0;
     const pos = ctx.positionals;
     while (i < pos.len) : (i += 1) {
         const p = pos[i];
-        if (std.mem.eql(u8, p, "-t") and i + 1 < pos.len) { i += 1; dst = pos[i]; }
+        if (std.mem.eql(u8, p, "-t")) {
+            if (i + 1 >= pos.len) { std.debug.print("climux: -t needs a value\n", .{}); return 1; }
+            i += 1;
+            if (pos[i].len == 0) { std.debug.print("climux: -t needs a non-empty target\n", .{}); return 1; }
+            explicit_dst = pos[i];
+        }
+        else if (std.mem.eql(u8, p, "--")) { continue; }
         else if (p.len > 0 and p[0] != '-') {
-            if (dst == null) dst = p else src = p;
+            if (pos_n >= pos_args.len) {
+                std.debug.print("climux: pane join: too many arguments\n", .{});
+                return 1;
+            }
+            pos_args[pos_n] = p;
+            pos_n += 1;
         }
     }
-    const d = dst orelse {
+    if (explicit_dst != null and pos_n > 1) {
+        std.debug.print("climux: pane join: too many arguments\n", .{});
+        return 1;
+    }
+    const d = explicit_dst orelse (if (pos_n > 0) pos_args[0] else {
         std.debug.print("usage: climux pane join -t DST [SRC]\n", .{});
         return 2;
-    };
+    });
+    const src: []const u8 = if (explicit_dst != null)
+        (if (pos_n > 0) pos_args[0] else a.default_target)
+    else if (pos_n > 1) pos_args[1] else a.default_target;
     var buf = std.ArrayList(u8).empty;
     defer buf.deinit(a.alloc);
     try buf.append(a.alloc, @intFromEnum(protocol.Action.join_pane));
@@ -1006,9 +1150,17 @@ fn runPanePipe(ctx: *cli.Context) !u8 {
     const pos = ctx.positionals;
     while (i < pos.len) : (i += 1) {
         const p = pos[i];
-        if (std.mem.eql(u8, p, "-t") and i + 1 < pos.len) { i += 1; t = pos[i]; }
+        if (std.mem.eql(u8, p, "-t")) {
+            if (i + 1 >= pos.len) { std.debug.print("climux: -t needs a value\n", .{}); return 1; }
+            i += 1;
+            t = pos[i];
+        }
         else if (p.len > 0 and p[0] != '-') {
-            if (path.len == 0) path = p else t = p;
+            if (path.len == 0) path = p
+            else {
+                std.debug.print("climux: pane pipe: too many arguments\n", .{});
+                return 1;
+            }
         }
     }
     // usage: pane pipe [-t TARGET] [PATH]  (empty PATH stops)
@@ -1068,7 +1220,7 @@ fn runWindowSwap(ctx: *cli.Context) !u8 {
             var b1: [2]u8 = undefined;
             std.mem.writeInt(u16, &b1, idx1, .little);
             try buf.appendSlice(a.alloc, &b1);
-            const t = if (ctx.positionals.len > 2) ctx.positionals[2] else "default";
+            const t = if (ctx.positionals.len > 2) ctx.positionals[2] else a.default_target;
             return try client.runAction(a.alloc, a.sock_path, t, buf.items);
         } else |_| {}
     }

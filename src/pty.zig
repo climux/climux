@@ -320,7 +320,7 @@ pub fn selfExePath(buf: []u8) ?[]u8 {
     switch (builtin.os.tag) {
         .linux => {
             const n = c.readlink("/proc/self/exe", buf.ptr, buf.len);
-            if (n <= 0) return null;
+            if (n <= 0 or n >= buf.len) return null;
             return buf[0..@intCast(n)];
         },
         // shortcut: BSD needs sysctl(KERN_PROC_PATHNAME); add when a BSD host exists

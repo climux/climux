@@ -308,21 +308,46 @@ pub const History = struct {
     pub fn resizeNoReflow(h: *History, new_cols: usize) !void {
         const nc = @max(new_cols, 1);
         if (nc == h.cols) return;
+        if (h.len == 0) {
+            h.cols = nc;
+            return;
+        }
+        var any = false;
+        for (0..h.len) |i| {
+            if (h.slots[h.slotIdx(i)].cells.len > nc) {
+                any = true;
+                break;
+            }
+        }
+        if (!any) {
+            h.cols = nc;
+            return;
+        }
+        // Allocate every truncated line before replacing any retained line so
+        // an allocation failure leaves the history width and contents intact.
+        const repl = try h.alloc.alloc(?[]Cell, h.len);
+        defer h.alloc.free(repl);
+        @memset(repl, null);
+        errdefer for (repl) |opt| if (opt) |cells| if (cells.len > 0) h.alloc.free(cells);
         for (0..h.len) |i| {
             const idx = h.slotIdx(i);
             const sl = h.slots[idx];
-            if (sl.cells.len > nc) {
-                const tlen = trimLineEnd(sl.cells[0..nc]);
-                if (tlen == 0) {
-                    h.alloc.free(sl.cells);
-                    h.slots[idx].cells = &[_]Cell{};
-                } else {
-                    const copy = try h.alloc.alloc(Cell, tlen);
-                    @memcpy(copy, sl.cells[0..tlen]);
-                    h.alloc.free(sl.cells);
-                    h.slots[idx].cells = copy;
-                    repairLine(copy);
-                }
+            if (sl.cells.len <= nc) continue;
+            const tlen = trimLineEnd(sl.cells[0..nc]);
+            if (tlen == 0) {
+                repl[i] = &[_]Cell{};
+            } else {
+                const copy = try h.alloc.alloc(Cell, tlen);
+                @memcpy(copy, sl.cells[0..tlen]);
+                repairLine(copy);
+                repl[i] = copy;
+            }
+        }
+        for (0..h.len) |i| {
+            if (repl[i]) |cells| {
+                const idx = h.slotIdx(i);
+                if (h.slots[idx].cells.len > 0) h.alloc.free(h.slots[idx].cells);
+                h.slots[idx].cells = cells;
             }
         }
         h.cols = nc;
@@ -861,22 +886,17 @@ pub const Grid = struct {
             // If cursor is near top but content overflows bottom, drop from top only as needed.
             if (drop_rows < max_drop and new_cy < drop_rows) drop_rows = @min(max_drop, new_cy);
         }
-        // Resize history to new width first (reflows existing history correctly),
-        // then push dropped top rows which are already at new_cols.
-        if (g.history) |*h| try h.resize(new_cols);
-        if (g.history) |*h| {
-            var i: usize = 0;
-            while (i < drop_rows and (i + 1) * new_cols <= out_cells.items.len) : (i += 1) {
-                h.pushWrapped(out_cells.items[i * new_cols .. (i + 1) * new_cols], if (i < out_wrap.items.len) out_wrap.items[i] else false);
-            }
-        }
-
         const kept = if (out_row_count > drop_rows) out_row_count - drop_rows else 0;
         const copy_rows = @min(kept, new_rows);
         const dst_start: usize = if (copy_rows < new_rows) new_rows - copy_rows else 0;
-        var new_cells = try g.alloc.alloc(Cell, new_cols * new_rows);
+
+        // Allocate every new piece first so an OOM leaves grid and history
+        // untouched. History is resized only after all fallible grid copies.
+        const new_cells = try g.alloc.alloc(Cell, new_cols * new_rows);
+        errdefer g.alloc.free(new_cells);
         @memset(new_cells, .{});
-        var new_wrap = try g.alloc.alloc(bool, new_rows);
+        const new_wrap = try g.alloc.alloc(bool, new_rows);
+        errdefer g.alloc.free(new_wrap);
         @memset(new_wrap, false);
         for (0..copy_rows) |i| {
             const src_i = drop_rows + i;
@@ -884,6 +904,36 @@ pub const Grid = struct {
                 @memcpy(new_cells[(dst_start + i) * new_cols .. (dst_start + i + 1) * new_cols], out_cells.items[src_i * new_cols .. (src_i + 1) * new_cols]);
             }
             if (src_i < out_wrap.items.len) new_wrap[dst_start + i] = out_wrap.items[src_i];
+        }
+        var new_saved: ?[]Cell = null;
+        errdefer if (new_saved) |ns| g.alloc.free(ns);
+        if (g.saved_main) |s| {
+            new_saved = try resizeCopy(g.alloc, s, old_cols, new_cols, new_rows, old_rows, 0);
+        }
+        var new_saved_wrap: ?[]bool = null;
+        errdefer if (new_saved_wrap) |nrw| g.alloc.free(nrw);
+        if (g.saved_row_wrap) |rw| {
+            const nrw = try g.alloc.alloc(bool, new_rows);
+            @memset(nrw, false);
+            const copy_n = @min(rw.len, new_rows);
+            @memcpy(nrw[0..copy_n], rw[0..copy_n]);
+            new_saved_wrap = nrw;
+        }
+        var new_tabs: ?[]bool = null;
+        errdefer if (new_tabs) |nt| g.alloc.free(nt);
+        if (new_cols != old_cols) {
+            const nt = try g.alloc.alloc(bool, new_cols);
+            for (nt, 0..) |*t, i| t.* = if (i < g.tab_stops.len) g.tab_stops[i] else (i % 8 == 0);
+            new_tabs = nt;
+        }
+
+        // History only mutates after every fallible grid allocation succeeds.
+        if (g.history) |*h| {
+            try h.resize(new_cols);
+            var i: usize = 0;
+            while (i < drop_rows and (i + 1) * new_cols <= out_cells.items.len) : (i += 1) {
+                h.pushWrapped(out_cells.items[i * new_cols .. (i + 1) * new_cols], if (i < out_wrap.items.len) out_wrap.items[i] else false);
+            }
         }
 
         new_cy = if (new_cy >= drop_rows) new_cy - drop_rows + dst_start else dst_start;
@@ -894,26 +944,15 @@ pub const Grid = struct {
         g.alloc.free(g.row_wrap);
         g.cells = new_cells;
         g.row_wrap = new_wrap;
-        if (g.saved_main) |s| {
-            const ns = try resizeCopy(g.alloc, s, old_cols, new_cols, new_rows, old_rows, 0);
-            g.alloc.free(s);
+        if (new_saved) |ns| {
+            if (g.saved_main) |s| g.alloc.free(s);
             g.saved_main = ns;
-            if (g.saved_row_wrap) |rw| {
-                const nrw = g.alloc.alloc(bool, new_rows) catch {
-                    g.alloc.free(rw);
-                    g.saved_row_wrap = null;
-                    return;
-                };
-                @memset(nrw, false);
-                const copy_n = @min(old_rows, new_rows);
-                @memcpy(nrw[0..copy_n], rw[0..copy_n]);
-                g.alloc.free(rw);
-                g.saved_row_wrap = nrw;
-            }
         }
-        if (new_cols != old_cols) {
-            const nt = try g.alloc.alloc(bool, new_cols);
-            for (nt, 0..) |*t, i| t.* = if (i < g.tab_stops.len) g.tab_stops[i] else (i % 8 == 0);
+        if (new_saved_wrap) |nrw| {
+            if (g.saved_row_wrap) |rw| g.alloc.free(rw);
+            g.saved_row_wrap = nrw;
+        }
+        if (new_tabs) |nt| {
             if (g.tab_stops.len > 0) g.alloc.free(g.tab_stops);
             g.tab_stops = nt;
         }
@@ -936,50 +975,73 @@ pub const Grid = struct {
         const c = max(cols, 1);
         const r = max(rows, 1);
         if (c == g.cols and r == g.rows) return;
-        g.clearImages(); // images do not survive a reflow
         if (!g.alt and c != g.cols) {
             try g.reflowResize(c, r);
+            g.clearImages(); // images do not survive a reflow
             g.repairWide();
             return;
         }
-        // Normal-screen height shrink: push dropped top lines into scrollback, keep cursor visible.
+        // Normal-screen height shrink keeps the cursor visible; dropped top
+        // lines are pushed to history only after every allocation succeeded.
         var drop: usize = 0;
-        if (!g.alt and g.rows > r) {
-            drop = @min(g.rows - r, g.cy);
-            if (g.history) |*h| {
-                for (0..drop) |y| h.pushWrapped(g.cells[y * g.cols .. (y + 1) * g.cols], y < g.row_wrap.len and g.row_wrap[y]);
-            }
-        }
+        if (!g.alt and g.rows > r) drop = @min(g.rows - r, g.cy);
+
+        // Preallocate every new grid allocation first so OOM leaves the grid,
+        // history and images untouched.
         const nc = try resizeCopy(g.alloc, g.cells, g.cols, c, r, g.rows, drop);
-        g.alloc.free(g.cells);
-        g.cells = nc;
+        errdefer g.alloc.free(nc);
         const nw = try g.alloc.alloc(bool, r);
+        errdefer g.alloc.free(nw);
         @memset(nw, false);
         const src0 = @min(drop, g.rows);
         const rrw = @min(if (g.rows > src0) g.rows - src0 else 0, r);
-        @memcpy(nw[0..rrw], g.row_wrap[src0 .. src0 + rrw]);
-        g.alloc.free(g.row_wrap);
-        g.row_wrap = nw;
-        if (g.saved_main) |s| {
-            const ns = try resizeCopy(g.alloc, s, g.cols, c, r, g.rows, 0);
-            g.alloc.free(s);
-            g.saved_main = ns;
-            if (g.saved_row_wrap) |rw| {
-                const nrw = g.alloc.alloc(bool, r) catch {
-                    g.alloc.free(rw);
-                    g.saved_row_wrap = null;
-                    return;
-                };
-                @memset(nrw, false);
-                const copy_n = @min(g.rows, r);
-                @memcpy(nrw[0..copy_n], rw[0..copy_n]);
-                g.alloc.free(rw);
-                g.saved_row_wrap = nrw;
-            }
+        if (rrw > 0) @memcpy(nw[0..rrw], g.row_wrap[src0 .. src0 + rrw]);
+        var new_saved: ?[]Cell = null;
+        errdefer if (new_saved) |ns| g.alloc.free(ns);
+        if (g.saved_main) |s| new_saved = try resizeCopy(g.alloc, s, g.cols, c, r, g.rows, 0);
+        var new_saved_wrap: ?[]bool = null;
+        errdefer if (new_saved_wrap) |nrw| g.alloc.free(nrw);
+        if (g.saved_row_wrap) |rw| {
+            const nrw = try g.alloc.alloc(bool, r);
+            @memset(nrw, false);
+            const copy_n = @min(rw.len, r);
+            @memcpy(nrw[0..copy_n], rw[0..copy_n]);
+            new_saved_wrap = nrw;
         }
+        var new_tabs: ?[]bool = null;
+        errdefer if (new_tabs) |nt| g.alloc.free(nt);
         if (c != g.cols) {
             const nt = try g.alloc.alloc(bool, c);
             for (nt, 0..) |*t, i| t.* = if (i < g.tab_stops.len) g.tab_stops[i] else (i % 8 == 0);
+            new_tabs = nt;
+        }
+
+        // History only mutates after every fallible grid allocation succeeded.
+        if (g.history) |*h| {
+            if (g.alt) { // alt stays stable; keep history shape but width must match
+                if (c != h.cols) try h.resizeNoReflow(c);
+            } else {
+                try h.resize(c);
+                if (drop > 0) {
+                    for (0..drop) |y| h.pushWrapped(g.cells[y * g.cols .. (y + 1) * g.cols], y < g.row_wrap.len and g.row_wrap[y]);
+                }
+            }
+        }
+        g.clearImages(); // images do not survive a resize
+
+        g.alloc.free(g.cells);
+        g.cells = nc;
+        g.alloc.free(g.row_wrap);
+        g.row_wrap = nw;
+        if (new_saved) |ns| {
+            if (g.saved_main) |s| g.alloc.free(s);
+            g.saved_main = ns;
+        }
+        if (new_saved_wrap) |nrw| {
+            if (g.saved_row_wrap) |rw| g.alloc.free(rw);
+            g.saved_row_wrap = nrw;
+        }
+        if (new_tabs) |nt| {
             if (g.tab_stops.len > 0) g.alloc.free(g.tab_stops);
             g.tab_stops = nt;
         }
@@ -987,11 +1049,6 @@ pub const Grid = struct {
         g.cx = @min(g.cx, c - 1);
         g.cy = if (g.cy >= drop) g.cy - drop else 0;
         g.cy = @min(g.cy, r - 1);
-        if (g.history) |*h| {
-            if (g.alt) { // alt stays stable; keep history shape but width must match
-                if (c != h.cols) try h.resizeNoReflow(c);
-            } else try h.resize(c);
-        }
         g.scroll_top = @min(g.scroll_top, r - 1);
         g.scroll_bottom = @min(g.scroll_bottom, r - 1);
         if (g.scroll_top >= g.scroll_bottom) { g.scroll_top = 0; g.scroll_bottom = r - 1; }
@@ -2799,6 +2856,296 @@ test "history resize reflows wrapped lines" {
     try std.testing.expectEqual(@as(u21, 'a'), h.line(0)[0].cp);
     try std.testing.expectEqual(@as(u21, 'h'), h.line(0)[8].cp);
     try std.testing.expect(!h.lineWrapped(0));
+}
+
+const TestHistSnap = struct {
+    cols: usize,
+    cap: usize,
+    head: usize,
+    len: usize,
+    total: u64,
+    cells: [][]Cell,
+    lens: []usize,
+    wraps: []bool,
+
+    fn capture(a: std.mem.Allocator, h: *History) !TestHistSnap {
+        const cells = try a.alloc([]Cell, h.len);
+        errdefer a.free(cells);
+        const lens = try a.alloc(usize, h.len);
+        errdefer a.free(lens);
+        const wraps = try a.alloc(bool, h.len);
+        errdefer a.free(wraps);
+        var filled: usize = 0;
+        errdefer for (cells[0..filled]) |cs| a.free(cs);
+        for (0..h.len) |i| {
+            cells[i] = try a.dupe(Cell, h.line(i));
+            filled += 1;
+            lens[i] = h.lineLen(i);
+            wraps[i] = h.lineWrapped(i);
+        }
+        return .{ .cols = h.cols, .cap = h.cap, .head = h.head, .len = h.len, .total = h.total, .cells = cells, .lens = lens, .wraps = wraps };
+    }
+
+    fn deinit(s: *TestHistSnap, a: std.mem.Allocator) void {
+        for (s.cells) |cs| a.free(cs);
+        a.free(s.cells);
+        a.free(s.lens);
+        a.free(s.wraps);
+    }
+
+    fn expectSame(s: *const TestHistSnap, h: *History) !void {
+        try std.testing.expectEqual(s.cols, h.cols);
+        try std.testing.expectEqual(s.cap, h.cap);
+        try std.testing.expectEqual(s.head, h.head);
+        try std.testing.expectEqual(s.len, h.len);
+        try std.testing.expectEqual(s.total, h.total);
+        for (0..s.len) |i| {
+            try std.testing.expectEqualSlices(Cell, s.cells[i], h.line(i));
+            try std.testing.expectEqual(s.lens[i], h.lineLen(i));
+            try std.testing.expectEqual(s.wraps[i], h.lineWrapped(i));
+        }
+    }
+};
+
+const TestGridSnap = struct {
+    cols: usize,
+    rows: usize,
+    cx: usize,
+    cy: usize,
+    scroll_top: usize,
+    scroll_bottom: usize,
+    origin_mode: bool,
+    pending_wrap: bool,
+    alt: bool,
+    cells: []Cell,
+    row_wrap: []bool,
+    tab_stops: []bool,
+    saved_main: ?[]Cell,
+    saved_row_wrap: ?[]bool,
+    images: []ImagePlacement,
+    saved_images: ?[]ImagePlacement,
+    hist: ?TestHistSnap,
+
+    fn capture(a: std.mem.Allocator, g: *Grid) !TestGridSnap {
+        const cells = try a.dupe(Cell, g.cells);
+        errdefer a.free(cells);
+        const row_wrap = try a.dupe(bool, g.row_wrap);
+        errdefer a.free(row_wrap);
+        const tab_stops = try a.dupe(bool, g.tab_stops);
+        errdefer a.free(tab_stops);
+        const saved_main: ?[]Cell = if (g.saved_main) |s| try a.dupe(Cell, s) else null;
+        errdefer if (saved_main) |s| a.free(s);
+        const saved_row_wrap: ?[]bool = if (g.saved_row_wrap) |rw| try a.dupe(bool, rw) else null;
+        errdefer if (saved_row_wrap) |rw| a.free(rw);
+        const images = try a.dupe(ImagePlacement, g.images.items);
+        errdefer a.free(images);
+        const saved_images: ?[]ImagePlacement = if (g.saved_images) |im| try a.dupe(ImagePlacement, im) else null;
+        errdefer if (saved_images) |im| a.free(im);
+        var hist: ?TestHistSnap = null;
+        errdefer if (hist) |*hs| hs.deinit(a);
+        if (g.history) |*h| hist = try TestHistSnap.capture(a, h);
+        return .{
+            .cols = g.cols,
+            .rows = g.rows,
+            .cx = g.cx,
+            .cy = g.cy,
+            .scroll_top = g.scroll_top,
+            .scroll_bottom = g.scroll_bottom,
+            .origin_mode = g.origin_mode,
+            .pending_wrap = g.pending_wrap,
+            .alt = g.alt,
+            .cells = cells,
+            .row_wrap = row_wrap,
+            .tab_stops = tab_stops,
+            .saved_main = saved_main,
+            .saved_row_wrap = saved_row_wrap,
+            .images = images,
+            .saved_images = saved_images,
+            .hist = hist,
+        };
+    }
+
+    fn deinit(s: *TestGridSnap, a: std.mem.Allocator) void {
+        a.free(s.cells);
+        a.free(s.row_wrap);
+        a.free(s.tab_stops);
+        if (s.saved_main) |v| a.free(v);
+        if (s.saved_row_wrap) |v| a.free(v);
+        a.free(s.images);
+        if (s.saved_images) |v| a.free(v);
+        if (s.hist) |*hs| hs.deinit(a);
+    }
+
+    fn expectSame(s: *const TestGridSnap, g: *const Grid) !void {
+        try std.testing.expectEqual(s.cols, g.cols);
+        try std.testing.expectEqual(s.rows, g.rows);
+        try std.testing.expectEqual(s.cx, g.cx);
+        try std.testing.expectEqual(s.cy, g.cy);
+        try std.testing.expectEqual(s.scroll_top, g.scroll_top);
+        try std.testing.expectEqual(s.scroll_bottom, g.scroll_bottom);
+        try std.testing.expectEqual(s.origin_mode, g.origin_mode);
+        try std.testing.expectEqual(s.pending_wrap, g.pending_wrap);
+        try std.testing.expectEqual(s.alt, g.alt);
+        try std.testing.expectEqualSlices(Cell, s.cells, g.cells);
+        try std.testing.expectEqualSlices(bool, s.row_wrap, g.row_wrap);
+        try std.testing.expectEqualSlices(bool, s.tab_stops, g.tab_stops);
+        try std.testing.expectEqual(s.saved_main != null, g.saved_main != null);
+        if (s.saved_main) |v| try std.testing.expectEqualSlices(Cell, v, g.saved_main.?);
+        try std.testing.expectEqual(s.saved_row_wrap != null, g.saved_row_wrap != null);
+        if (s.saved_row_wrap) |v| try std.testing.expectEqualSlices(bool, v, g.saved_row_wrap.?);
+        try std.testing.expectEqualSlices(ImagePlacement, s.images, g.images.items);
+        try std.testing.expectEqual(s.saved_images != null, g.saved_images != null);
+        if (s.saved_images) |v| try std.testing.expectEqualSlices(ImagePlacement, v, g.saved_images.?);
+        try std.testing.expectEqual(s.hist != null, g.history != null);
+        if (s.hist) |*hs| {
+            var hh = g.history.?;
+            try hs.expectSame(&hh);
+        }
+    }
+};
+
+fn expectGridShape(g: *const Grid, want_cols: usize, want_rows: usize) !void {
+    try std.testing.expectEqual(want_cols, g.cols);
+    try std.testing.expectEqual(want_rows, g.rows);
+    try std.testing.expectEqual(want_cols * want_rows, g.cells.len);
+    try std.testing.expectEqual(want_rows, g.row_wrap.len);
+    try std.testing.expectEqual(want_cols, g.tab_stops.len);
+    if (g.saved_main) |s| try std.testing.expectEqual(want_cols * want_rows, s.len);
+    if (g.saved_row_wrap) |rw| try std.testing.expectEqual(want_rows, rw.len);
+    if (g.history) |h0| {
+        var hh = h0;
+        try std.testing.expectEqual(want_cols, hh.cols);
+        for (0..hh.len) |i| try std.testing.expect(hh.line(i).len <= want_cols);
+    }
+    try std.testing.expect(g.cx < want_cols);
+    try std.testing.expect(g.cy < want_rows);
+    try std.testing.expect(g.scroll_bottom < want_rows);
+}
+
+test "History.resizeNoReflow leaves history intact when any allocation fails" {
+    const a = std.testing.allocator;
+    var fail: usize = 0;
+    while (true) : (fail += 1) {
+        var fa = std.testing.FailingAllocator.init(a, .{});
+        const al = fa.allocator();
+        {
+            var h = try History.init(al, 4, 8);
+            defer h.deinit();
+            const line0 = [_]Cell{ .{ .cp = 'a' }, .{ .cp = 'b' }, .{ .cp = 'c' }, .{ .cp = 'd' }, .{ .cp = 'e' }, .{ .cp = 'f' }, .{ .cp = 'g' }, .{ .cp = 'h' } };
+            const line1 = [_]Cell{.{}} ** 8;
+            const line2 = [_]Cell{ .{ .cp = 0x754C }, .{ .cp = 0 }, .{ .cp = 'x' }, .{ .cp = 'y' }, .{ .cp = 'z' }, .{ .cp = '1' }, .{ .cp = '2' }, .{ .cp = '3' } };
+            const line3 = [_]Cell{ .{ .cp = 'A' }, .{ .cp = 0x754C }, .{ .cp = 0 }, .{ .cp = 'B' }, .{ .cp = 'C' }, .{ .cp = 'D' }, .{ .cp = 'E' }, .{ .cp = 'F' } };
+            h.push(&line0);
+            h.pushWrapped(&line1, true);
+            h.push(&line2);
+            h.push(&line3);
+            var snap = try TestHistSnap.capture(a, &h);
+            defer snap.deinit(a);
+            fa.fail_index = fa.alloc_index + fail;
+            fa.has_induced_failure = false;
+            var failed = false;
+            h.resizeNoReflow(2) catch {
+                failed = true;
+            };
+            if (failed) {
+                try snap.expectSame(&h);
+                try std.testing.expectEqual(@as(usize, 8), h.cols);
+            } else {
+                try std.testing.expectEqual(@as(usize, 2), h.cols);
+                try std.testing.expectEqual(@as(usize, 4), h.len);
+                const l0 = h.line(0);
+                try std.testing.expectEqual(@as(usize, 2), l0.len);
+                try std.testing.expectEqual(@as(u21, 'a'), l0[0].cp);
+                try std.testing.expectEqual(@as(u21, 'b'), l0[1].cp);
+                try std.testing.expectEqual(@as(usize, 0), h.line(1).len);
+                const l2 = h.line(2);
+                try std.testing.expectEqual(@as(usize, 2), l2.len);
+                try std.testing.expectEqual(@as(u21, 0x754C), l2[0].cp);
+                try std.testing.expectEqual(@as(u21, 0), l2[1].cp);
+                const l3 = h.line(3);
+                try std.testing.expectEqual(@as(usize, 1), l3.len);
+                try std.testing.expectEqual(@as(u21, 'A'), l3[0].cp);
+            }
+        }
+        try std.testing.expectEqual(fa.allocated_bytes, fa.freed_bytes);
+        if (!fa.has_induced_failure) break;
+    }
+}
+
+test "Grid.resize leaves grid, history and images intact when any allocation fails" {
+    const a = std.testing.allocator;
+    for (0..3) |scenario| {
+        var fail: usize = 0;
+        while (true) : (fail += 1) {
+            var fa = std.testing.FailingAllocator.init(a, .{});
+            const al = fa.allocator();
+            {
+                const g = try Grid.init(al, 8, 4);
+                defer g.deinit();
+                var resp = std.ArrayList(u8).empty;
+                defer resp.deinit(al);
+                try g.enableHistory();
+                if (scenario == 0) {
+                    try g.feed("abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG\r\nsecond line wraps here for width eight\r\nthird line\r\nfourth line", &resp);
+                    try g.images.append(al, .{ .id = 1, .cols = 1, .rows = 1 });
+                } else if (scenario == 1) {
+                    try g.feed("l1\r\nl2\r\nl3\r\nl4\r\nl5\r\nl6\r\nl7", &resp);
+                    try g.images.append(al, .{ .id = 2, .cols = 2, .rows = 1 });
+                } else {
+                    try g.feed("abcdefghijklmnopqrstuvwxyz0123456789\r\nmain two\r\nmain three\r\nmain four", &resp);
+                    try g.images.append(al, .{ .id = 3, .cols = 1, .rows = 1 });
+                    try g.feed("\x1b[?1049h", &resp);
+                    try g.feed("alt line one\r\nalt line two\r\nalt line three", &resp);
+                    try g.images.append(al, .{ .id = 4, .cols = 2, .rows = 1 });
+                }
+                try std.testing.expect(g.history.?.len > 0);
+                if (scenario == 2) {
+                    var wider = false;
+                    for (0..g.history.?.len) |i| {
+                        if (g.history.?.line(i).len > 5) {
+                            wider = true;
+                            break;
+                        }
+                    }
+                    try std.testing.expect(wider);
+                }
+                var snap = try TestGridSnap.capture(a, g);
+                defer snap.deinit(a);
+                fa.fail_index = fa.alloc_index + fail;
+                fa.has_induced_failure = false;
+                var failed = false;
+                if (scenario == 0) {
+                    g.resize(5, 3) catch {
+                        failed = true;
+                    };
+                } else if (scenario == 1) {
+                    g.resize(8, 2) catch {
+                        failed = true;
+                    };
+                } else {
+                    g.resize(5, 2) catch {
+                        failed = true;
+                    };
+                }
+                if (failed) {
+                    try snap.expectSame(g);
+                } else if (scenario == 0) {
+                    try expectGridShape(g, 5, 3);
+                    try std.testing.expectEqual(@as(usize, 0), g.images.items.len);
+                } else if (scenario == 1) {
+                    try expectGridShape(g, 8, 2);
+                    try std.testing.expectEqual(@as(usize, 0), g.images.items.len);
+                } else {
+                    try expectGridShape(g, 5, 2);
+                    try std.testing.expect(g.alt);
+                    try std.testing.expectEqual(@as(usize, 0), g.images.items.len);
+                    try std.testing.expect(g.saved_images != null and g.saved_images.?.len == 1);
+                }
+            }
+            try std.testing.expectEqual(fa.allocated_bytes, fa.freed_bytes);
+            if (!fa.has_induced_failure) break;
+        }
+    }
 }
 
 test "history captures full-screen linefeed only" {

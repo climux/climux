@@ -573,7 +573,9 @@ fn buildTiledRec(alloc: std.mem.Allocator, ids: []const u32, vertical: bool) err
     if (ids.len == 1) return Node.leaf(alloc, ids[0]);
     const mid = (ids.len + 1) / 2;
     const left = try buildTiledRec(alloc, ids[0..mid], !vertical);
+    errdefer freeTree(alloc, left);
     const right = try buildTiledRec(alloc, ids[mid..], !vertical);
+    errdefer freeTree(alloc, right);
     const n = try alloc.create(Node);
     n.* = .{ .kind = .{ .split = .{ .vertical = vertical, .left = left, .right = right } } };
     return n;
@@ -582,7 +584,9 @@ fn buildTiledRec(alloc: std.mem.Allocator, ids: []const u32, vertical: bool) err
 fn buildChain(alloc: std.mem.Allocator, ids: []const u32, vertical: bool) error{OutOfMemory}!*Node {
     if (ids.len <= 1) return Node.leaf(alloc, if (ids.len == 1) ids[0] else 0);
     const left = try Node.leaf(alloc, ids[0]);
+    errdefer freeTree(alloc, left);
     const right = try buildChain(alloc, ids[1..], vertical);
+    errdefer freeTree(alloc, right);
     const n = try alloc.create(Node);
     // give left 1/N of remaining
     const n_total: u16 = @intCast(ids.len);
@@ -598,7 +602,9 @@ pub fn buildEvenV(alloc: std.mem.Allocator, ids: []const u32) error{OutOfMemory}
 pub fn buildMainH(alloc: std.mem.Allocator, ids: []const u32) error{OutOfMemory}!*Node {
     if (ids.len <= 1) return Node.leaf(alloc, if (ids.len == 1) ids[0] else 0);
     const main = try Node.leaf(alloc, ids[0]);
+    errdefer freeTree(alloc, main);
     const rest = try buildChain(alloc, ids[1..], true);
+    errdefer freeTree(alloc, rest);
     const n = try alloc.create(Node);
     n.* = .{ .kind = .{ .split = .{ .vertical = false, .ratio = 500, .left = main, .right = rest } } };
     return n;
@@ -607,7 +613,9 @@ pub fn buildMainH(alloc: std.mem.Allocator, ids: []const u32) error{OutOfMemory}
 pub fn buildMainV(alloc: std.mem.Allocator, ids: []const u32) error{OutOfMemory}!*Node {
     if (ids.len <= 1) return Node.leaf(alloc, if (ids.len == 1) ids[0] else 0);
     const main = try Node.leaf(alloc, ids[0]);
+    errdefer freeTree(alloc, main);
     const rest = try buildChain(alloc, ids[1..], false);
+    errdefer freeTree(alloc, rest);
     const n = try alloc.create(Node);
     n.* = .{ .kind = .{ .split = .{ .vertical = true, .ratio = 500, .left = main, .right = rest } } };
     return n;
@@ -895,6 +903,24 @@ test "resizeAt/resizesAtLoose drag border" {
     try std.testing.expect(!resizeAt(root, rect, 2, 2)); // inside pane, not a border
     try std.testing.expect(resizeAtLoose(root, rect, 3, 2)); // loose drag moves border
     try std.testing.expect(root.kind.split.ratio < 500); // moved left
+}
+
+test "buildPreset frees partial trees on allocation failure" {
+    const a = std.testing.allocator;
+    const ids = [_]u32{ 1, 2, 3, 4, 5 };
+    const presets = [_]Preset{ .tiled, .even_h, .even_v, .main_h, .main_v };
+    for (presets) |preset| {
+        var fail: usize = 0;
+        while (true) : (fail += 1) {
+            var fa = std.testing.FailingAllocator.init(a, .{ .fail_index = fail });
+            const al = fa.allocator();
+            if (buildPreset(al, preset, &ids)) |tree| {
+                freeTree(al, tree);
+            } else |_| {}
+            try std.testing.expectEqual(fa.allocated_bytes, fa.freed_bytes);
+            if (!fa.has_induced_failure) break;
+        }
+    }
 }
 
 test "fuzz: decode never leaks on mutated or random bytes" {

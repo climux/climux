@@ -15,7 +15,35 @@ pub fn unitPath(alloc: std.mem.Allocator, env: *const std.process.Environ.Map) !
     return null;
 }
 
+fn quoteExecPath(alloc: std.mem.Allocator, path: []const u8) ![]u8 {
+    var need_quote = false;
+    for (path) |ch| {
+        if (!(std.ascii.isAlphanumeric(ch) or ch == '/' or ch == '.' or ch == '_' or ch == '-' or ch == '+' or ch == '=' or ch == ':' or ch == '@' or ch == ',')) {
+            need_quote = true;
+            break;
+        }
+    }
+    if (!need_quote) return alloc.dupe(u8, path);
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(alloc);
+    try out.append(alloc, '"');
+    for (path) |ch| {
+        if (ch == '%') {
+            try out.appendSlice(alloc, "%%");
+        } else if (ch == '"' or ch == '\\') {
+            try out.append(alloc, '\\');
+            try out.append(alloc, ch);
+        } else {
+            try out.append(alloc, ch);
+        }
+    }
+    try out.append(alloc, '"');
+    return out.toOwnedSlice(alloc);
+}
+
 pub fn unitContent(alloc: std.mem.Allocator, exe_path: []const u8) ![]u8 {
+    const quoted = try quoteExecPath(alloc, exe_path);
+    defer alloc.free(quoted);
     return std.fmt.allocPrint(alloc,
         \\[Unit]
         \\Description=climux terminal multiplexer server
@@ -29,7 +57,7 @@ pub fn unitContent(alloc: std.mem.Allocator, exe_path: []const u8) ![]u8 {
         \\[Install]
         \\WantedBy=default.target
         \\
-    , .{exe_path});
+    , .{quoted});
 }
 
 fn runSystemctl(alloc: std.mem.Allocator, io: std.Io, args: []const []const u8) ?u8 {
@@ -130,4 +158,7 @@ test "service unit path and content" {
     defer a.free(content);
     try std.testing.expect(std.mem.indexOf(u8, content, "ExecStart=/usr/bin/climux server start") != null);
     try std.testing.expect(std.mem.indexOf(u8, content, "WantedBy=default.target") != null);
+    const quoted = try unitContent(a, "/tmp/my app/climux%1");
+    defer a.free(quoted);
+    try std.testing.expect(std.mem.indexOf(u8, quoted, "ExecStart=\"/tmp/my app/climux%%1\" server start") != null);
 }
