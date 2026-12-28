@@ -147,6 +147,27 @@ fn sendHello(alloc: std.mem.Allocator, fd: i32, h: protocol.Hello) !void {
     try sendFrame(alloc, fd, .hello, p);
 }
 
+fn collectClientEnv(alloc: std.mem.Allocator, env: *const std.process.Environ.Map) !?[]u8 {
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(alloc);
+    for (protocol.client_env_names) |name| {
+        const value = env.get(name) orelse continue;
+        if (std.mem.indexOfScalar(u8, value, 0) != null) {
+            out.deinit(alloc);
+            return null;
+        }
+        if (out.items.len + name.len + 1 + value.len + 1 > protocol.max_client_env) {
+            out.deinit(alloc);
+            return null;
+        }
+        try out.appendSlice(alloc, name);
+        try out.append(alloc, '=');
+        try out.appendSlice(alloc, value);
+        try out.append(alloc, 0);
+    }
+    return try out.toOwnedSlice(alloc);
+}
+
 /// Build the OSC 52 sequence that hands `text` to the outer terminal.
 
 fn clipboardSeq(alloc: std.mem.Allocator, text: []const u8) ![]u8 {
@@ -4572,8 +4593,10 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
     try ensureServer(alloc, sock_path);
     const fd = try pty.connectUnix(sock_path);
     defer pty.closeFd(fd);
+    const client_env = try collectClientEnv(alloc, env);
+    defer if (client_env) |ce| if (ce.len > 0) alloc.free(ce);
     const sz = termSize();
-    try sendHello(alloc, fd, .{ .mode = .attach, .cmd = .none, .cols = sz.cols, .rows = sz.rows, .name = name, .detach_others = detach_others, .readonly = readonly, .copy_on_select = cfg.copy_on_select, .border_style = cfg.border_style });
+    try sendHello(alloc, fd, .{ .mode = .attach, .cmd = .none, .cols = sz.cols, .rows = sz.rows, .name = name, .detach_others = detach_others, .readonly = readonly, .copy_on_select = cfg.copy_on_select, .border_style = cfg.border_style, .env = client_env });
 
     var pipefds: [2]c_int = .{ -1, -1 };
     if (pipe(&pipefds) != 0) return error.PipeFailed;

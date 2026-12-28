@@ -185,6 +185,24 @@ pub const MouseMods = struct {
     pub const ctrl: u8 = 4;
 };
 
+pub const client_env_names = [_][]const u8{
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "XAUTHORITY",
+    "XDG_RUNTIME_DIR",
+    "XDG_SESSION_TYPE",
+    "XDG_CURRENT_DESKTOP",
+    "DBUS_SESSION_BUS_ADDRESS",
+};
+pub const max_client_env: usize = 8192;
+
+pub fn clientEnvName(name: []const u8) ?[]const u8 {
+    for (client_env_names) |n| {
+        if (std.mem.eql(u8, n, name)) return n;
+    }
+    return null;
+}
+
 pub const Hello = struct {
     mode: HelloMode,
     cmd: CmdKind,
@@ -196,6 +214,9 @@ pub const Hello = struct {
     readonly: bool = false,
     copy_on_select: bool = false,
     border_style: u8 = 1,
+    /// Optional allowlisted environment snapshot: NUL-terminated `NAME=VALUE`
+    /// entries, present with zero entries to unset all allowlisted variables.
+    env: ?[]const u8 = null,
 };
 
 pub const HelloFlags = struct {
@@ -250,7 +271,35 @@ pub fn helloPayload(alloc: std.mem.Allocator, h: Hello) ![]u8 {
     if (h.copy_on_select) flags |= HelloFlags.copy_on_select;
     try b.append(alloc, flags);
     try b.append(alloc, h.border_style);
+    if (h.env) |env| {
+        if (env.len > max_client_env or env.len > std.math.maxInt(u16)) return error.ClientEnvTooLarge;
+        std.mem.writeInt(u16, &tmp, @intCast(env.len), .little);
+        try b.appendSlice(alloc, &tmp);
+        try b.appendSlice(alloc, env);
+    }
     return b.toOwnedSlice(alloc);
+}
+
+fn validateClientEnv(block: []const u8) !void {
+    if (block.len == 0) return;
+    if (block[block.len - 1] != 0) return error.BadHello;
+    var seen = [_]bool{false} ** client_env_names.len;
+    var start: usize = 0;
+    while (start < block.len) {
+        const rel = std.mem.indexOfScalar(u8, block[start..], 0) orelse return error.BadHello;
+        const entry = block[start .. start + rel];
+        if (entry.len == 0) return error.BadHello;
+        const eq = std.mem.indexOfScalar(u8, entry, '=') orelse return error.BadHello;
+        const canonical = clientEnvName(entry[0..eq]) orelse return error.BadHello;
+        for (client_env_names, 0..) |n, ni| {
+            if (std.mem.eql(u8, n, canonical)) {
+                if (seen[ni]) return error.BadHello;
+                seen[ni] = true;
+                break;
+            }
+        }
+        start += rel + 1;
+    }
 }
 
 pub fn parseHello(p: []const u8) !Hello {
@@ -265,6 +314,7 @@ pub fn parseHello(p: []const u8) !Hello {
     const after = 9 + nlen;
     var flags: u8 = 0;
     var border_style: u8 = 1;
+    var env: ?[]const u8 = null;
     if (p.len > after) {
         if (p.len < after + 2) return error.BadHello;
         const dlen: usize = std.mem.readInt(u16, p[after..][0..2], .little);
@@ -273,6 +323,15 @@ pub fn parseHello(p: []const u8) !Hello {
         const fpos = after + 2 + dlen;
         if (p.len > fpos) flags = p[fpos];
         if (p.len > fpos + 1) border_style = p[fpos + 1];
+        if (p.len > fpos + 2) {
+            if (p.len < fpos + 4) return error.BadHello;
+            const elen: usize = std.mem.readInt(u16, p[fpos + 2 ..][0..2], .little);
+            if (elen > max_client_env) return error.BadHello;
+            if (p.len != fpos + 4 + elen) return error.BadHello;
+            const block = p[fpos + 4 .. fpos + 4 + elen];
+            try validateClientEnv(block);
+            env = block;
+        }
     }
     return .{
         .mode = mode,
@@ -285,6 +344,7 @@ pub fn parseHello(p: []const u8) !Hello {
         .readonly = flags & HelloFlags.readonly != 0,
         .copy_on_select = flags & HelloFlags.copy_on_select != 0,
         .border_style = border_style,
+        .env = env,
     };
 }
 
@@ -801,6 +861,82 @@ test "hello round-trip flags" {
     const h = try parseHello(p);
     try std.testing.expect(h.detach_others);
     try std.testing.expect(h.readonly);
+}
+
+test "hello env round-trip: omitted, empty, present" {
+    const a = std.testing.allocator;
+    const omitted = try helloPayload(a, .{ .mode = .attach, .cmd = .none, .cols = 80, .rows = 24, .name = "s" });
+    defer a.free(omitted);
+    try std.testing.expect((try parseHello(omitted)).env == null);
+
+    const empty = try helloPayload(a, .{ .mode = .attach, .cmd = .none, .cols = 80, .rows = 24, .name = "s", .env = "" });
+    defer a.free(empty);
+    const empty_h = try parseHello(empty);
+    try std.testing.expect(empty_h.env != null);
+    try std.testing.expectEqual(@as(usize, 0), empty_h.env.?.len);
+    try std.testing.expectEqual(omitted.len + 2, empty.len);
+
+    const env = "DISPLAY=:0.0\x00DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1/bus\x00";
+    const present = try helloPayload(a, .{ .mode = .attach, .cmd = .none, .cols = 80, .rows = 24, .name = "s", .env = env });
+    defer a.free(present);
+    const h = try parseHello(present);
+    try std.testing.expectEqualStrings(env, h.env.?);
+    const elen_off = present.len - env.len - 2;
+    try std.testing.expectEqual(@as(u16, @intCast(env.len)), std.mem.readInt(u16, present[elen_off..][0..2], .little));
+}
+
+test "hello env rejects malformed blocks" {
+    const a = std.testing.allocator;
+    // Valid wrapper with no env: used to test structural tail errors.
+    const base = try helloPayload(a, .{ .mode = .attach, .cmd = .none, .cols = 80, .rows = 24, .name = "s" });
+    defer a.free(base);
+
+    const bad_blocks = [_][]const u8{
+        "PATH=/bin\x00", // non-allowlisted
+        "DISPLAY\x00", // missing '='
+        "DISPLAY=x", // no trailing NUL
+        "DISPLAY=x\x00\x00", // empty entry / double NUL
+        "\x00", // empty entry
+        "DISPLAY=:0\x00DISPLAY=:1\x00", // duplicate
+        "display=:0\x00", // case-sensitive allowlist
+    };
+    for (bad_blocks) |block| {
+        const p = try helloPayload(a, .{ .mode = .attach, .cmd = .none, .cols = 80, .rows = 24, .name = "s", .env = block });
+        defer a.free(p);
+        try std.testing.expectError(error.BadHello, parseHello(p));
+    }
+
+    // One-byte tail after border_style (neither no-tail nor full u16 env length).
+    var one_tail = std.ArrayList(u8).empty;
+    defer one_tail.deinit(a);
+    try one_tail.appendSlice(a, base);
+    try one_tail.append(a, 0);
+    try std.testing.expectError(error.BadHello, parseHello(one_tail.items));
+
+    // Declared env length past max_client_env.
+    const oversized = try helloPayload(a, .{ .mode = .attach, .cmd = .none, .cols = 80, .rows = 24, .name = "s", .env = "" });
+    defer a.free(oversized);
+    const len_off = oversized.len - 2;
+    std.mem.writeInt(u16, oversized[len_off..][0..2], @intCast(max_client_env + 1), .little);
+    try std.testing.expectError(error.BadHello, parseHello(oversized));
+
+    // Valid declared length but mismatched byte count (extra trailing byte).
+    const valid = try helloPayload(a, .{ .mode = .attach, .cmd = .none, .cols = 80, .rows = 24, .name = "s", .env = "DISPLAY=:0\x00" });
+    defer a.free(valid);
+    var extra = std.ArrayList(u8).empty;
+    defer extra.deinit(a);
+    try extra.appendSlice(a, valid);
+    try extra.append(a, 'x');
+    try std.testing.expectError(error.BadHello, parseHello(extra.items));
+
+    // Truncated env bytes.
+    try std.testing.expectError(error.BadHello, parseHello(valid[0 .. valid.len - 1]));
+
+    // Over-limit env rejected by the encoder.
+    const big = try a.alloc(u8, max_client_env + 1);
+    defer a.free(big);
+    @memset(big, 'x');
+    try std.testing.expectError(error.ClientEnvTooLarge, helloPayload(a, .{ .mode = .attach, .cmd = .none, .cols = 80, .rows = 24, .name = "s", .env = big }));
 }
 
 test "snapshot round-trip" {

@@ -59,7 +59,7 @@ pub fn getWinsize(fd: i32) ?std.posix.winsize {
 
 pub const Spawned = struct { pid: i32, fd: i32 };
 
-pub const EnvEntry = struct { name: []const u8, value: []const u8 };
+pub const EnvEntry = struct { name: []const u8, value: []const u8, unset: bool = false };
 
 /// forkpty + exec shell. argv/envp/cwd built BEFORE fork; child touches only
 /// async-signal-safe calls between fork and exec (plan §Pane spawn).
@@ -94,13 +94,25 @@ pub fn spawnPane(alloc: std.mem.Allocator, shell: []const u8, cols: u16, rows: u
     if (!has_term) try env_list.append(alloc, "TERM=xterm-256color");
     if (!has_climux) try env_list.append(alloc, "CLIMUX=1");
     for (extra_env) |e| {
+        const prefix = try std.fmt.allocPrint(alloc, "{s}=", .{e.name});
+        defer alloc.free(prefix);
+        if (e.unset) {
+            var i: usize = 0;
+            while (i < env_list.items.len) {
+                const s: [*:0]const u8 = @ptrCast(env_list.items[i] orelse { i += 1; continue; });
+                if (std.mem.startsWith(u8, std.mem.span(s), prefix)) {
+                    _ = env_list.orderedRemove(i);
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
         const entry = try std.fmt.allocPrintSentinel(alloc, "{s}={s}", .{ e.name, e.value }, 0);
         owned_env.append(alloc, entry) catch |e2| {
             alloc.free(entry);
             return e2;
         };
-        const prefix = try std.fmt.allocPrint(alloc, "{s}=", .{e.name});
-        defer alloc.free(prefix);
         var replaced = false;
         for (env_list.items) |*itv| {
             const s: [*:0]const u8 = @ptrCast(itv.* orelse continue);

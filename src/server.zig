@@ -15,6 +15,7 @@ const Tag = protocol.Tag;
 
 extern "c" fn time(t: ?*i64) i64;
 extern "c" var environ: [*:null]?[*:0]u8;
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 
 fn exitCodeOf(status_raw: c_int) i32 {
     const st: u32 = @bitCast(status_raw);
@@ -129,6 +130,8 @@ const Session = struct {
     last_search_dir: u8 = 0,
     last_search_case: bool = false,
     last_snap_hash: u64 = 0, // skip sending an identical snapshot
+    client_env: std.ArrayList(pty.EnvEntry) = .empty, // present allowlisted vars from last attaching client
+    has_client_env: bool = false, // attach sent an env block (even empty = unset all)
 };
 const max_buffers: usize = 20;
 
@@ -818,10 +821,66 @@ pub const Server = struct {
         return s.newPaneWithCwd(sess, win, cols, rows, null);
     }
 
+    fn setClientEnv(s: *Server, sess: *Session, block: []const u8) !void {
+        var list = std.ArrayList(pty.EnvEntry).empty;
+        errdefer {
+            for (list.items) |e| if (e.value.len > 0) s.alloc.free(e.value);
+            list.deinit(s.alloc);
+        }
+        var start: usize = 0;
+        while (start < block.len) {
+            const rel = std.mem.indexOfScalar(u8, block[start..], 0) orelse return error.BadHello;
+            const entry = block[start .. start + rel];
+            if (entry.len == 0) return error.BadHello;
+            const eq = std.mem.indexOfScalar(u8, entry, '=') orelse return error.BadHello;
+            const canonical = protocol.clientEnvName(entry[0..eq]) orelse return error.BadHello;
+            for (list.items) |prev| {
+                if (std.mem.eql(u8, prev.name, canonical)) return error.BadHello;
+            }
+            const value = try s.alloc.dupe(u8, entry[eq + 1 ..]);
+            list.append(s.alloc, .{ .name = canonical, .value = value }) catch |err| {
+                if (value.len > 0) s.alloc.free(value);
+                return err;
+            };
+            start += rel + 1;
+        }
+        for (sess.client_env.items) |e| if (e.value.len > 0) s.alloc.free(e.value);
+        sess.client_env.deinit(s.alloc);
+        sess.client_env = list;
+        sess.has_client_env = true;
+    }
+
+    fn freeClientEnv(s: *Server, sess: *Session) void {
+        for (sess.client_env.items) |e| if (e.value.len > 0) s.alloc.free(e.value);
+        sess.client_env.deinit(s.alloc);
+        sess.client_env = .empty;
+        sess.has_client_env = false;
+    }
+
+    fn appendSessionEnv(s: *Server, sess: *Session, env: *std.ArrayList(pty.EnvEntry)) !void {
+        if (sess.has_client_env) {
+            for (protocol.client_env_names) |name| {
+                var found: ?[]const u8 = null;
+                for (sess.client_env.items) |e| {
+                    if (std.mem.eql(u8, e.name, name)) {
+                        found = e.value;
+                        break;
+                    }
+                }
+                if (found) |value| {
+                    try env.append(s.alloc, .{ .name = name, .value = value });
+                } else {
+                    try env.append(s.alloc, .{ .name = name, .value = "", .unset = true });
+                }
+            }
+        }
+        try env.appendSlice(s.alloc, s.extra_env);
+    }
+
     fn newPaneWithCwd(s: *Server, sess: *Session, win: *Window, cols: u16, rows: u16, cwd: ?[]const u8) !*Pane {
         var env = std.ArrayList(pty.EnvEntry).empty;
         defer env.deinit(s.alloc);
-        try env.appendSlice(s.alloc, s.extra_env);
+        try s.appendSessionEnv(sess, &env);
         var idbuf: [16]u8 = undefined;
         const idstr = std.fmt.bufPrint(&idbuf, "{d}", .{s.next_pane}) catch "0";
         try env.append(s.alloc, .{ .name = "CLIMUX_PANE", .value = idstr });
@@ -858,7 +917,7 @@ pub const Server = struct {
         const cwd = if (!pane.dead and pane.pid > 0) s.paneCwd(pane) else "";
         var env = std.ArrayList(pty.EnvEntry).empty;
         defer env.deinit(s.alloc);
-        try env.appendSlice(s.alloc, s.extra_env);
+        try s.appendSessionEnv(pane.session, &env);
         var idbuf: [16]u8 = undefined;
         const idstr = std.fmt.bufPrint(&idbuf, "{d}", .{pane.id}) catch "0";
         try env.append(s.alloc, .{ .name = "CLIMUX_PANE", .value = idstr });
@@ -903,11 +962,13 @@ pub const Server = struct {
         try sess.windows.append(s.alloc, w);
         return w;
     }
-    fn newSession(s: *Server, name: []const u8, cols: u16, rows: u16, cwd: ?[]const u8) !*Session {
+    fn newSession(s: *Server, name: []const u8, cols: u16, rows: u16, cwd: ?[]const u8, client_env: ?[]const u8) !*Session {
         const sess = try s.alloc.create(Session);
         errdefer s.alloc.destroy(sess);
         sess.* = .{ .name = try s.alloc.dupe(u8, name), .cols = cols, .rows = rows };
         errdefer s.alloc.free(sess.name);
+        errdefer s.freeClientEnv(sess);
+        if (client_env) |block| try s.setClientEnv(sess, block);
         try s.sessions.append(s.alloc, sess);
         errdefer { for (s.sessions.items, 0..) |ss, i| { if (ss == sess) { _ = s.sessions.swapRemove(i); break; } } }
         const w = try s.alloc.create(Window);
@@ -1245,6 +1306,7 @@ pub const Server = struct {
             s.alloc.destroy(w);
         }
         freeBuffers(sess, s.alloc);
+        s.freeClientEnv(sess);
         if (sess.last_search) |b| s.alloc.free(b);
         if (sess.group.len > 0) s.alloc.free(sess.group);
         s.alloc.free(sess.name);
@@ -1285,6 +1347,7 @@ pub const Server = struct {
             if (ss == sess) { _ = s.sessions.swapRemove(idx); break; }
         }
         freeBuffers(sess, s.alloc);
+        s.freeClientEnv(sess);
         if (sess.last_search) |b| s.alloc.free(b);
         if (sess.group.len > 0) s.alloc.free(sess.group);
         for (s.clients.items) |cl| {
@@ -2418,7 +2481,11 @@ pub const Server = struct {
         const rows = clampSize(h.rows, 24);
         switch (h.mode) {
             .attach => {
-                const sess = s.findSession(h.name) orelse try s.newSession(h.name, cols, rows, if (h.dir.len > 0) h.dir else null);
+                const existing = s.findSession(h.name);
+                const sess = existing orelse try s.newSession(h.name, cols, rows, if (h.dir.len > 0) h.dir else null, h.env);
+                if (existing != null) {
+                    if (h.env) |block| try s.setClientEnv(sess, block);
+                }
                 if (h.detach_others) {
                     for (s.clients.items) |c2| {
                         if (c2 == cl or !c2.attached) continue;
@@ -2623,7 +2690,7 @@ pub const Server = struct {
                             s.sendText(cl.fd, .result, "warning: session exists");
                         } else {
                             const cwd: ?[]const u8 = if (h.dir.len > 0) h.dir else null;
-                            _ = try s.newSession(h.name, cols, rows, cwd);
+                            _ = try s.newSession(h.name, cols, rows, cwd, null);
                             s.sendText(cl.fd, .result, "created");
                         }
                         cl.close_after = true;
@@ -4379,12 +4446,35 @@ fn sendHello(alloc: std.mem.Allocator, fd: i32, name: []const u8, cols: u16, row
     try sendTag(alloc, fd, .hello, hp);
 }
 
+fn sendHelloEnv(alloc: std.mem.Allocator, fd: i32, name: []const u8, cols: u16, rows: u16, env: ?[]const u8) !void {
+    const hp = try protocol.helloPayload(alloc, .{ .mode = .attach, .cmd = .none, .cols = cols, .rows = rows, .name = name, .env = env });
+    defer alloc.free(hp);
+    try sendTag(alloc, fd, .hello, hp);
+}
+
 fn spawnTestServer(path: []const u8) !i32 {
     const pid = pty.forkProcess();
     if (pid == 0) {
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         const aa = arena.allocator();
         var srv = Server{ .alloc = aa, .shell = "/bin/sh", .io = std.testing.io };
+        srv.runSocket(path) catch {};
+        c._exit(0);
+    }
+    if (pid < 0) return error.ForkFailed;
+    return pid;
+}
+
+fn spawnTestServerWithEnv(path: []const u8, extra_env: []const pty.EnvEntry) !i32 {
+    const pid = pty.forkProcess();
+    if (pid == 0) {
+        _ = setenv("DISPLAY", "stale:99", 1);
+        _ = setenv("WAYLAND_DISPLAY", "wayland-stale", 1);
+        _ = setenv("XDG_SESSION_TYPE", "stale-type", 1);
+        _ = setenv("CLIMUX_TEST_MARKER", "keep", 1);
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        const aa = arena.allocator();
+        var srv = Server{ .alloc = aa, .shell = "/bin/sh", .extra_env = extra_env, .io = std.testing.io };
         srv.runSocket(path) catch {};
         c._exit(0);
     }
@@ -6690,3 +6780,86 @@ test "recomputeSize is the smallest attached client and survives full detach" {
     try std.testing.expectEqual(@as(u16, 40), sess.rows);
 }
 
+
+test "integration: attach env overrides and unsets allowlisted vars in new pane" {
+    const alloc = std.testing.allocator;
+    var path_buf: [128]u8 = undefined;
+    const path = std.fmt.bufPrint(&path_buf, "/tmp/climux-it-env1-{d}.sock", .{pty.myPid()}) catch unreachable;
+    const pid = try spawnTestServerWithEnv(path, &.{});
+    defer killServerChild(pid);
+    const fd = try connectRetry(path);
+    defer pty.closeFd(fd);
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(alloc);
+    try sendHelloEnv(alloc, fd, "env1", 80, 24, "DISPLAY=:0.0\x00XDG_SESSION_TYPE=x11\x00");
+    const snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    freeSnapshot(alloc, snap);
+    try sendTag(alloc, fd, .input, "printf 'D=%s W=%s X=%s M=%s\\n' \"$DISPLAY\" \"${WAYLAND_DISPLAY-UNSET}\" \"$XDG_SESSION_TYPE\" \"$CLIMUX_TEST_MARKER\"\n");
+    try expectPaneOutput(alloc, fd, &buf, "D=:0.0 W=UNSET X=x11 M=keep");
+}
+
+test "integration: env config override survives new window, old-style hello, and respawn" {
+    const alloc = std.testing.allocator;
+    var path_buf: [128]u8 = undefined;
+    const path = std.fmt.bufPrint(&path_buf, "/tmp/climux-it-env2-{d}.sock", .{pty.myPid()}) catch unreachable;
+    const extra_env = [_]pty.EnvEntry{.{ .name = "XDG_SESSION_TYPE", .value = "from-config" }};
+    const pid = try spawnTestServerWithEnv(path, &extra_env);
+    defer killServerChild(pid);
+    const fd = try connectRetry(path);
+    defer pty.closeFd(fd);
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(alloc);
+    const probe = "printf 'D=%s W=%s X=%s M=%s\\n' \"$DISPLAY\" \"${WAYLAND_DISPLAY-UNSET}\" \"$XDG_SESSION_TYPE\" \"$CLIMUX_TEST_MARKER\"\n";
+    try sendHelloEnv(alloc, fd, "env2", 80, 24, "DISPLAY=:0.0\x00XDG_SESSION_TYPE=x11\x00");
+    const snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    freeSnapshot(alloc, snap);
+    try sendTag(alloc, fd, .input, probe);
+    try expectPaneOutput(alloc, fd, &buf, "D=:0.0 W=UNSET X=from-config M=keep");
+    try sendAction(alloc, fd, .new_window);
+    const snap_w = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    freeSnapshot(alloc, snap_w);
+    try sendTag(alloc, fd, .input, probe);
+    try expectPaneOutput(alloc, fd, &buf, "D=:0.0 W=UNSET X=from-config M=keep");
+    const fd2 = try connectRetry(path);
+    defer pty.closeFd(fd2);
+    var buf2 = std.ArrayList(u8).empty;
+    defer buf2.deinit(alloc);
+    try sendHelloEnv(alloc, fd2, "env2", 80, 24, "DISPLAY=:2.2\x00");
+    const snap2 = (try waitSnapshot(alloc, fd2, &buf2, 1)) orelse return error.SnapshotTimeout;
+    freeSnapshot(alloc, snap2);
+    const fd3 = try connectRetry(path);
+    defer pty.closeFd(fd3);
+    var buf3 = std.ArrayList(u8).empty;
+    defer buf3.deinit(alloc);
+    try sendHello(alloc, fd3, "env2", 80, 24);
+    const snap3 = (try waitSnapshot(alloc, fd3, &buf3, 1)) orelse return error.SnapshotTimeout;
+    freeSnapshot(alloc, snap3);
+    drainFrames(alloc, fd, &buf);
+    try sendAction(alloc, fd, .respawn_pane);
+    const snap_r = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    freeSnapshot(alloc, snap_r);
+    try sendTag(alloc, fd, .input, probe);
+    try expectPaneOutput(alloc, fd, &buf, "D=:2.2 W=UNSET X=from-config M=keep");
+}
+
+test "integration: bad hello env is answered then closed" {
+    const alloc = std.testing.allocator;
+    var path_buf: [128]u8 = undefined;
+    const path = std.fmt.bufPrint(&path_buf, "/tmp/climux-it-badenv-{d}.sock", .{pty.myPid()}) catch unreachable;
+    const pid = try spawnTestServer(path);
+    defer killServerChild(pid);
+    const fd = try connectRetry(path);
+    defer pty.closeFd(fd);
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(alloc);
+    const good = try protocol.helloPayload(alloc, .{ .mode = .attach, .cmd = .none, .cols = 80, .rows = 24, .name = "enx", .env = "DISPLAY=:0.0\x00" });
+    defer alloc.free(good);
+    const bad = try alloc.dupe(u8, good);
+    defer alloc.free(bad);
+    const start = std.mem.indexOf(u8, bad, "DISPLAY=") orelse unreachable;
+    bad[start + 6] = 'X'; // DISPLAX=:0.0 is not allowlisted
+    try sendTag(alloc, fd, .hello, bad);
+    const err = (try waitFrameTag(alloc, fd, &buf, .err, 40)) orelse return error.ErrTimeout;
+    defer alloc.free(err.payload);
+    try std.testing.expectError(error.Closed, readFrameTimeout(fd, &buf, alloc, 1000));
+}
