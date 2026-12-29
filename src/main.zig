@@ -335,22 +335,19 @@ test "findProjectRoot accepts .git worktree file" {
 test "findProjectRoot falls back to start directory without git" {
     const a = std.testing.allocator;
     const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var pbuf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const plen = try tmp.dir.realPath(io, &pbuf);
-    const base = pbuf[0..plen];
+    var tmp_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = try std.fmt.bufPrint(&tmp_buf, "/tmp/climux-nogit-{d}", .{pty.myPid()});
+    std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    const plain_path = try std.fmt.allocPrint(a, "{s}/plain/sub", .{root});
+    defer a.free(plain_path);
+    try std.Io.Dir.cwd().createDirPath(io, plain_path);
 
-    try tmp.dir.createDirPath(io, "plain/sub");
-
-    const plain = try std.fmt.allocPrint(a, "{s}/plain/sub", .{base});
-    defer a.free(plain);
-
-    const found = try findProjectRoot(io, a, plain);
+    const plain_real = try std.Io.Dir.cwd().realPathFileAlloc(io, plain_path, a);
+    defer a.free(plain_real);
+    const found = try findProjectRoot(io, a, plain_real);
     defer a.free(found);
-    const expected = try std.Io.Dir.cwd().realPathFileAlloc(io, plain, a);
-    defer a.free(expected);
-    try std.testing.expectEqualStrings(expected, found);
+    try std.testing.expectEqualStrings(plain_real, found);
 }
 
 test "project session identity is stable across repeated invocation" {

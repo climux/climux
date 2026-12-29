@@ -5680,7 +5680,7 @@ test "integration: search match yank preserves wide char" {
     var snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
     freeSnapshot(alloc, snap);
     try sendTag(alloc, fd, .input, "printf 'A\\xe7\\x95\\x8cB\\n'\n");
-    try expectPaneOutput(alloc, fd, &buf, "A");
+    try expectPaneOutput(alloc, fd, &buf, "B");
     drainFrames(alloc, fd, &buf);
     try sendAction(alloc, fd, .copy_mode);
     snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
