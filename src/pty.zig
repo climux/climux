@@ -394,7 +394,8 @@ pub fn readComm(pid: i32, buf: []u8) []const u8 {
 }
 pub fn myPid() i32 { return getpid(); }
 pub fn sleepMs(ms: i32) void {
-    _ = std.posix.poll(&[_]std.posix.pollfd{}, ms) catch {};
+    var fds = [_]std.posix.pollfd{.{ .fd = -1, .events = 0, .revents = 0 }};
+    _ = std.posix.poll(&fds, ms) catch {};
 }
 
 test "phase0 probe: poll listener+pty master, marker, winsize round-trip" {
