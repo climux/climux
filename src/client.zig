@@ -4576,6 +4576,10 @@ fn filterPaste(cl: *Client, alloc: std.mem.Allocator, fd: i32, chunk: []const u8
 }
 
 pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, name: []const u8, cfg: config.Config, env: *const std.process.Environ.Map, detach_others: bool, readonly: bool, switch_to: *?[]u8) !u8 {
+    return runAttachWithDir(io, alloc, sock_path, name, "", cfg, env, detach_others, readonly, switch_to);
+}
+
+pub fn runAttachWithDir(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, name: []const u8, dir: []const u8, cfg: config.Config, env: *const std.process.Environ.Map, detach_others: bool, readonly: bool, switch_to: *?[]u8) !u8 {
     switch_to.* = null;
     try ensureServer(alloc, sock_path);
     const fd = try pty.connectUnix(sock_path);
@@ -4583,7 +4587,7 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
     const client_env = try collectClientEnv(alloc, env);
     defer if (client_env) |ce| if (ce.len > 0) alloc.free(ce);
     const sz = termSize();
-    try sendHello(alloc, fd, .{ .mode = .attach, .cmd = .none, .cols = sz.cols, .rows = sz.rows, .name = name, .detach_others = detach_others, .readonly = readonly, .copy_on_select = cfg.copy_on_select, .border_style = cfg.border_style, .env = client_env });
+    try sendHello(alloc, fd, .{ .mode = .attach, .cmd = .none, .cols = sz.cols, .rows = sz.rows, .name = name, .dir = dir, .detach_others = detach_others, .readonly = readonly, .copy_on_select = cfg.copy_on_select, .border_style = cfg.border_style, .env = client_env });
 
     var pipefds: [2]c_int = .{ -1, -1 };
     if (pipe(&pipefds) != 0) return error.PipeFailed;
@@ -4972,18 +4976,33 @@ pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, na
             if (outer_kitty) {
                 const pane_kitty = if (cl.activePane()) |ap| ap.kitty_flags != 0 else false;
                 const local_mode = cl.copy_mode or cl.search_mode or cl.command_mode or cl.rename_mode or cl.pane_pick_mode or cl.hint_mode or cl.hist_search or cl.menu != null or cl.prefix;
+                var kb: []u8 = keptbuf[0..kept];
+                if (cl.kitty_carry.items.len > 0) {
+                    ktmp.appendSlice(alloc, cl.kitty_carry.items) catch {};
+                    ktmp.appendSlice(alloc, kb) catch {};
+                    cl.kitty_carry.clearRetainingCapacity();
+                    kb = ktmp.items;
+                }
                 if (!(pane_kitty and !local_mode)) {
-                    var kb: []u8 = keptbuf[0..kept];
-                    if (cl.kitty_carry.items.len > 0) {
-                        ktmp.appendSlice(alloc, cl.kitty_carry.items) catch {};
-                        ktmp.appendSlice(alloc, kb) catch {};
-                        cl.kitty_carry.clearRetainingCapacity();
-                        kb = ktmp.items;
-                    }
                     const dec = decodeOuterKeys(kb);
                     kept = dec.n;
                     if (dec.tail > 0) cl.kitty_carry.appendSlice(alloc, kb[dec.n..][0..dec.tail]) catch {};
                     keybuf = kb[0..kept];
+                } else {
+                    // Pane wants raw kitty sequences, but climux must still intercept
+                    // its prefix (otherwise kitty-enabled fullscreen apps break prefix).
+                    var probe: [128]u8 = undefined;
+                    const plen = @min(kb.len, probe.len);
+                    @memcpy(probe[0..plen], kb[0..plen]);
+                    const pdec = decodeOuterKeys(probe[0..plen]);
+                    if (pdec.n == 1 and pdec.tail == 0 and probe[0] == cl.prefix_byte) {
+                        kb[0] = probe[0];
+                        kept = 1;
+                        keybuf = kb[0..1];
+                    } else {
+                        keybuf = kb;
+                        kept = kb.len;
+                    }
                 }
             }
             var fwd = std.ArrayList(u8).empty;

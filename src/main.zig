@@ -245,6 +245,7 @@ fn injectFlagsSep(alloc: std.mem.Allocator, items: *std.ArrayList([]const u8)) v
     const declared: bool = items.items.len > 0 and (std.mem.eql(u8, items.items[0], "attach") or
         std.mem.eql(u8, items.items[0], "config") or
         std.mem.eql(u8, items.items[0], "env") or
+        std.mem.eql(u8, items.items[0], "project") or
         (items.items.len > 1 and std.mem.eql(u8, items.items[0], "session") and std.mem.eql(u8, items.items[1], "new")));
     if (has_dd or declared) return;
     for (items.items, 0..) |a, i| {
@@ -260,6 +261,134 @@ fn oom() noreturn {
     std.debug.print("climux: out of memory\n", .{});
     std.process.exit(1);
 }
+
+test "projectSessionName is stable and readable" {
+    const a = std.testing.allocator;
+    const name1 = try projectSessionName(a, "/home/me/src/climux");
+    defer a.free(name1);
+    const name2 = try projectSessionName(a, "/home/me/src/climux");
+    defer a.free(name2);
+    try std.testing.expectEqualStrings(name1, name2);
+    try std.testing.expect(validName(name1));
+    try std.testing.expect(std.mem.startsWith(u8, name1, "climux-"));
+}
+
+test "projectSessionName differs for same basename at different paths" {
+    const a = std.testing.allocator;
+    const a_name = try projectSessionName(a, "/home/me/work/app");
+    defer a.free(a_name);
+    const b_name = try projectSessionName(a, "/home/me/personal/app");
+    defer a.free(b_name);
+    try std.testing.expect(!std.mem.eql(u8, a_name, b_name));
+    try std.testing.expect(std.mem.startsWith(u8, a_name, "app-"));
+    try std.testing.expect(std.mem.startsWith(u8, b_name, "app-"));
+}
+
+test "findProjectRoot finds nearest ancestor with .git directory" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const plen = try tmp.dir.realPath(io, &pbuf);
+    const base = pbuf[0..plen];
+
+    try tmp.dir.createDirPath(io, "repo/src/pkg");
+    try tmp.dir.createDirPath(io, "repo/.git");
+
+    const repo = try std.fmt.allocPrint(a, "{s}/repo", .{base});
+    defer a.free(repo);
+    const nested = try std.fmt.allocPrint(a, "{s}/repo/src/pkg", .{base});
+    defer a.free(nested);
+
+    const found = try findProjectRoot(io, a, nested);
+    defer a.free(found);
+    const expected = try std.Io.Dir.cwd().realPathFileAlloc(io, repo, a);
+    defer a.free(expected);
+    try std.testing.expectEqualStrings(expected, found);
+}
+
+test "findProjectRoot accepts .git worktree file" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const plen = try tmp.dir.realPath(io, &pbuf);
+    const base = pbuf[0..plen];
+
+    try tmp.dir.createDirPath(io, "wt/sub");
+    try tmp.dir.writeFile(io, .{ .sub_path = "wt/.git", .data = "gitdir: /tmp/main/.git/worktrees/wt\n" });
+
+    const wt = try std.fmt.allocPrint(a, "{s}/wt", .{base});
+    defer a.free(wt);
+    const nested = try std.fmt.allocPrint(a, "{s}/wt/sub", .{base});
+    defer a.free(nested);
+
+    const found = try findProjectRoot(io, a, nested);
+    defer a.free(found);
+    const expected = try std.Io.Dir.cwd().realPathFileAlloc(io, wt, a);
+    defer a.free(expected);
+    try std.testing.expectEqualStrings(expected, found);
+}
+
+test "findProjectRoot falls back to start directory without git" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const plen = try tmp.dir.realPath(io, &pbuf);
+    const base = pbuf[0..plen];
+
+    try tmp.dir.createDirPath(io, "plain/sub");
+
+    const plain = try std.fmt.allocPrint(a, "{s}/plain/sub", .{base});
+    defer a.free(plain);
+
+    const found = try findProjectRoot(io, a, plain);
+    defer a.free(found);
+    const expected = try std.Io.Dir.cwd().realPathFileAlloc(io, plain, a);
+    defer a.free(expected);
+    try std.testing.expectEqualStrings(expected, found);
+}
+
+test "project session identity is stable across repeated invocation" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const plen = try tmp.dir.realPath(io, &pbuf);
+    const base = pbuf[0..plen];
+
+    try tmp.dir.createDirPath(io, "repo/sub/dir");
+    try tmp.dir.createDirPath(io, "repo/.git");
+
+    const repo = try std.fmt.allocPrint(a, "{s}/repo", .{base});
+    defer a.free(repo);
+    const nested = try std.fmt.allocPrint(a, "{s}/repo/sub/dir", .{base});
+    defer a.free(nested);
+
+    const root1 = try findProjectRoot(io, a, nested);
+    defer a.free(root1);
+    const root2 = try findProjectRoot(io, a, repo);
+    defer a.free(root2);
+    try std.testing.expectEqualStrings(root1, root2);
+
+    const name1 = try projectSessionName(a, root1);
+    defer a.free(name1);
+    const name2 = try projectSessionName(a, root2);
+    defer a.free(name2);
+    try std.testing.expectEqualStrings(name1, name2);
+}
+
+test "project path resolution rejects invalid paths" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().realPathFileAlloc(io, "/no/such/climux-project-path", a));
+}
+
 
 fn die(e: anyerror) noreturn {
     if (e == error.BrokenPipe) std.process.exit(0); // reader went away: not an error
@@ -285,12 +414,16 @@ fn hasParentRef(path: []const u8) bool {
 }
 
 fn runAttachLoop(a: *App, name: []const u8, detach_others: bool, readonly: bool) !u8 {
+    return runAttachLoopWithDir(a, name, "", detach_others, readonly);
+}
+
+fn runAttachLoopWithDir(a: *App, name: []const u8, dir: []const u8, detach_others: bool, readonly: bool) !u8 {
     var target_owned: ?[]u8 = null;
     defer if (target_owned) |s| a.alloc.free(s);
     var target: []const u8 = name;
     while (true) {
         var switch_to: ?[]u8 = null;
-        const code = try client.runAttach(a.init.io, a.alloc, a.sock_path, target, a.cfg, a.init.environ_map, detach_others, readonly, &switch_to);
+        const code = try client.runAttachWithDir(a.init.io, a.alloc, a.sock_path, target, dir, a.cfg, a.init.environ_map, detach_others, readonly, &switch_to);
         if (switch_to) |s| {
             if (target_owned) |old| a.alloc.free(old);
             target_owned = s;
@@ -298,6 +431,61 @@ fn runAttachLoop(a: *App, name: []const u8, detach_others: bool, readonly: bool)
             continue;
         }
         return code;
+    }
+}
+
+fn fnv64(bytes: []const u8) u64 {
+    var h: u64 = 0xcbf29ce484222325;
+    for (bytes) |b| {
+        h ^= b;
+        h *%= 0x100000001b3;
+    }
+    return h;
+}
+
+fn projectSessionName(alloc: std.mem.Allocator, canonical_root: []const u8) ![]u8 {
+    var hash_buf: [16]u8 = undefined;
+    _ = std.fmt.bufPrint(&hash_buf, "{x:0>16}", .{fnv64(canonical_root)}) catch unreachable;
+
+    const base = std.fs.path.basename(canonical_root);
+    var name_buf: [64]u8 = undefined;
+    var n: usize = 0;
+    const max_base: usize = name_buf.len - 1 - hash_buf.len;
+    for (base) |ch| {
+        if (n >= max_base) break;
+        const c: u8 = if (std.ascii.isAlphanumeric(ch) or ch == '-' or ch == '_' or ch == '.') ch else '-';
+        if (c < 0x21 or c == 0x7f or c == ':') continue;
+        name_buf[n] = c;
+        n += 1;
+    }
+    while (n > 0 and (name_buf[n - 1] == '-' or name_buf[n - 1] == '.')) n -= 1;
+    if (n == 0) {
+        const fallback = "project";
+        @memcpy(name_buf[0..fallback.len], fallback);
+        n = fallback.len;
+    }
+    name_buf[n] = '-';
+    n += 1;
+    @memcpy(name_buf[n .. n + hash_buf.len], &hash_buf);
+    n += hash_buf.len;
+    return try alloc.dupe(u8, name_buf[0..n]);
+}
+
+fn findProjectRoot(io: std.Io, alloc: std.mem.Allocator, start_path: []const u8) ![]u8 {
+    var cur: []u8 = try alloc.dupe(u8, start_path);
+    errdefer alloc.free(cur);
+    while (true) {
+        const git_path = try std.fs.path.join(alloc, &.{ cur, ".git" });
+        defer alloc.free(git_path);
+        std.Io.Dir.cwd().access(io, git_path, .{}) catch {
+            const parent = std.fs.path.dirname(cur) orelse return cur;
+            if (std.mem.eql(u8, parent, cur)) return cur;
+            const next = try alloc.dupe(u8, parent);
+            alloc.free(cur);
+            cur = next;
+            continue;
+        };
+        return cur;
     }
 }
 
@@ -543,6 +731,31 @@ fn runShell(ctx: *cli.Context) !u8 {
         .exited => |code| @intCast(@min(code, 255)),
         else => 1,
     };
+}
+
+fn runProject(ctx: *cli.Context) !u8 {
+    const a = getApp(ctx);
+    if (ctx.positionals.len > 1) {
+        std.debug.print("climux: unknown argument '{s}'\n", .{ctx.positionals[1]});
+        return 1;
+    }
+    const raw = if (ctx.positionals.len == 1) ctx.positionals[0] else ".";
+    const start = std.Io.Dir.cwd().realPathFileAlloc(a.init.io, raw, a.alloc) catch |e| {
+        std.debug.print("climux: bad path '{s}': {s}\n", .{ raw, @errorName(e) });
+        return 1;
+    };
+    defer a.alloc.free(start);
+    const root_path = findProjectRoot(a.init.io, a.alloc, start) catch |e| {
+        std.debug.print("climux: project: {s}\n", .{@errorName(e)});
+        return 1;
+    };
+    defer a.alloc.free(root_path);
+    const name = projectSessionName(a.alloc, root_path) catch |e| {
+        std.debug.print("climux: project: {s}\n", .{@errorName(e)});
+        return 1;
+    };
+    defer a.alloc.free(name);
+    return try runAttachLoopWithDir(a, name, root_path, false, false);
 }
 
 fn runAttach(ctx: *cli.Context) !u8 {
@@ -1377,6 +1590,12 @@ const attach_cmd = cli.Command{
     },
 };
 
+const project_cmd = cli.Command{
+    .name = "project",
+    .about = "Attach/create session for project directory",
+    .run = runProject,
+};
+
 const server_kill = cli.Command{ .name = "kill", .about = "Stop server", .run = runServerKill };
 const server_restart = cli.Command{ .name = "restart", .about = "Restart server", .run = runServerRestart };
 const server_restore = cli.Command{ .name = "restore", .about = "Restore persisted sessions", .run = runServerRestore };
@@ -1670,5 +1889,5 @@ const root = cli.Command{
     .about = "Terminal multiplexer",
     .run = runDefault,
     .on_unknown_command = unknownRoot,
-    .commands = &.{ &session_cmd, &attach_cmd, &window_cmd, &pane_cmd, &client_cmd, &buffer_cmd, &server_cmd, &layout_cmd, &version_cmd, &run_shell_cmd, &list_commands_cmd, &completion_cmd, &wait_for_cmd, &if_shell_cmd, &source_file_top_cmd, &set_alias_cmd, &show_alias_cmd, &kill_server_alias, &ls_alias, &list_sessions_alias, &detach_client_alias, &events_cmd, &service_cmd },
+    .commands = &.{ &session_cmd, &attach_cmd, &project_cmd, &window_cmd, &pane_cmd, &client_cmd, &buffer_cmd, &server_cmd, &layout_cmd, &version_cmd, &run_shell_cmd, &list_commands_cmd, &completion_cmd, &wait_for_cmd, &if_shell_cmd, &source_file_top_cmd, &set_alias_cmd, &show_alias_cmd, &kill_server_alias, &ls_alias, &list_sessions_alias, &detach_client_alias, &events_cmd, &service_cmd },
 };
