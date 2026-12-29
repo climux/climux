@@ -2549,6 +2549,7 @@ const Menu = struct {
     selected: usize = 0,
     x: u16,
     y: u16,
+    hint: []const u8 = "",
 };
 
 const HintMatch = struct {
@@ -2577,9 +2578,10 @@ const menu_items = [_]MenuItem{
 /// fully inside 0..cols x 0..(rows+1) (the status row is a valid menu area).
 fn menuLayout(m: Menu, cols: u16, rows: u16) Rect {
     if (m.items.len == 0) return .{ .x = 0, .y = 0, .w = 0, .h = 0 };
-    var max_len: usize = 0;
+    var max_len: usize = m.hint.len;
     for (m.items) |it| {
-        if (it.label.len > max_len) max_len = it.label.len;
+        const shown = if (std.mem.indexOfScalar(u8, it.label, '\t')) |ix| it.label[0..ix] else it.label;
+        if (shown.len > max_len) max_len = shown.len;
     }
     const natural_w: usize = max_len + 2;
     const natural_h: usize = m.items.len + 2;
@@ -2616,8 +2618,9 @@ fn drawMenu(out: *std.ArrayList(u8), alloc: std.mem.Allocator, m: *const Menu, r
         const sel = start + i == m.selected;
         if (sel) try out.appendSlice(alloc, "\x1b[0;7m");
         const label = m.items[start + i].label;
-        const n: usize = @min(label.len, inner);
-        try out.appendSlice(alloc, label[0..n]);
+        const shown = if (std.mem.indexOfScalar(u8, label, '\t')) |ix| label[0..ix] else label;
+        const n: usize = @min(shown.len, inner);
+        try out.appendSlice(alloc, shown[0..n]);
         for (n..inner) |_| try out.append(alloc, ' ');
         if (sel) try out.appendSlice(alloc, "\x1b[0m");
         try out.appendSlice(alloc, "│");
@@ -2626,7 +2629,15 @@ fn drawMenu(out: *std.ArrayList(u8), alloc: std.mem.Allocator, m: *const Menu, r
     s = std.fmt.bufPrint(&cup, "\x1b[{d};{d}H", .{ bottom_row, rect.x + 1 }) catch return;
     try out.appendSlice(alloc, s);
     try out.appendSlice(alloc, "\x1b[0m└");
-    for (0..inner) |_| try out.appendSlice(alloc, "─");
+    if (m.hint.len > 0 and m.hint.len + 2 <= inner) {
+        try out.appendSlice(alloc, " ");
+        try out.appendSlice(alloc, m.hint);
+        try out.appendSlice(alloc, " ");
+        const used = m.hint.len + 2;
+        for (0..inner - used) |_| try out.appendSlice(alloc, "─");
+    } else {
+        for (0..inner) |_| try out.appendSlice(alloc, "─");
+    }
     try out.appendSlice(alloc, "┘\x1b[0m");
 }
 
@@ -2777,6 +2788,123 @@ test "fuzzy filter matches subsequence and ranks word starts" {
     try cl.menu_filter.appendSlice(a, "m-x");
     cl.filterSessionMenu();
     try std.testing.expectEqual(@as(usize, 0), cl.menu.?.items.len);
+}
+
+test "session picker renders metadata and hides hashed project name" {
+    const a = std.testing.allocator;
+    const meta = Client.SessionMeta{
+        .name = "myproj-a1b2c3d4",
+        .windows = 2,
+        .attached = 1,
+        .current = false,
+        .root = "/home/u/code/myproj",
+    };
+    const label = try Client.buildSessionLabel(a, meta, false, "/home/u");
+    defer a.free(label);
+    const shown = label[0 .. std.mem.indexOfScalar(u8, label, '\t') orelse label.len];
+    try std.testing.expect(std.mem.indexOf(u8, shown, "~/code/myproj") != null);
+    try std.testing.expect(std.mem.indexOf(u8, shown, "2w") != null);
+    try std.testing.expect(std.mem.indexOf(u8, shown, "attached") != null);
+    try std.testing.expect(std.mem.indexOf(u8, shown, "a1b2c3d4") == null);
+    const real = label[(std.mem.lastIndexOfScalar(u8, label, '\t') orelse 0) + 1 ..];
+    try std.testing.expectEqualStrings("myproj-a1b2c3d4", real);
+}
+
+test "session picker renders session without project metadata" {
+    const a = std.testing.allocator;
+    const meta = Client.SessionMeta{ .name = "scratch", .windows = 1, .attached = 0, .current = false, .root = "" };
+    const label = try Client.buildSessionLabel(a, meta, false, "/home/u");
+    defer a.free(label);
+    const shown = label[0 .. std.mem.indexOfScalar(u8, label, '\t') orelse label.len];
+    try std.testing.expect(std.mem.indexOf(u8, shown, "scratch") != null);
+    try std.testing.expect(std.mem.indexOf(u8, shown, "1w") != null);
+    try std.testing.expect(std.mem.indexOf(u8, shown, "attached") == null);
+}
+
+test "session picker distinguishes same-basename projects" {
+    const a = std.testing.allocator;
+    const m1 = Client.SessionMeta{ .name = "app-11111111", .windows = 1, .attached = 0, .root = "/home/u/work/a/app" };
+    const m2 = Client.SessionMeta{ .name = "app-22222222", .windows = 1, .attached = 0, .root = "/home/u/work/b/app" };
+    const l1 = try Client.buildSessionLabel(a, m1, false, "/home/u");
+    defer a.free(l1);
+    const l2 = try Client.buildSessionLabel(a, m2, false, "/home/u");
+    defer a.free(l2);
+    const s1 = l1[0 .. std.mem.indexOfScalar(u8, l1, '\t') orelse l1.len];
+    const s2 = l2[0 .. std.mem.indexOfScalar(u8, l2, '\t') orelse l2.len];
+    try std.testing.expect(std.mem.indexOf(u8, s1, "~/work/a/app") != null);
+    try std.testing.expect(std.mem.indexOf(u8, s2, "~/work/b/app") != null);
+    try std.testing.expect(!std.mem.eql(u8, s1, s2));
+}
+
+test "session picker keeps fuzzy filtering and sorts pins first" {
+    const a = std.testing.allocator;
+    var cl = Client{ .alloc = a };
+    defer {
+        for (cl.menu_owned_labels.items) |s| a.free(s);
+        cl.menu_owned_labels.deinit(a);
+        cl.menu_owned_items.deinit(a);
+        cl.menu_filter.deinit(a);
+    }
+    try cl.menu_owned_labels.append(a, try a.dupe(u8, "  ~/work/app  1w\tapp-11111111"));
+    try cl.menu_owned_labels.append(a, try a.dupe(u8, "* ~/work/zeta  1w\tzeta-22222222"));
+    try cl.menu_owned_labels.append(a, try a.dupe(u8, "  ~/work/other  1w\tother-33333333"));
+    cl.menu = .{ .items = &.{}, .selected = 0, .x = 0, .y = 0 };
+    cl.menu_filter.clearRetainingCapacity();
+    cl.filterSessionMenu();
+    try std.testing.expectEqual(@as(usize, 3), cl.menu.?.items.len);
+    try std.testing.expect(std.mem.startsWith(u8, cl.menu.?.items[0].label, "* "));
+
+    try cl.menu_filter.appendSlice(a, "app");
+    cl.filterSessionMenu();
+    try std.testing.expectEqual(@as(usize, 1), cl.menu.?.items.len);
+    try std.testing.expect(std.mem.indexOf(u8, cl.menu.?.items[0].label, "app-11111111") != null);
+
+    cl.menu_filter.clearRetainingCapacity();
+    try cl.menu_filter.appendSlice(a, "zeta");
+    cl.filterSessionMenu();
+    try std.testing.expectEqual(@as(usize, 1), cl.menu.?.items.len);
+    try std.testing.expect(std.mem.startsWith(u8, cl.menu.?.items[0].label, "* "));
+}
+
+test "session picker pin toggle persists across reload" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const plen = try tmp.dir.realPath(io, &pbuf);
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put("XDG_CONFIG_HOME", try std.fmt.allocPrint(a, "{s}", .{pbuf[0..plen]}));
+
+    Client.togglePinnedSession(a, io, &env, "proj-a");
+    var pins1 = config.readPinnedSessions(a, io, &env);
+    defer {
+        for (pins1.items) |s| a.free(s);
+        pins1.deinit(a);
+    }
+    try std.testing.expectEqual(@as(usize, 1), pins1.items.len);
+    try std.testing.expectEqualStrings("proj-a", pins1.items[0]);
+
+    // persisted file exists and reloads
+    var pins_reload = config.readPinnedSessions(a, io, &env);
+    defer {
+        for (pins_reload.items) |s| a.free(s);
+        pins_reload.deinit(a);
+    }
+    try std.testing.expectEqual(@as(usize, 1), pins_reload.items.len);
+    try std.testing.expectEqualStrings("proj-a", pins_reload.items[0]);
+
+    Client.togglePinnedSession(a, io, &env, "proj-a");
+    var pins2 = config.readPinnedSessions(a, io, &env);
+    defer {
+        for (pins2.items) |s| a.free(s);
+        pins2.deinit(a);
+    }
+    try std.testing.expectEqual(@as(usize, 0), pins2.items.len);
 }
 
 test "menuStart keeps the selected item visible" {
@@ -3160,25 +3288,114 @@ const Client = struct {
         return score;
     }
 
+    const SessionMeta = struct {
+        name: []const u8,
+        windows: usize = 0,
+        attached: usize = 0,
+        current: bool = false,
+        root: []const u8 = "",
+    };
+
+    fn parseSessionMeta(line: []const u8) ?SessionMeta {
+        // name \t windows \t attached \t current \t root
+        const t1 = std.mem.indexOfScalar(u8, line, '\t') orelse return null;
+        const rest1 = line[t1 + 1 ..];
+        const t2 = std.mem.indexOfScalar(u8, rest1, '\t') orelse return null;
+        const rest2 = rest1[t2 + 1 ..];
+        const t3 = std.mem.indexOfScalar(u8, rest2, '\t') orelse return null;
+        const rest3 = rest2[t3 + 1 ..];
+        const t4 = std.mem.indexOfScalar(u8, rest3, '\t') orelse return null;
+        const name = line[0..t1];
+        if (name.len == 0) return null;
+        return .{
+            .name = name,
+            .windows = std.fmt.parseInt(usize, rest1[0..t2], 10) catch 0,
+            .attached = std.fmt.parseInt(usize, rest2[0..t3], 10) catch 0,
+            .current = rest3[0..t4].len > 0 and rest3[0] == '1',
+            .root = rest3[t4 + 1 ..],
+        };
+    }
+
+    fn shortenHomePath(alloc: std.mem.Allocator, path: []const u8, home: []const u8) ![]u8 {
+        if (home.len > 0 and std.mem.startsWith(u8, path, home)) {
+            if (path.len == home.len) return try alloc.dupe(u8, "~");
+            if (path[home.len] == '/') return try std.fmt.allocPrint(alloc, "~{s}", .{path[home.len..]});
+        }
+        return try alloc.dupe(u8, path);
+    }
+
+    fn isPinnedName(pins: []const []const u8, name: []const u8) bool {
+        for (pins) |p| if (std.mem.eql(u8, p, name)) return true;
+        return false;
+    }
+
+    fn togglePinnedSession(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, name: []const u8) void {
+        var pins = config.readPinnedSessions(alloc, io, env);
+        defer {
+            for (pins.items) |s| alloc.free(s);
+            pins.deinit(alloc);
+        }
+        var found = false;
+        var i: usize = 0;
+        while (i < pins.items.len) {
+            if (std.mem.eql(u8, pins.items[i], name)) {
+                alloc.free(pins.items[i]);
+                _ = pins.orderedRemove(i);
+                found = true;
+            } else {
+                i += 1;
+            }
+        }
+        if (!found) {
+            if (alloc.dupe(u8, name)) |dup| {
+                pins.append(alloc, dup) catch alloc.free(dup);
+            } else |_| {}
+        }
+        config.writePinnedSessions(alloc, io, env, pins.items);
+    }
+
+    fn buildSessionLabel(alloc: std.mem.Allocator, meta: SessionMeta, pinned: bool, home: []const u8) ![]u8 {
+        const display_path = if (meta.root.len > 0) meta.root else meta.name;
+        const shortened = try shortenHomePath(alloc, display_path, home);
+        defer alloc.free(shortened);
+        var out = std.ArrayList(u8).empty;
+        errdefer out.deinit(alloc);
+        try out.appendSlice(alloc, if (pinned) "* " else "  ");
+        try out.appendSlice(alloc, shortened);
+        var tmp: [48]u8 = undefined;
+        const ws = std.fmt.bufPrint(&tmp, "  {d}w", .{meta.windows}) catch "  0w";
+        try out.appendSlice(alloc, ws);
+        if (meta.attached > 0) try out.appendSlice(alloc, "  attached");
+        // hidden real session name
+        try out.append(alloc, '\t');
+        try out.appendSlice(alloc, meta.name);
+        return try out.toOwnedSlice(alloc);
+    }
+
     /// Rebuild the visible items from the labels using the filter query.
     fn filterSessionMenu(self: *Client) void {
         self.menu_owned_items.clearRetainingCapacity();
         const q = self.menu_filter.items;
-        const Scored = struct { score: i32, idx: usize, label: []const u8 };
+        const Scored = struct { score: i32, idx: usize, pinned: bool, label: []const u8 };
         var scored = std.ArrayList(Scored).empty;
         defer scored.deinit(self.alloc);
         for (self.menu_owned_labels.items, 0..) |name, idx| {
             const shown = if (std.mem.indexOfScalar(u8, name, '\t')) |ix| name[0..ix] else name;
             const sc = fuzzyScore(q, shown) orelse continue;
-            scored.append(self.alloc, .{ .score = sc, .idx = idx, .label = name }) catch {};
+            const pinned = std.mem.startsWith(u8, shown, "* ");
+            scored.append(self.alloc, .{ .score = sc, .idx = idx, .pinned = pinned, .label = name }) catch {};
         }
-        // Stable insertion sort: higher score first, original order on ties.
+        // Stable insertion sort: pinned first, then higher score, then original order.
         var i: usize = 1;
         while (i < scored.items.len) : (i += 1) {
             const cur = scored.items[i];
             var j = i;
-            while (j > 0 and (scored.items[j - 1].score < cur.score or (scored.items[j - 1].score == cur.score and scored.items[j - 1].idx > cur.idx))) : (j -= 1) {
-                scored.items[j] = scored.items[j - 1];
+            while (j > 0) : (j -= 1) {
+                const prev = scored.items[j - 1];
+                const better = (cur.pinned and !prev.pinned) or
+                    (cur.pinned == prev.pinned and (cur.score > prev.score or (cur.score == prev.score and cur.idx < prev.idx)));
+                if (!better) break;
+                scored.items[j] = prev;
             }
             scored.items[j] = cur;
         }
@@ -3208,32 +3425,78 @@ const Client = struct {
         self.menu_window = win_idx;
     }
 
-    fn openSessionMenu(self: *Client, sock_path: []const u8, anchor_x: u16, anchor_y: u16) !void {
-        self.clearMenu();
-        const raw = queryCommand(self.alloc, sock_path, .list_sessions, "") catch return;
+    fn rebuildSessionMenu(self: *Client, io: std.Io, env: *const std.process.Environ.Map, sock_path: []const u8) !void {
+        const raw = queryCommand(self.alloc, sock_path, .list_sessions, "meta") catch return;
         defer self.alloc.free(raw);
+
+        var pins = config.readPinnedSessions(self.alloc, io, env);
+        defer {
+            for (pins.items) |s| self.alloc.free(s);
+            pins.deinit(self.alloc);
+        }
+        const home = env.get("HOME") orelse "";
+
+        var new_labels = std.ArrayList([]u8).empty;
+        errdefer {
+            for (new_labels.items) |s| self.alloc.free(s);
+            new_labels.deinit(self.alloc);
+        }
         var it = std.mem.splitScalar(u8, raw, '\n');
         while (it.next()) |line| {
             if (line.len == 0) continue;
-            // format: "name: N windows (attached)"
-            const colon = std.mem.indexOf(u8, line, ":") orelse line.len;
-            const name = line[0..colon];
-            if (name.len == 0) continue;
-            const attached = std.mem.indexOf(u8, line, "(attached") != null;
-            const dup = if (attached)
-                try std.fmt.allocPrint(self.alloc, "{s}\t(attached)", .{name})
-            else
-                try self.alloc.dupe(u8, name);
-            errdefer self.alloc.free(dup);
-            try self.menu_owned_labels.append(self.alloc, dup);
+            const meta = parseSessionMeta(line) orelse continue;
+            const pinned = isPinnedName(pins.items, meta.name);
+            const label = buildSessionLabel(self.alloc, meta, pinned, home) catch continue;
+            try new_labels.append(self.alloc, label);
         }
+
+        for (self.menu_owned_labels.items) |s| self.alloc.free(s);
+        self.menu_owned_labels.deinit(self.alloc);
+        self.menu_owned_labels = new_labels;
+        self.menu_owned_items.clearRetainingCapacity();
+    }
+
+    fn refreshSessionMenu(self: *Client, io: std.Io, env: *const std.process.Environ.Map, sock_path: []const u8) !void {
+        var sel_buf: [128]u8 = undefined;
+        var sel_len: usize = 0;
+        if (self.menu) |m| {
+            if (m.selected < m.items.len) {
+                const label = m.items[m.selected].label;
+                const real = if (std.mem.lastIndexOfScalar(u8, label, '\t')) |ix| label[ix + 1 ..] else label;
+                sel_len = @min(real.len, sel_buf.len);
+                @memcpy(sel_buf[0..sel_len], real[0..sel_len]);
+            }
+        }
+        const sel = sel_buf[0..sel_len];
+
+        try self.rebuildSessionMenu(io, env, sock_path);
+        self.filterSessionMenu();
+        if (self.menu) |*m| {
+            m.hint = "ctrl-p pin";
+            if (sel.len > 0) {
+                for (m.items, 0..) |mi, i| {
+                    const real = if (std.mem.lastIndexOfScalar(u8, mi.label, '\t')) |ix| mi.label[ix + 1 ..] else mi.label;
+                    if (std.mem.eql(u8, real, sel)) {
+                        m.selected = i;
+                        break;
+                    }
+                }
+            }
+            if (m.selected >= m.items.len and m.items.len > 0) m.selected = m.items.len - 1;
+        }
+    }
+
+    fn openSessionMenu(self: *Client, io: std.Io, env: *const std.process.Environ.Map, sock_path: []const u8, anchor_x: u16, anchor_y: u16) !void {
+        self.clearMenu();
+        try self.rebuildSessionMenu(io, env, sock_path);
         if (self.menu_owned_labels.items.len == 0) return;
-        self.menu = .{ .items = &.{}, .selected = 0, .x = anchor_x, .y = anchor_y };
+        self.menu = .{ .items = &.{}, .selected = 0, .x = anchor_x, .y = anchor_y, .hint = "ctrl-p pin" };
         self.menu_filter.clearRetainingCapacity();
         self.filterSessionMenu();
         // select current session if present
         for (self.menu.?.items, 0..) |mi, i| {
-            if (std.mem.eql(u8, mi.label[0 .. std.mem.indexOfScalar(u8, mi.label, '\t') orelse mi.label.len], self.name)) {
+            const real = if (std.mem.lastIndexOfScalar(u8, mi.label, '\t')) |ix| mi.label[ix + 1 ..] else mi.label;
+            if (std.mem.eql(u8, real, self.name)) {
                 self.menu.?.selected = i;
                 break;
             }
@@ -4847,7 +5110,7 @@ pub fn runAttachWithDir(io: std.Io, alloc: std.mem.Allocator, sock_path: []const
                         if (m.ev.kind == mouse_press and hit_tab == null) cl.last_tab_click = null;
                         if (m.ev.kind == mouse_release) cl.drag_tab_from = null;
                         if (m.ev.kind == mouse_press and on_status and m.ev.x >= 1 and m.ev.x <= name_end) {
-                            cl.openSessionMenu(sock_path, m.ev.x, m.ev.y) catch {};
+                            cl.openSessionMenu(io, env, sock_path, m.ev.x, m.ev.y) catch {};
                             cl.drawAll() catch {};
                         } else if ((m.ev.kind == mouse_press or m.ev.kind == mouse_drag) and m.ev.button == 0 and hit_tab != null) {
                             // left click/drag on window tab => activate; a second click renames
@@ -5189,7 +5452,7 @@ pub fn runAttachWithDir(io: std.Io, alloc: std.mem.Allocator, sock_path: []const
                                 continue;
                             }
                             if (std.mem.eql(u8, line, "choose-session") or std.mem.eql(u8, line, "choose-tree") or std.mem.eql(u8, line, "sessions") or std.mem.eql(u8, line, "list-sessions") or std.mem.eql(u8, line, "ls")) {
-                                cl.openSessionMenu(sock_path, 1, cl.rows) catch {};
+                                cl.openSessionMenu(io, env, sock_path, 1, cl.rows) catch {};
                                 cl.drawAll() catch {};
                                 continue;
                             }
@@ -5617,6 +5880,18 @@ pub fn runAttachWithDir(io: std.Io, alloc: std.mem.Allocator, sock_path: []const
                         cl.drawAll() catch {};
                         continue;
                     }
+                    if (cl.menu_kind == .sessions and byte == 0x10) { // Ctrl-P: pin/unpin selected session
+                        if (cl.menu) |menu| {
+                            if (menu.selected < menu.items.len) {
+                                const label = menu.items[menu.selected].label;
+                                const real = if (std.mem.lastIndexOfScalar(u8, label, '\t')) |ix| label[ix + 1 ..] else label;
+                                if (real.len > 0) Client.togglePinnedSession(alloc, io, env, real);
+                            }
+                        }
+                        cl.refreshSessionMenu(io, env, sock_path) catch {};
+                        cl.drawAll() catch {};
+                        continue;
+                    }
                     if (cl.menu_input.feed(byte)) |cmd| {
                         switch (cmd) {
                             .up => {
@@ -5670,8 +5945,8 @@ pub fn runAttachWithDir(io: std.Io, alloc: std.mem.Allocator, sock_path: []const
                                     if (cl.menu_kind == .sessions) {
                                         if (idx < menu.items.len) {
                                             const label = menu.items[idx].label;
-                                            const target = if (std.mem.indexOfScalar(u8, label, '\t')) |ix| label[0..ix] else label;
-                                            if (!std.mem.eql(u8, target, cl.name)) {
+                                            const target = if (std.mem.lastIndexOfScalar(u8, label, '\t')) |ix| label[ix + 1 ..] else label;
+                                            if (target.len > 0 and !std.mem.eql(u8, target, cl.name)) {
                                                 switch_to.* = try alloc.dupe(u8, target);
                                             }
                                         }
@@ -5871,7 +6146,7 @@ pub fn runAttachWithDir(io: std.Io, alloc: std.mem.Allocator, sock_path: []const
                                 cl.drawAll() catch {};
                             },
                             .session_menu => {
-                                cl.openSessionMenu(sock_path, 1, cl.rows) catch {};
+                                cl.openSessionMenu(io, env, sock_path, 1, cl.rows) catch {};
                                 cl.drawAll() catch {};
                             },
                             .pane_pick => {
@@ -5920,7 +6195,7 @@ pub fn runAttachWithDir(io: std.Io, alloc: std.mem.Allocator, sock_path: []const
                         'o' => try actions.append(alloc, @intFromEnum(protocol.Action.rotate_panes)),
                         'R' => try actions.append(alloc, @intFromEnum(protocol.Action.respawn_pane)),
                         's' => {
-                            cl.openSessionMenu(sock_path, 1, cl.rows) catch {};
+                            cl.openSessionMenu(io, env, sock_path, 1, cl.rows) catch {};
                             cl.drawAll() catch {};
                         },
                         'w' => {
@@ -6008,7 +6283,7 @@ pub fn runAttachWithDir(io: std.Io, alloc: std.mem.Allocator, sock_path: []const
                         },
                         .search => { cl.search_mode = true; cl.search_cursor = cl.search_query.items.len; cl.search_reverse = false; cl.hist_search = false; cl.drawAll() catch {}; },
                         .command => { cl.command_mode = true; cl.command_query.clearRetainingCapacity(); cl.command_query.appendSlice(alloc, cl.last_command.items) catch {}; cl.drawAll() catch {}; },
-                        .session_menu => { cl.openSessionMenu(sock_path, 1, cl.rows) catch {}; cl.drawAll() catch {}; },
+                        .session_menu => { cl.openSessionMenu(io, env, sock_path, 1, cl.rows) catch {}; cl.drawAll() catch {}; },
                         .pane_pick => { cl.pane_pick_mode = true; cl.pane_pick_val = 0; cl.pane_pick_len = 0; cl.drawAll() catch {}; },
                         .action => |act| {
                             try actions.append(alloc, @intFromEnum(act));

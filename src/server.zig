@@ -117,6 +117,7 @@ fn syncCopyHistory(cp: *Copy, g: *vt.Grid) void {
 const Session = struct {
     name: []u8,
     group: []u8 = &.{}, // session group (empty = none)
+    root: []u8 = &.{}, // creation/project dir (empty = unknown)
     windows: std.ArrayList(*Window) = .empty,
     active_win: usize = 0,
     last_win: usize = 0,
@@ -967,6 +968,8 @@ pub const Server = struct {
         errdefer s.alloc.destroy(sess);
         sess.* = .{ .name = try s.alloc.dupe(u8, name), .cols = cols, .rows = rows };
         errdefer s.alloc.free(sess.name);
+        if (cwd) |d| sess.root = try s.alloc.dupe(u8, d);
+        errdefer if (sess.root.len > 0) s.alloc.free(sess.root);
         errdefer s.freeClientEnv(sess);
         if (client_env) |block| try s.setClientEnv(sess, block);
         try s.sessions.append(s.alloc, sess);
@@ -1309,6 +1312,7 @@ pub const Server = struct {
         s.freeClientEnv(sess);
         if (sess.last_search) |b| s.alloc.free(b);
         if (sess.group.len > 0) s.alloc.free(sess.group);
+        if (sess.root.len > 0) s.alloc.free(sess.root);
         s.alloc.free(sess.name);
         for (s.sessions.items, 0..) |ss, i| {
             if (ss == sess) { _ = s.sessions.swapRemove(i); break; }
@@ -1350,6 +1354,7 @@ pub const Server = struct {
         s.freeClientEnv(sess);
         if (sess.last_search) |b| s.alloc.free(b);
         if (sess.group.len > 0) s.alloc.free(sess.group);
+        if (sess.root.len > 0) s.alloc.free(sess.root);
         for (s.clients.items) |cl| {
             if (!attachedTo(cl, sess)) continue;
             s.sendText(cl.fd, .exit, "session killed");
@@ -2515,12 +2520,23 @@ pub const Server = struct {
             .command => {
                 switch (h.cmd) {
                     .list_sessions => {
+                        const meta = std.mem.eql(u8, h.name, "meta");
                         var out = std.ArrayList(u8).empty;
                         defer out.deinit(s.alloc);
                         for (s.sessions.items) |sess| {
                             var attached: usize = 0;
                             for (s.clients.items) |ccl| { if (attachedTo(ccl, sess)) attached += 1; }
                             const is_current = if (cl.session_name) |sn| std.mem.eql(u8, sn, sess.name) else false;
+                            if (meta) {
+                                var tmp: [96]u8 = undefined;
+                                const line = std.fmt.bufPrint(&tmp, "{d}\t{d}\t{d}\t", .{ sess.windows.items.len, attached, @as(u8, if (is_current) 1 else 0) }) catch continue;
+                                try out.appendSlice(s.alloc, sess.name);
+                                try out.appendSlice(s.alloc, "\t");
+                                try out.appendSlice(s.alloc, line);
+                                try out.appendSlice(s.alloc, sess.root);
+                                try out.appendSlice(s.alloc, "\n");
+                                continue;
+                            }
                             try out.appendSlice(s.alloc, sess.name);
                             var tmp: [160]u8 = undefined;
                             const ws: []const u8 = if (sess.windows.items.len == 1) "window" else "windows";
@@ -2544,7 +2560,7 @@ pub const Server = struct {
                                 try out.appendSlice(s.alloc, ")\n");
                             }
                         }
-                        if (out.items.len == 0) try out.appendSlice(s.alloc, "no sessions\n");
+                        if (out.items.len == 0 and !meta) try out.appendSlice(s.alloc, "no sessions\n");
                         s.sendText(cl.fd, .result, out.items);
                         cl.close_after = true;
                     },

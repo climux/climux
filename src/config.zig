@@ -811,6 +811,45 @@ fn writeFileAtomic(io: std.Io, cfg_path: []const u8, content: []const u8) !void 
     try atomic.replace(io);
 }
 
+pub fn pinnedSessionsPath(alloc: std.mem.Allocator, env: *const std.process.Environ.Map) !?[]u8 {
+    const p = try configPath(alloc, env) orelse return null;
+    defer alloc.free(p);
+    const dir = std.fs.path.dirname(p) orelse ".";
+    return try std.fmt.allocPrint(alloc, "{s}/pinned-sessions", .{dir});
+}
+
+pub fn readPinnedSessions(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map) std.ArrayList([]u8) {
+    var out = std.ArrayList([]u8).empty;
+    const path = pinnedSessionsPath(alloc, env) catch return out;
+    const p = path orelse return out;
+    defer alloc.free(p);
+    const content = std.Io.Dir.cwd().readFileAlloc(io, p, alloc, .limited(64 * 1024)) catch return out;
+    defer alloc.free(content);
+    var it = std.mem.splitScalar(u8, content, '\n');
+    while (it.next()) |line| {
+        if (line.len == 0) continue;
+        const dup = alloc.dupe(u8, line) catch continue;
+        out.append(alloc, dup) catch {
+            alloc.free(dup);
+            continue;
+        };
+    }
+    return out;
+}
+
+pub fn writePinnedSessions(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, names: []const []const u8) void {
+    const path = pinnedSessionsPath(alloc, env) catch return;
+    const p = path orelse return;
+    defer alloc.free(p);
+    var out = std.ArrayList(u8).empty;
+    defer out.deinit(alloc);
+    for (names) |name| {
+        out.appendSlice(alloc, name) catch return;
+        out.append(alloc, '\n') catch return;
+    }
+    writeFileAtomic(io, p, out.items) catch return;
+}
+
 fn isEnvKey(key: []const u8) bool {
     if (!std.mem.startsWith(u8, key, "env_") or key.len <= 4) return false;
     const name = key[4..];
