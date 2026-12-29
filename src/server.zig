@@ -4670,6 +4670,85 @@ fn expectPaneOutput(alloc: std.mem.Allocator, fd: i32, buf: *std.ArrayList(u8), 
     return error.OutputTimeout;
 }
 
+/// Drain a PTY master until `needle` appears in accumulated output or attempts run out.
+fn ptyOutputUntil(alloc: std.mem.Allocator, master: i32, acc: *std.ArrayList(u8), needle: []const u8, tries: usize) !bool {
+    for (0..tries) |_| {
+        var pf = [_]std.posix.pollfd{.{ .fd = master, .events = std.posix.POLL.IN, .revents = 0 }};
+        const ready = std.posix.poll(&pf, 50) catch 0;
+        if (ready > 0 and pf[0].revents & std.posix.POLL.IN != 0) {
+            var chunk: [4096]u8 = undefined;
+            const n = pty.readFd(master, &chunk) catch 0;
+            if (n > 0) try acc.appendSlice(alloc, chunk[0..n]);
+        }
+        if (std.mem.indexOf(u8, acc.items, needle) != null) return true;
+        if (ready > 0 and pf[0].revents & (std.posix.POLL.HUP | std.posix.POLL.ERR) != 0) return false;
+    }
+    return false;
+}
+
+test "integration: attached client renders pane output and detaches under a PTY" {
+    const client = @import("client.zig");
+    const alloc = std.testing.allocator;
+    var path_buf: [128]u8 = undefined;
+    const path = std.fmt.bufPrint(&path_buf, "/tmp/climux-pty-smoke-{d}.sock", .{pty.myPid()}) catch unreachable;
+    pty.unlinkPath(path);
+    const srv_pid = try spawnTestServer(path);
+    defer killServerChild(srv_pid);
+    defer pty.unlinkPath(path);
+
+    const probe = try connectRetry(path);
+    pty.closeFd(probe);
+
+    const child = try pty.forkPty(80, 25);
+    if (child.pid == 0) {
+        pty.ignoreSigpipe();
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        const aa = arena.allocator();
+        var env_map = std.process.Environ.Map.init(aa);
+        var switch_to: ?[]u8 = null;
+        const rc = client.runAttach(std.testing.io, aa, path, "default", .{}, &env_map, false, false, &switch_to) catch c._exit(1);
+        c._exit(rc);
+    }
+    try std.testing.expect(child.pid > 0);
+    const master = child.fd;
+    defer pty.closeFd(master);
+    var child_reaped = false;
+    defer if (!child_reaped) {
+        pty.killPid(child.pid, 9);
+        var st: c_int = 0;
+        _ = c.waitpid(child.pid, &st, 0);
+    };
+
+    var acc = std.ArrayList(u8).empty;
+    defer acc.deinit(alloc);
+    try std.testing.expect(try ptyOutputUntil(alloc, master, &acc, "default", 200));
+
+    try pty.writeAllRaw(master, "echo CLIMUX_SMOKE_42\n");
+    try std.testing.expect(try ptyOutputUntil(alloc, master, &acc, "CLIMUX_SMOKE_42", 400));
+
+    // Prefix + d must detach cleanly and let runAttach return 0.
+    try pty.writeAllRaw(master, "\x01d");
+    var st: c_int = 0;
+    for (0..300) |_| {
+        if (c.waitpid(child.pid, &st, c.W.NOHANG) == child.pid) {
+            child_reaped = true;
+            break;
+        }
+        // Keep draining the master: the client blocks writing its redraws
+        // when the PTY output buffer fills, and then never reads the detach keys.
+        var pf = [_]std.posix.pollfd{.{ .fd = master, .events = std.posix.POLL.IN, .revents = 0 }};
+        _ = std.posix.poll(&pf, 10) catch 0;
+        if (pf[0].revents & std.posix.POLL.IN != 0) {
+            var chunk: [4096]u8 = undefined;
+            _ = pty.readFd(master, &chunk) catch 0;
+        }
+    }
+    try std.testing.expect(child_reaped);
+    const st_u: u32 = @bitCast(st);
+    try std.testing.expect(c.W.IFEXITED(st_u));
+    try std.testing.expectEqual(@as(u8, 0), c.W.EXITSTATUS(st_u));
+}
+
 /// Read and discard frames until the stream goes quiet (short timeout).
 fn drainFrames(alloc: std.mem.Allocator, fd: i32, buf: *std.ArrayList(u8)) void {
     while (true) {

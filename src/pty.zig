@@ -144,6 +144,18 @@ pub fn spawnPane(alloc: std.mem.Allocator, shell: []const u8, cols: u16, rows: u
     return .{ .pid = pid, .fd = master };
 }
 
+/// forkpty wrapper for tests that need a child attached to a fresh PTY.
+/// Returns `pid == 0, fd == -1` in the child; the parent gets a nonblocking master.
+pub fn forkPty(cols: u16, rows: u16) !Spawned {
+    var ws = std.posix.winsize{ .row = rows, .col = cols, .xpixel = 0, .ypixel = 0 };
+    var master: c_int = -1;
+    const pid = forkpty(&master, null, null, &ws);
+    if (pid == 0) return .{ .pid = 0, .fd = -1 };
+    if (pid < 0) return error.ForkFailed;
+    setNonblock(master);
+    return .{ .pid = pid, .fd = master };
+}
+
 pub fn killPid(pid: i32, sig: i32) void { _ = kill(pid, sig); }
 
 extern "c" fn fork() c_int;

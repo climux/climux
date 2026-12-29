@@ -1,0 +1,39 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.16.0
+      - name: Build
+        run: zig build
+      - name: Test
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="$(mktemp)"
+          trap 'rm -f "$log"' EXIT
+          zig build test --summary all 2>&1 | tee "$log"
+          re='run test ([0-9]+) pass \(([0-9]+) total\)'
+          line="$(grep -E 'run test [0-9]+ pass \([0-9]+ total\)' "$log" | head -n 1 || true)"
+          if [[ ! "$line" =~ $re ]]; then
+            echo "::error::No executed test count found in zig build test --summary all output" >&2
+            exit 1
+          fi
+          passed="${BASH_REMATCH[1]}"
+          total="${BASH_REMATCH[2]}"
+          if (( passed == 0 || passed != total )); then
+            echo "::error::Invalid executed test count: passed=$passed total=$total" >&2
+            exit 1
+          fi
+          echo "Executed tests: $passed/$total"

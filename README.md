@@ -25,7 +25,7 @@ curl -fsSL https://raw.githubusercontent.com/climux/climux/master/install.sh | s
 
 Installs the latest release to `$HOME/.local/bin` (`INSTALL_DIR` overrides).
 
-Release targets: `x86_64-linux-musl`, `aarch64-linux-musl`, `x86_64-freebsd`, `aarch64-freebsd`.
+Release targets: `x86_64-linux-musl`, `aarch64-linux-musl`, `x86_64-freebsd`, `aarch64-freebsd`. FreeBSD artifacts are cross-built on Linux and have not yet been runtime-validated.
 
 ## 30-second start
 
@@ -148,22 +148,19 @@ zig build
 zig build test --summary all
 ```
 
-Binary: `zig-out/bin/climux`. On Linux hosts the default target is `x86_64-linux-musl` for clean `forkpty` linking; override with `-Dtarget=...`.
+Binary: `zig-out/bin/climux`. On Linux hosts the default target is `x86_64-linux-musl` for clean `forkpty` linking; override with `-Dtarget=...`. CI runs the same build and test commands on push and pull requests.
 
-## Must-have next (climux style)
+## Known limitations / next steps
 
-Grounded in tmux's change history, but kept small:
-
-- **TUI correctness:** scroll-region/origin edge cases, insert/delete/linefeed/wrap behavior, and predictable resize/reflow (normal-screen height shrink preserves into scrollback; width change does basic soft-wrap reflow for visible rows+history with wrap flags; alt-screen stable; DECSC/DECRC restores cursor+SGR+wrap/origin subset; LNM supported).
-- **Input reliability:** keep bracketed paste/mouse/keyboard paths lossless (lone `Esc` no longer hangs on paste-start detection); answer common terminal queries so apps don’t hang. Kitty keyboard / modifyOtherKeys: tracked minimally (no full protocol), but safe/no-hang.
-- **Copy/search that feels instant:** fast scrollback search, clear selection modes, yank/paste that works across local/SSH terminals.
-- **Simple layouts + resize:** a few solid layouts and keyboard/mouse resize; no layout DSL.
-- **Config that stays tiny:** key=value, binds, env, status tokens — no scripting language.
-- **Rock-solid sessions:** no PTY leaks/crashes, clean detach/reattach, clear dead-pane recovery (`pane dead` overlay + `prefix+R` respawn).
+- **FreeBSD runtime validation:** FreeBSD binaries are cross-built on Linux but have not been run on a FreeBSD host.
+- **TUI fidelity:** the VT emulator covers common interactive apps but not every scroll-region/origin, insert/delete, linefeed, wrap, or resize edge case. Full-screen vim/htop fidelity is intentionally out of scope for now.
+- **Terminal queries and input:** keep bracketed paste/mouse/keyboard paths lossless and answer remaining common terminal queries; some query-waiting shells/apps can still block, so the pane shell defaults to `/bin/bash` (configurable with `shell`).
+- **Copy/search:** keep scrollback search, selection modes, and yank/paste reliable and fast across local and SSH terminals.
+- **Sessions and layouts:** a few solid layouts, tiny key=value config, and leak-free detach/reattach with dead-pane recovery (`pane dead` overlay + `prefix+R` respawn) remain the core priorities.
 
 ## Notes
 
-- Platforms: Linux, FreeBSD. macOS and Windows not supported.
+- Platforms: Linux (tested); FreeBSD binaries are cross-built but runtime-unvalidated. macOS and Windows are not supported.
 - Socket: `CLIMUX_SOCKET` or `$XDG_RUNTIME_DIR/climux-<uid>.sock` or `/tmp/climux-<uid>.sock`.
 - Panes use `config shell`, else `$SHELL`, else `/bin/bash`.
 - climux is intentionally small; it covers the core multiplexer workflow, not every tmux feature.
