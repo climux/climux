@@ -5685,7 +5685,10 @@ test "integration: search match yank preserves wide char" {
     try sendAction(alloc, fd, .copy_mode);
     snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
     freeSnapshot(alloc, snap);
-    try sendTag(alloc, fd, .search, "\x01\xE7\x95\x8C"); // backward from live-bottom cursor: avoids fragile line positioning
+    try sendAction(alloc, fd, .copy_home);
+    snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    freeSnapshot(alloc, snap);
+    try sendTag(alloc, fd, .search, "\x00\xE7\x95\x8C"); // forward from top: deterministic
     snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
     freeSnapshot(alloc, snap);
     try sendAction(alloc, fd, .copy_yank);

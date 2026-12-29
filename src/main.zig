@@ -475,8 +475,14 @@ fn findProjectRoot(io: std.Io, alloc: std.mem.Allocator, start_path: []const u8)
         const git_path = try std.fs.path.join(alloc, &.{ cur, ".git" });
         defer alloc.free(git_path);
         std.Io.Dir.cwd().access(io, git_path, .{}) catch {
-            const parent = std.fs.path.dirname(cur) orelse return cur;
-            if (std.mem.eql(u8, parent, cur)) return cur;
+            const parent = std.fs.path.dirname(cur) orelse {
+                alloc.free(cur);
+                return try alloc.dupe(u8, start_path);
+            };
+            if (std.mem.eql(u8, parent, cur)) {
+                alloc.free(cur);
+                return try alloc.dupe(u8, start_path);
+            }
             const next = try alloc.dupe(u8, parent);
             alloc.free(cur);
             cur = next;
