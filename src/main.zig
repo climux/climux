@@ -336,10 +336,10 @@ test "findProjectRoot falls back to start directory without git" {
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const root = try std.fmt.bufPrint(&tmp_buf, "/tmp/climux-nogit-{d}", .{pty.myPid()});
-    std.Io.Dir.cwd().deleteTree(io, root) catch {};
-    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
-    const plain_path = try std.fmt.allocPrint(a, "{s}/plain/sub", .{root});
+    const tmp_root = try std.fmt.bufPrint(&tmp_buf, "/tmp/climux-nogit-{d}", .{pty.myPid()});
+    std.Io.Dir.cwd().deleteTree(io, tmp_root) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, tmp_root) catch {};
+    const plain_path = try std.fmt.allocPrint(a, "{s}/plain/sub", .{tmp_root});
     defer a.free(plain_path);
     try std.Io.Dir.cwd().createDirPath(io, plain_path);
 
