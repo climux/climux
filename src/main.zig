@@ -533,7 +533,7 @@ fn runConfigMigrate(ctx: *cli.Context) !u8 {
         if (std.mem.eql(u8, p, "--dry-run")) { dry_run = true; }
         else { std.debug.print("climux: unknown argument '{s}'\n", .{p}); return 1; }
     }
-    const cfg_path = config.defaultPath(a.alloc) catch null;
+    const cfg_path = config.configPath(a.alloc, a.init.environ_map) catch null;
     if (cfg_path == null) {
         std.debug.print("climux: config migrate: no config path\n", .{});
         return 1;
@@ -541,12 +541,7 @@ fn runConfigMigrate(ctx: *cli.Context) !u8 {
     defer a.alloc.free(cfg_path.?);
     const path = cfg_path.?;
     const io = a.init.io;
-    const f = std.Io.Dir.cwd().openFile(io, path, .{}) catch {
-        std.debug.print("climux: config migrate: no config file at {s}\n", .{path});
-        return 1;
-    };
-    defer f.close(io);
-    const content = f.readToEndAlloc(a.init.io, a.alloc, 1024 * 1024) catch {
+    const content = std.Io.Dir.cwd().readFileAlloc(io, path, a.alloc, .limited(1024 * 1024)) catch {
         std.debug.print("climux: config migrate: cannot read {s}\n", .{path});
         return 1;
     };
@@ -556,7 +551,7 @@ fn runConfigMigrate(ctx: *cli.Context) !u8 {
     defer out.deinit(a.alloc);
     var it = std.mem.splitScalar(u8, content, '\n');
     while (it.next()) |line| {
-        const trimmed = std.mem.trimRight(u8, line, " \t\r");
+        const trimmed = std.mem.trimEnd(u8, line, " \t\r");
         try out.appendSlice(a.alloc, trimmed);
         try out.append(a.alloc, '\n');
     }
@@ -618,27 +613,46 @@ fn runDoctor(ctx: *cli.Context) !u8 {
     const io = a.init.io;
     var out = std.ArrayList(u8).empty;
     defer out.deinit(a.alloc);
-    const w = out.writer(a.alloc);
-    try w.print("climux doctor\n", .{});
-    try w.print("version: {s}\n", .{version});
-    try w.print("os: {s}\n", .{@tagName(builtin.os.tag)});
-    try w.print("arch: {s}\n", .{@tagName(builtin.cpu.arch)});
-    try w.print("socket: {s}\n", .{a.sock_path});
+    var tmpbuf: [512]u8 = undefined;
+    try out.appendSlice(a.alloc, "climux doctor\n");
+    {
+        const line = std.fmt.bufPrint(&tmpbuf, "version: {s}\n", .{version}) catch "version: ?\n";
+        try out.appendSlice(a.alloc, line);
+    }
+    {
+        const line = std.fmt.bufPrint(&tmpbuf, "os: {s}\n", .{@tagName(builtin.os.tag)}) catch "os: ?\n";
+        try out.appendSlice(a.alloc, line);
+    }
+    {
+        const line = std.fmt.bufPrint(&tmpbuf, "arch: {s}\n", .{@tagName(builtin.cpu.arch)}) catch "arch: ?\n";
+        try out.appendSlice(a.alloc, line);
+    }
+    {
+        const line = std.fmt.bufPrint(&tmpbuf, "socket: {s}\n", .{a.sock_path}) catch "socket: ?\n";
+        try out.appendSlice(a.alloc, line);
+    }
     const server_running = blk: {
         const st = pty.probeSocket(a.sock_path);
         break :blk st == .live;
     };
-    try w.print("server: {s}\n", .{if (server_running) "running" else "not-running"});
-    const cfg_path = config.defaultPath(a.alloc) catch null;
+    try out.appendSlice(a.alloc, if (server_running) "server: running\n" else "server: not-running\n");
+    const cfg_path = config.configPath(a.alloc, a.init.environ_map) catch null;
     defer if (cfg_path) |p| a.alloc.free(p);
-    if (cfg_path) |p| try w.print("config: {s}\n", .{p}) else try w.print("config: (none)\n", .{});
+    if (cfg_path) |p| {
+        const line = std.fmt.bufPrint(&tmpbuf, "config: {s}\n", .{p}) catch "config: ?\n";
+        try out.appendSlice(a.alloc, line);
+    } else {
+        try out.appendSlice(a.alloc, "config: (none)\n");
+    }
     if (server_running) {
         const r = client.runCommandCapture(a.alloc, a.sock_path, .list_sessions, "") catch null;
         if (r) |res| {
             defer a.alloc.free(res.text);
-            try w.print("sessions:\n{s}\n", .{res.text});
+            try out.appendSlice(a.alloc, "sessions:\n");
+            try out.appendSlice(a.alloc, res.text);
+            if (res.text.len == 0 or res.text[res.text.len - 1] != '\n') try out.appendSlice(a.alloc, "\n");
         } else {
-            try w.print("sessions: (unavailable)\n", .{});
+            try out.appendSlice(a.alloc, "sessions: (unavailable)\n");
         }
     }
     try std.Io.File.stdout().writeStreamingAll(io, out.items);
