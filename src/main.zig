@@ -526,6 +526,79 @@ fn runVersion(ctx: *cli.Context) !u8 {
     return 0;
 }
 
+fn runConfigMigrate(ctx: *cli.Context) !u8 {
+    const a = getApp(ctx);
+    var dry_run = false;
+    for (ctx.positionals) |p| {
+        if (std.mem.eql(u8, p, "--dry-run")) { dry_run = true; }
+        else { std.debug.print("climux: unknown argument '{s}'\n", .{p}); return 1; }
+    }
+    const cfg_path = config.defaultPath(a.alloc) catch null;
+    if (cfg_path == null) {
+        std.debug.print("climux: config migrate: no config path\n", .{});
+        return 1;
+    }
+    defer a.alloc.free(cfg_path.?);
+    const path = cfg_path.?;
+    const io = a.init.io;
+    const f = std.Io.Dir.cwd().openFile(io, path, .{}) catch {
+        std.debug.print("climux: config migrate: no config file at {s}\n", .{path});
+        return 1;
+    };
+    defer f.close(io);
+    const content = f.readToEndAlloc(a.init.io, a.alloc, 1024 * 1024) catch {
+        std.debug.print("climux: config migrate: cannot read {s}\n", .{path});
+        return 1;
+    };
+    defer a.alloc.free(content);
+    // "migration": normalize trailing whitespace and ensure trailing newline
+    var out = std.ArrayList(u8).empty;
+    defer out.deinit(a.alloc);
+    var it = std.mem.splitScalar(u8, content, '\n');
+    while (it.next()) |line| {
+        const trimmed = std.mem.trimRight(u8, line, " \t\r");
+        try out.appendSlice(a.alloc, trimmed);
+        try out.append(a.alloc, '\n');
+    }
+    // remove one extra final newline if original didn't have double
+    while (out.items.len > 1 and out.items[out.items.len - 1] == '\n' and out.items[out.items.len - 2] == '\n') {
+        _ = out.pop();
+    }
+    if (std.mem.eql(u8, content, out.items)) {
+        std.debug.print("climux: config migrate: no changes for {s}\n", .{path});
+        return 0;
+    }
+    std.debug.print("--- {s}\n+++ {s} (migrated)\n", .{path, path});
+    std.debug.print("climux: config migrate: would normalize formatting/line endings\n", .{});
+    if (dry_run) {
+        std.debug.print("climux: config migrate: dry-run (no files changed)\n", .{});
+        return 0;
+    }
+    const bak = std.fmt.allocPrint(a.alloc, "{s}.bak", .{path}) catch return 1;
+    defer a.alloc.free(bak);
+    const bf = std.Io.Dir.cwd().createFile(io, bak, .{ .truncate = true }) catch {
+        std.debug.print("climux: config migrate: cannot write backup {s}\n", .{bak});
+        return 1;
+    };
+    defer bf.close(io);
+    bf.writeStreamingAll(io, content) catch return 1;
+    const nf = std.Io.Dir.cwd().createFile(io, path, .{ .truncate = true }) catch {
+        std.debug.print("climux: config migrate: cannot write {s}\n", .{path});
+        return 1;
+    };
+    defer nf.close(io);
+    nf.writeStreamingAll(io, out.items) catch return 1;
+    std.debug.print("climux: config migrate: backup {s}\n", .{bak});
+    std.debug.print("climux: config migrate: updated {s}\n", .{path});
+    return 0;
+}
+
+fn runConfig(ctx: *cli.Context) !u8 {
+    _ = ctx;
+    std.debug.print("climux: unknown command 'config'\n", .{});
+    return 1;
+}
+
 fn runDoctor(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
     var bundle_path: ?[]const u8 = null;
@@ -1961,6 +2034,9 @@ const layout_cmd = cli.Command{
 
 const version_cmd = cli.Command{ .name = "version", .about = "Print version", .run = runVersion };
 const doctor_cmd = cli.Command{ .name = "doctor", .about = "Print diagnostics (use --bundle PATH to export)", .run = runDoctor };
+const config_migrate_cmd = cli.Command{ .name = "migrate", .about = "Migrate config (dry-run diff + backup): config migrate [--dry-run]", .run = runConfigMigrate };
+fn unknownConfig(cmd: *const cli.Command, name: []const u8) anyerror!u8 { std.debug.print("climux: unknown command 'config {s}'\n", .{name}); try cmd.printHelp(); return 1; }
+const config_cmd = cli.Command{ .name = "config", .about = "Config management", .run = runConfig, .on_unknown_command = unknownConfig, .commands = &.{ &config_migrate_cmd } };
 const run_shell_cmd = cli.Command{ .name = "run-shell", .about = "Run a shell command: run-shell CMD...", .run = runShell };
 const list_commands_cmd = cli.Command{ .name = "list-commands", .about = "Print all commands", .run = runListCommands };
 const completion_cmd = cli.Command{ .name = "completion", .about = "Print a shell completion script: completion bash|zsh", .run = runCompletion };
@@ -2061,5 +2137,5 @@ const root = cli.Command{
     .about = "Terminal multiplexer",
     .run = runDefault,
     .on_unknown_command = unknownRoot,
-    .commands = &.{ &session_cmd, &attach_cmd, &project_cmd, &window_cmd, &pane_cmd, &client_cmd, &buffer_cmd, &server_cmd, &layout_cmd, &version_cmd, &doctor_cmd, &run_shell_cmd, &list_commands_cmd, &completion_cmd, &wait_for_cmd, &if_shell_cmd, &source_file_top_cmd, &set_alias_cmd, &show_alias_cmd, &kill_server_alias, &ls_alias, &list_sessions_alias, &detach_client_alias, &events_cmd, &service_cmd },
+    .commands = &.{ &session_cmd, &attach_cmd, &project_cmd, &window_cmd, &pane_cmd, &client_cmd, &buffer_cmd, &server_cmd, &layout_cmd, &version_cmd, &doctor_cmd, &config_cmd, &run_shell_cmd, &list_commands_cmd, &completion_cmd, &wait_for_cmd, &if_shell_cmd, &source_file_top_cmd, &set_alias_cmd, &show_alias_cmd, &kill_server_alias, &ls_alias, &list_sessions_alias, &detach_client_alias, &events_cmd, &service_cmd },
 };
