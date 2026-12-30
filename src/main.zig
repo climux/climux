@@ -1,6 +1,7 @@
 //! climux entry: argv dispatch to attached client, one-shot commands,
 //! or the foreground `server start` daemon. One binary, three roles (plan Option B).
 const std = @import("std");
+const builtin = @import("builtin");
 const protocol = @import("protocol.zig");
 const config = @import("config.zig");
 const state_mod = @import("state.zig");
@@ -522,6 +523,64 @@ fn runDefault(ctx: *cli.Context) !u8 {
 fn runVersion(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
     try std.Io.File.stdout().writeStreamingAll(a.init.io, version ++ "\n");
+    return 0;
+}
+
+fn runDoctor(ctx: *cli.Context) !u8 {
+    const a = getApp(ctx);
+    var bundle_path: ?[]const u8 = null;
+    var i: usize = 0;
+    while (i < ctx.positionals.len) : (i += 1) {
+        const p = ctx.positionals[i];
+        if (std.mem.eql(u8, p, "--bundle")) {
+            if (i + 1 >= ctx.positionals.len) { std.debug.print("climux: doctor --bundle needs PATH\n", .{}); return 1; }
+            i += 1; bundle_path = ctx.positionals[i];
+        } else if (std.mem.startsWith(u8, p, "--bundle=")) {
+            bundle_path = p["--bundle=".len..];
+        } else {
+            std.debug.print("climux: unknown argument '{s}'\n", .{p});
+            return 1;
+        }
+    }
+    const io = a.init.io;
+    var out = std.ArrayList(u8).empty;
+    defer out.deinit(a.alloc);
+    const w = out.writer(a.alloc);
+    try w.print("climux doctor\n", .{});
+    try w.print("version: {s}\n", .{version});
+    try w.print("os: {s}\n", .{@tagName(builtin.os.tag)});
+    try w.print("arch: {s}\n", .{@tagName(builtin.cpu.arch)});
+    try w.print("socket: {s}\n", .{a.sock_path});
+    const server_running = blk: {
+        const st = pty.probeSocket(a.sock_path);
+        break :blk st == .live;
+    };
+    try w.print("server: {s}\n", .{if (server_running) "running" else "not-running"});
+    const cfg_path = config.defaultPath(a.alloc) catch null;
+    defer if (cfg_path) |p| a.alloc.free(p);
+    if (cfg_path) |p| try w.print("config: {s}\n", .{p}) else try w.print("config: (none)\n", .{});
+    if (server_running) {
+        const r = client.runCommandCapture(a.alloc, a.sock_path, .list_sessions, "") catch null;
+        if (r) |res| {
+            defer a.alloc.free(res.text);
+            try w.print("sessions:\n{s}\n", .{res.text});
+        } else {
+            try w.print("sessions: (unavailable)\n", .{});
+        }
+    }
+    try std.Io.File.stdout().writeStreamingAll(io, out.items);
+    if (bundle_path) |bp| {
+        const f = std.Io.Dir.cwd().createFile(io, bp, .{ .truncate = true }) catch {
+            std.debug.print("climux: doctor: cannot write bundle '{s}'\n", .{bp});
+            return 1;
+        };
+        defer f.close(io);
+        f.writeStreamingAll(io, out.items) catch {
+            std.debug.print("climux: doctor: cannot write bundle '{s}'\n", .{bp});
+            return 1;
+        };
+        std.debug.print("climux: doctor: wrote bundle {s}\n", .{bp});
+    }
     return 0;
 }
 
@@ -1901,6 +1960,7 @@ const layout_cmd = cli.Command{
 };
 
 const version_cmd = cli.Command{ .name = "version", .about = "Print version", .run = runVersion };
+const doctor_cmd = cli.Command{ .name = "doctor", .about = "Print diagnostics (use --bundle PATH to export)", .run = runDoctor };
 const run_shell_cmd = cli.Command{ .name = "run-shell", .about = "Run a shell command: run-shell CMD...", .run = runShell };
 const list_commands_cmd = cli.Command{ .name = "list-commands", .about = "Print all commands", .run = runListCommands };
 const completion_cmd = cli.Command{ .name = "completion", .about = "Print a shell completion script: completion bash|zsh", .run = runCompletion };
@@ -2001,5 +2061,5 @@ const root = cli.Command{
     .about = "Terminal multiplexer",
     .run = runDefault,
     .on_unknown_command = unknownRoot,
-    .commands = &.{ &session_cmd, &attach_cmd, &project_cmd, &window_cmd, &pane_cmd, &client_cmd, &buffer_cmd, &server_cmd, &layout_cmd, &version_cmd, &run_shell_cmd, &list_commands_cmd, &completion_cmd, &wait_for_cmd, &if_shell_cmd, &source_file_top_cmd, &set_alias_cmd, &show_alias_cmd, &kill_server_alias, &ls_alias, &list_sessions_alias, &detach_client_alias, &events_cmd, &service_cmd },
+    .commands = &.{ &session_cmd, &attach_cmd, &project_cmd, &window_cmd, &pane_cmd, &client_cmd, &buffer_cmd, &server_cmd, &layout_cmd, &version_cmd, &doctor_cmd, &run_shell_cmd, &list_commands_cmd, &completion_cmd, &wait_for_cmd, &if_shell_cmd, &source_file_top_cmd, &set_alias_cmd, &show_alias_cmd, &kill_server_alias, &ls_alias, &list_sessions_alias, &detach_client_alias, &events_cmd, &service_cmd },
 };
