@@ -122,7 +122,7 @@ pub fn main(init: std.process.Init) void {
             base_state;
         var extra_env = std.ArrayList(pty.EnvEntry).empty;
         for (file_cfg.env) |e| extra_env.append(arena_alloc, .{ .name = e.name, .value = e.value }) catch oom();
-        var srv = server_mod.Server{ .alloc = aa, .shell = shell, .version = version, .history_limit = @intCast(file_cfg.history_limit), .base_index = file_cfg.base_index, .extra_env = extra_env.items, .state_path = state_path, .state_interval_s = file_cfg.state_interval, .hook_pane_exit = file_cfg.hook_pane_exit, .hook_bell = file_cfg.hook_bell, .resize_policy = file_cfg.resize_policy, .io = init.io };
+        var srv = server_mod.Server{ .alloc = aa, .shell = shell, .version = version, .history_limit = @intCast(file_cfg.history_limit), .base_index = file_cfg.base_index, .extra_env = extra_env.items, .state_path = state_path, .state_interval_s = file_cfg.state_interval, .hook_pane_exit = file_cfg.hook_pane_exit, .hook_bell = file_cfg.hook_bell, .resize_policy = file_cfg.resize_policy, .follow_focus = file_cfg.follow_focus, .io = init.io };
         srv.runSocket(sock) catch |e| die(e);
         return;
     }

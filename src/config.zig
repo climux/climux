@@ -35,6 +35,7 @@ pub const Config = struct {
     hook_pane_exit: []const u8 = "",
     hook_bell: []const u8 = "",
     resize_policy: u8 = 0, // 0 smallest, 1 largest, 2 latest
+    follow_focus: bool = true, // independent client viewports when false
     binds: [256]?BindAction = [_]?BindAction{null} ** 256, // prefix table
     root_binds: [256]?BindAction = [_]?BindAction{null} ** 256, // root table (-n)
     copy_binds: [256]?BindAction = [_]?BindAction{null} ** 256, // copy-mode table
@@ -459,6 +460,8 @@ fn applyKv(cfg: *Config, key: []const u8, v: []const u8) void {
         cfg.hook_bell = v;
     } else if (std.mem.eql(u8, key, "resize-policy")) {
         cfg.resize_policy = if (std.mem.eql(u8, v, "largest")) 1 else if (std.mem.eql(u8, v, "latest")) 2 else 0;
+    } else if (std.mem.eql(u8, key, "follow-focus")) {
+        cfg.follow_focus = parseBool(v) orelse cfg.follow_focus;
     }
 }
 
@@ -2242,4 +2245,13 @@ test "config: resize-policy and hooks parse" {
     try std.testing.expectEqual(@as(u8, 2), got.resize_policy);
     try std.testing.expectEqualStrings("echo bye", got.hook_pane_exit);
     try std.testing.expectEqualStrings("echo bell", got.hook_bell);
+}
+
+
+test "parse follow-focus config" {
+    var cfg = Config{};
+    applyKv(&cfg, "follow-focus", "off");
+    try std.testing.expect(!cfg.follow_focus);
+    applyKv(&cfg, "follow-focus", "on");
+    try std.testing.expect(cfg.follow_focus);
 }

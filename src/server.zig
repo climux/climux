@@ -223,6 +223,7 @@ const Client = struct {
     close_after: bool = false,
     copy_on_select: bool = false,
     events: bool = false,
+    view_win: ?usize = null,
 };
 
 const IdleWaiter = struct { fd: i32, pane_id: u32, deadline_ms: i64, quiet_ms: i64 = 120 };
@@ -675,6 +676,7 @@ pub const Server = struct {
     state_interval_s: u16 = 60, // 0 disables periodic save
     last_state_save: i64 = 0,
     resize_policy: u8 = 0, // 0 smallest, 1 largest, 2 latest
+    follow_focus: bool = true, // when false, clients keep independent window viewports
     hook_pane_exit: []const u8 = "",
     hook_bell: []const u8 = "",
     sock_path: []const u8 = "",
@@ -1053,7 +1055,25 @@ pub const Server = struct {
         try s.sendSnapshot(sess);
     }
 
+    fn viewWinFor(_: *Server, cl: *const Client, sess: *const Session) usize {
+        if (cl.view_win) |vw| if (vw < sess.windows.items.len) return vw;
+        return if (sess.windows.items.len == 0) 0 else @min(sess.active_win, sess.windows.items.len - 1);
+    }
+
     fn sendSnapshot(s: *Server, sess: *Session) !void {
+        if (!s.anyAttached(sess)) return;
+        if (!s.follow_focus) {
+            for (s.clients.items) |cl| {
+                if (!attachedTo(cl, sess)) continue;
+                try s.sendSnapshotView(sess, s.viewWinFor(cl, sess), cl.fd);
+            }
+            return;
+        }
+        const vw = if (sess.windows.items.len == 0) 0 else @min(sess.active_win, sess.windows.items.len - 1);
+        try s.sendSnapshotView(sess, vw, null);
+    }
+
+    fn sendSnapshotView(s: *Server, sess: *Session, view_win: usize, only_fd: ?i32) !void {
         if (!s.anyAttached(sess)) return;
         var placed = try s.placedFor(sess);
         defer placed.deinit(s.alloc);
@@ -1066,7 +1086,7 @@ pub const Server = struct {
         var img_ranges = std.ArrayList(struct { start: usize, len: usize }).empty;
         defer img_ranges.deinit(s.alloc);
         if (sess.windows.items.len > 0) {
-            const win = sess.windows.items[@min(sess.active_win, sess.windows.items.len - 1)];
+            const win = sess.windows.items[@min(view_win, sess.windows.items.len - 1)];
             for (placed.items) |pl| {
                 const pane = s.findPane(pl.id) orelse continue;
                 const g = pane.grid;
@@ -1206,7 +1226,7 @@ pub const Server = struct {
         }
         try protocol.snapshotPayloadInto(s.alloc, &s.snap_scratch, .{
             .cols = sess.cols, .rows = sess.rows,
-            .active_win = @intCast(sess.active_win), .win_count = @intCast(sess.windows.items.len),
+            .active_win = @intCast(if (sess.windows.items.len == 0) 0 else @min(view_win, sess.windows.items.len - 1)), .win_count = @intCast(sess.windows.items.len),
             .name = sess.name, .panes = snaps.items, .cwd = active_cwd,
             .window_names = wnames.items,
             .window_flags = wflags.items,
@@ -1214,11 +1234,15 @@ pub const Server = struct {
             .search_matches = search_matches,
             .clients = nclients,
         });
-        const h = std.hash.Wyhash.hash(0, s.snap_scratch.items);
-        if (h != sess.last_snap_hash) { // identical snapshot: nothing to send
-            sess.last_snap_hash = h;
-            for (s.clients.items) |cl| {
-                if (attachedTo(cl, sess)) s.sendFrame(cl.fd, .snapshot, s.snap_scratch.items);
+        if (only_fd) |fd| {
+            s.sendFrame(fd, .snapshot, s.snap_scratch.items);
+        } else {
+            const h = std.hash.Wyhash.hash(0, s.snap_scratch.items);
+            if (h != sess.last_snap_hash) { // identical snapshot: nothing to send
+                sess.last_snap_hash = h;
+                for (s.clients.items) |cl| {
+                    if (attachedTo(cl, sess)) s.sendFrame(cl.fd, .snapshot, s.snap_scratch.items);
+                }
             }
         }
         if (s.snap_scratch.capacity > 4 * 1024 * 1024) s.snap_scratch.clearAndFree(s.alloc);
@@ -2547,6 +2571,7 @@ pub const Server = struct {
                 cl.attached = true;
                 cl.readonly = h.readonly;
                 cl.copy_on_select = h.copy_on_select;
+                cl.view_win = sess.active_win;
                 cl.cols = cols;
                 cl.rows = rows;
                 if (h.border_style <= 4) sess.border_style = h.border_style; // same range as set_border_style
@@ -2826,16 +2851,21 @@ pub const Server = struct {
                     .select_window => {
                         const t = s.resolveTarget(h.name) orelse { s.sendText(cl.fd, .err, "no such target"); cl.close_after = true; return; };
                         const win = t.win orelse { s.sendText(cl.fd, .err, "no such window"); cl.close_after = true; return; };
-                        const old_pane = s.activePane(t.sess);
-                        for (t.sess.windows.items, 0..) |w, i| if (w == win) {
-                            if (i != t.sess.active_win) t.sess.last_win = t.sess.active_win;
-                            t.sess.active_win = i;
-                            w.activity = false; w.bell = false;
-                            break;
-                        };
-                        if (old_pane) |p| s.sendFocus(p, false);
-                        if (s.activePane(t.sess)) |p| s.sendFocus(p, true);
-                        s.relayout(t.sess) catch {};
+                        var target_idx: ?usize = null;
+                        for (t.sess.windows.items, 0..) |w, i| if (w == win) { target_idx = i; break; };
+                        if (target_idx) |i| {
+                            if (!s.follow_focus) {
+                                cl.view_win = i;
+                            } else {
+                                const old_pane = s.activePane(t.sess);
+                                if (i != t.sess.active_win) t.sess.last_win = t.sess.active_win;
+                                t.sess.active_win = i;
+                                win.activity = false; win.bell = false;
+                                if (old_pane) |p| s.sendFocus(p, false);
+                                if (s.activePane(t.sess)) |p| s.sendFocus(p, true);
+                                s.relayout(t.sess) catch {};
+                            }
+                        }
                         s.sendSnapshot(t.sess) catch {};
                         s.sendText(cl.fd, .result, "ok");
                         cl.close_after = true;
@@ -3512,15 +3542,19 @@ pub const Server = struct {
                         if (act == .select_window) {
                             if (payload.len >= 3) {
                                 const idx = std.mem.readInt(u16, payload[1..3], .little);
-                                if (idx < sess.windows.items.len and idx != sess.active_win) {
-                                    const old_pane = s.activePane(sess);
-                                    sess.last_win = sess.active_win;
-                                    sess.active_win = idx;
-                                    const aw = sess.windows.items[sess.active_win];
-                                    aw.activity = false; aw.bell = false;
-                                    if (old_pane) |p| s.sendFocus(p, false);
-                                    if (s.activePane(sess)) |p| s.sendFocus(p, true);
-                                    s.relayout(sess) catch {};
+                                if (idx < sess.windows.items.len) {
+                                    if (!s.follow_focus) {
+                                        cl.view_win = idx;
+                                    } else if (idx != sess.active_win) {
+                                        const old_pane = s.activePane(sess);
+                                        sess.last_win = sess.active_win;
+                                        sess.active_win = idx;
+                                        const aw = sess.windows.items[sess.active_win];
+                                        aw.activity = false; aw.bell = false;
+                                        if (old_pane) |p| s.sendFocus(p, false);
+                                        if (s.activePane(sess)) |p| s.sendFocus(p, true);
+                                        s.relayout(sess) catch {};
+                                    }
                                 }
                             }
                         } else if (act == .select_pane) {
