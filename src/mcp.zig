@@ -83,7 +83,10 @@ fn finishTool(w: *std.Io.Writer, alloc: std.mem.Allocator, id: std.json.Value, r
     if (r.ok) try toolOk(w, id, r.text) else try toolFail(w, id, r.text);
 }
 
-fn toolAllowed(allow: ?[]const []const u8, name: []const u8) bool {
+fn toolAllowed(allow: ?[]const []const u8, deny: ?[]const []const u8, name: []const u8) bool {
+    if (deny) |dlist| {
+        for (dlist) |d| if (std.mem.eql(u8, d, name)) return false;
+    }
     const list = allow orelse return true;
     for (list) |a| if (std.mem.eql(u8, a, name)) return true;
     return false;
@@ -120,7 +123,7 @@ fn readLine(r: *std.Io.Reader, err_w: *std.Io.Writer) !?[]u8 {
     };
 }
 
-fn runTool(w: *std.Io.Writer, io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, id: std.json.Value, name: []const u8, args: std.json.ObjectMap, read_only: bool, allow: ?[]const []const u8) !void {
+fn runTool(w: *std.Io.Writer, io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, id: std.json.Value, name: []const u8, args: std.json.ObjectMap, read_only: bool, allow: ?[]const []const u8, deny: ?[]const []const u8) !void {
     var known = false;
     for (tools) |t| {
         if (std.mem.eql(u8, t.name, name)) {
@@ -129,7 +132,7 @@ fn runTool(w: *std.Io.Writer, io: std.Io, alloc: std.mem.Allocator, sock_path: [
             break;
         }
     }
-    if (!known or !toolAllowed(allow, name)) {
+    if (!known or !toolAllowed(allow, deny, name)) {
         if (read_only) { try toolFail(w, id, "denied: unknown or disallowed tool in read-only mode"); return; }
         try toolFail(w, id, "denied: unknown or disallowed tool"); return;
     }
@@ -314,7 +317,7 @@ fn runTool(w: *std.Io.Writer, io: std.Io, alloc: std.mem.Allocator, sock_path: [
     }
 }
 
-pub fn run(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, read_only: bool, allow: ?[]const []const u8, token: ?[]const u8) !void {
+pub fn run(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, read_only: bool, allow: ?[]const []const u8, deny: ?[]const []const u8, token: ?[]const u8) !void {
     if (token) |t| {
         if (t.len == 0) return error.InvalidToken;
     }
@@ -371,7 +374,7 @@ pub fn run(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, read_onl
             var first = true;
             for (tools) |t| {
                 if (read_only and t.mut) continue;
-                if (!toolAllowed(allow, t.name)) continue;
+                if (!toolAllowed(allow, deny, t.name)) continue;
                 if (!first) try w.writeByte(',');
                 first = false;
                 try w.print("{{\"name\":\"{s}\",\"description\":\"{s}\",\"inputSchema\":{s}}}", .{ t.name, t.desc, t.schema });
@@ -384,7 +387,7 @@ pub fn run(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, read_onl
             const tname = getStr(params, "name") orelse { try sendErr(w, id, -32602, "missing tool name"); continue; };
             const args_v = params.get("arguments") orelse std.json.Value.null;
             const targs = switch (args_v) { .object => |o| o, else => std.json.ObjectMap{} };
-            try runTool(w, io, alloc, sock_path, id, tname, targs, read_only, allow);
+            try runTool(w, io, alloc, sock_path, id, tname, targs, read_only, allow, deny);
         } else if (obj.get("id") != null) {
             try sendErr(w, id, -32601, "Method not found");
         }
@@ -453,7 +456,7 @@ test "mcp new tool arg validation returns isError" {
         var out_fw = std.Io.Writer.fixed(&out);
         var args_parsed = try std.json.parseFromSlice(std.json.Value, alloc, tc.args, .{});
         defer args_parsed.deinit();
-        try runTool(&out_fw, std.testing.io, alloc, "/nonexistent", id, tc.name, args_parsed.value.object, false, null);
+        try runTool(&out_fw, std.testing.io, alloc, "/nonexistent", id, tc.name, args_parsed.value.object, false, null, null);
         const got = out_fw.buffered();
         try std.testing.expect(std.mem.indexOf(u8, got, "\"isError\":true") != null);
         try std.testing.expect(std.mem.indexOf(u8, got, tc.needle) != null);
@@ -473,7 +476,7 @@ test "mcp new tool arg validation returns isError" {
         var out_fw = std.Io.Writer.fixed(&out);
         var args_parsed = try std.json.parseFromSlice(std.json.Value, alloc, tc.args, .{});
         defer args_parsed.deinit();
-        try runTool(&out_fw, std.testing.io, alloc, "/nonexistent", id, tc.name, args_parsed.value.object, false, null);
+        try runTool(&out_fw, std.testing.io, alloc, "/nonexistent", id, tc.name, args_parsed.value.object, false, null, null);
         const got = out_fw.buffered();
         try std.testing.expect(std.mem.indexOf(u8, got, "\"isError\":true") != null);
         try std.testing.expect(std.mem.indexOf(u8, got, "invalid argument") == null);
@@ -482,10 +485,10 @@ test "mcp new tool arg validation returns isError" {
 }
 
 test "mcp allowlist filters tools and token lookup reads _meta" {
-    try std.testing.expect(toolAllowed(null, "list_panes"));
+    try std.testing.expect(toolAllowed(null, null, "list_panes"));
     const allow = [_][]const u8{ "list_panes", "read_pane_output" };
-    try std.testing.expect(toolAllowed(&allow, "list_panes"));
-    try std.testing.expect(!toolAllowed(&allow, "close_pane"));
+    try std.testing.expect(toolAllowed(&allow, null, "list_panes"));
+    try std.testing.expect(!toolAllowed(&allow, null, "close_pane"));
     var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"_meta\":{\"token\":\"abc\"}}", .{});
     defer parsed.deinit();
     const obj = parsed.value.object;
@@ -497,6 +500,6 @@ test "mcp allowlist filters tools and token lookup reads _meta" {
     var out_fw = std.Io.Writer.fixed(&out);
     var args_parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{}", .{});
     defer args_parsed.deinit();
-    try runTool(&out_fw, std.testing.io, std.testing.allocator, "/nonexistent", std.json.Value{ .number_string = "1" }, "close_pane", args_parsed.value.object, true, null);
+    try runTool(&out_fw, std.testing.io, std.testing.allocator, "/nonexistent", std.json.Value{ .number_string = "1" }, "close_pane", args_parsed.value.object, true, null, null);
     try std.testing.expect(std.mem.indexOf(u8, out_fw.buffered(), "\"isError\":true") != null);
 }
