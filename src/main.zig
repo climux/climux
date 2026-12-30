@@ -418,13 +418,27 @@ fn runAttachLoopWithDir(a: *App, name: []const u8, dir: []const u8, detach_other
     var target_owned: ?[]u8 = null;
     defer if (target_owned) |s| a.alloc.free(s);
     var target: []const u8 = name;
+    var backoff_ms: i32 = 250;
     while (true) {
         var switch_to: ?[]u8 = null;
-        const code = try client.runAttachWithDir(a.init.io, a.alloc, a.sock_path, target, dir, a.cfg, a.init.environ_map, detach_others, readonly, &switch_to);
+        const code = client.runAttachWithDir(a.init.io, a.alloc, a.sock_path, target, dir, a.cfg, a.init.environ_map, detach_others, readonly, &switch_to) catch |e| {
+            if (!a.cfg.reconnect_on_drop) return e;
+            std.debug.print("climux: attach disconnected ({s}); retrying in {d}ms\n", .{ @errorName(e), backoff_ms });
+            pty.sleepMs(backoff_ms);
+            backoff_ms = @min(backoff_ms * 2, 5000);
+            continue;
+        };
         if (switch_to) |s| {
             if (target_owned) |old| a.alloc.free(old);
             target_owned = s;
             target = s;
+            backoff_ms = 250;
+            continue;
+        }
+        if (a.cfg.reconnect_on_drop and code != 0) {
+            std.debug.print("climux: attach exited ({d}); retrying in {d}ms\n", .{ code, backoff_ms });
+            pty.sleepMs(backoff_ms);
+            backoff_ms = @min(backoff_ms * 2, 5000);
             continue;
         }
         return code;
