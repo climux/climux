@@ -62,12 +62,16 @@ fn restoreTermios() void {
     _ = c.write(1, "\x1b]2;\x07\x1b[0 q\x1b[?25h\x1b[0m\r\n", "\x1b]2;\x07\x1b[0 q\x1b[?25h\x1b[0m\r\n".len);
 }
 
-pub fn spawnDetachedServer() void {
+pub fn spawnDetachedServer(sock_path: []const u8, custom: bool) void {
     var exe_buf: [256]u8 = undefined;
     const exe = pty.selfExePath(&exe_buf) orelse return;
     var exe_z: [exe_buf.len + 1]u8 = undefined; // room for the NUL even at max path length
     @memcpy(exe_z[0..exe.len], exe);
     exe_z[exe.len] = 0;
+    var sock_z: [256]u8 = undefined;
+    if (sock_path.len >= sock_z.len) return;
+    @memcpy(sock_z[0..sock_path.len], sock_path);
+    sock_z[sock_path.len] = 0;
     const pid = fork();
     if (pid != 0) return; // parent (or fork failed): caller retries connect
     _ = setsid();
@@ -79,8 +83,13 @@ pub fn spawnDetachedServer() void {
     }
     pty.ignoreSigpipe();
     _ = signal(@intFromEnum(std.posix.SIG.WINCH), 1); // SIGWINCH ignore in daemon
-    const argv = [_]?[*:0]const u8{ @ptrCast(&exe_z), "server", "start", null };
-    _ = execve(@ptrCast(&exe_z), @ptrCast(&argv), @ptrCast(environ));
+    if (custom) {
+        const argv = [_]?[*:0]const u8{ @ptrCast(&exe_z), "-S", @ptrCast(&sock_z), "server", "start", null };
+        _ = execve(@ptrCast(&exe_z), @ptrCast(&argv), @ptrCast(environ));
+    } else {
+        const argv = [_]?[*:0]const u8{ @ptrCast(&exe_z), "server", "start", null };
+        _ = execve(@ptrCast(&exe_z), @ptrCast(&argv), @ptrCast(environ));
+    }
     c._exit(127);
 }
 
@@ -115,7 +124,9 @@ pub fn stopServer(alloc: std.mem.Allocator, sock_path: []const u8) void {
 /// Connect, spawning the daemon if needed. Only a proven-stale socket file
 /// (no listener, ECONNREFUSED) is removed; a live server is never unlinked.
 pub fn ensureServer(alloc: std.mem.Allocator, path: []const u8) !void {
-    _ = alloc;
+    const def = pty.socketPathNamed(alloc, null, null) catch null;
+    defer if (def) |d| alloc.free(d);
+    const custom = if (def) |d| !std.mem.eql(u8, d, path) else true;
     var spawned = false;
     var attempt: usize = 0;
     while (attempt < 40) : (attempt += 1) {
@@ -124,13 +135,13 @@ pub fn ensureServer(alloc: std.mem.Allocator, path: []const u8) !void {
             .stale => {
                 if (!spawned) {
                     pty.unlinkPath(path);
-                    spawnDetachedServer();
+                    spawnDetachedServer(path, custom);
                     spawned = true;
                 }
             },
             .missing => {
                 if (!spawned) {
-                    spawnDetachedServer();
+                    spawnDetachedServer(path, custom);
                     spawned = true;
                 }
             },
@@ -220,11 +231,33 @@ fn copyExternal(io: std.Io, text: []const u8) void {
             in.close(io);
             child.stdin = null;
         }
-        const term = child.wait(io) catch continue;
-        switch (term) {
-            .exited => |code| if (code == 0) return,
-            else => return,
+        const pid_raw = child.id orelse continue;
+        const pid: c_int = @intCast(pid_raw);
+        var waited: i32 = 0;
+        var done = false;
+        var ok = false;
+        while (waited < 2000) : (waited += 50) {
+            var status: c_int = 0;
+            const rc = c.waitpid(pid, &status, c.W.NOHANG);
+            if (rc == pid) {
+                done = true;
+                const st: u32 = @bitCast(status);
+                ok = c.W.IFEXITED(st) and c.W.EXITSTATUS(st) == 0;
+                break;
+            }
+            if (rc < 0) {
+                done = true;
+                break;
+            }
+            pty.sleepMs(50);
         }
+        if (!done) {
+            pty.killPid(pid, @intCast(@intFromEnum(std.posix.SIG.TERM)));
+            var status: c_int = 0;
+            _ = c.waitpid(pid, &status, 0);
+        }
+        child.id = null;
+        if (ok) return;
     }
 }
 
@@ -3632,6 +3665,10 @@ fn utf8Cols(s: []const u8) usize {
         }
         for (self.status_cmds.items) |*e| {
             const res = std.process.run(self.alloc, io, .{
+                .argv = &.{ "timeout", "2", "/bin/sh", "-c", e.cmd },
+                .stdout_limit = .limited(4096),
+                .stderr_limit = .limited(1024),
+            }) catch std.process.run(self.alloc, io, .{
                 .argv = &.{ "/bin/sh", "-c", e.cmd },
                 .stdout_limit = .limited(4096),
                 .stderr_limit = .limited(1024),

@@ -245,7 +245,8 @@ pub fn parseFrame(buf: []const u8) !?Parsed {
         return error.BadFrame;
     }
     if (buf.len < 4 + len) return null;
-    return .{ .tag = @enumFromInt(buf[4]), .payload = buf[5 .. 4 + len], .consumed = 4 + len };
+    const tag = std.enums.fromInt(Tag, buf[4]) orelse return error.BadFrame;
+    return .{ .tag = tag, .payload = buf[5 .. 4 + len], .consumed = 4 + len };
 }
 
 pub fn helloPayload(alloc: std.mem.Allocator, h: Hello) ![]u8 {

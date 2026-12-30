@@ -80,7 +80,7 @@ fn readLine(r: *std.Io.Reader, err_w: *std.Io.Writer) !?[]u8 {
     };
 }
 
-fn runTool(w: *std.Io.Writer, alloc: std.mem.Allocator, sock_path: []const u8, id: std.json.Value, name: []const u8, args: std.json.ObjectMap, read_only: bool, allow: ?[]const []const u8) !void {
+fn runTool(w: *std.Io.Writer, io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, id: std.json.Value, name: []const u8, args: std.json.ObjectMap, read_only: bool, allow: ?[]const []const u8) !void {
     var known = false;
     for (tools) |t| {
         if (std.mem.eql(u8, t.name, name)) {
@@ -98,7 +98,15 @@ fn runTool(w: *std.Io.Writer, alloc: std.mem.Allocator, sock_path: []const u8, i
         try finishTool(w, alloc, id, r);
     } else if (std.mem.eql(u8, name, "create_pane")) {
         const session = getStr(args, "session") orelse "default";
-        const dir = getStr(args, "cwd") orelse "";
+        const dir_in = getStr(args, "cwd") orelse "";
+        const dir: []const u8 = if (dir_in.len > 0)
+            std.Io.Dir.cwd().realPathFileAlloc(io, dir_in, alloc) catch {
+                try toolFail(w, id, "invalid cwd");
+                return;
+            }
+        else
+            "";
+        defer if (dir_in.len > 0) alloc.free(dir);
         const r = client.runCommandCaptureWithDir(alloc, sock_path, .new_window, session, dir) catch |e| { try toolFail(w, id, @errorName(e)); return; };
         try finishTool(w, alloc, id, r);
     } else if (std.mem.eql(u8, name, "send_input")) {
@@ -214,7 +222,7 @@ pub fn run(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, read_onl
             const tname = getStr(params, "name") orelse { try sendErr(w, id, -32602, "missing tool name"); continue; };
             const args_v = params.get("arguments") orelse std.json.Value.null;
             const targs = switch (args_v) { .object => |o| o, else => std.json.ObjectMap{} };
-            try runTool(w, alloc, sock_path, id, tname, targs, read_only, allow);
+            try runTool(w, io, alloc, sock_path, id, tname, targs, read_only, allow);
         } else if (obj.get("id") != null) {
             try sendErr(w, id, -32601, "Method not found");
         }
@@ -277,6 +285,6 @@ test "mcp allowlist filters tools and token lookup reads _meta" {
     var out_fw = std.Io.Writer.fixed(&out);
     var args_parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{}", .{});
     defer args_parsed.deinit();
-    try runTool(&out_fw, std.testing.allocator, "/nonexistent", std.json.Value{ .number_string = "1" }, "close_pane", args_parsed.value.object, true, null);
+    try runTool(&out_fw, std.testing.io, std.testing.allocator, "/nonexistent", std.json.Value{ .number_string = "1" }, "close_pane", args_parsed.value.object, true, null);
     try std.testing.expect(std.mem.indexOf(u8, out_fw.buffered(), "\"isError\":true") != null);
 }

@@ -1207,7 +1207,14 @@ fn sourceFile(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Envi
         if (std.mem.startsWith(u8, line, "source-file ") or std.mem.startsWith(u8, line, "source ")) {
             const rest = std.mem.trim(u8, line[if (std.mem.startsWith(u8, line, "source-file ")) "source-file ".len else "source ".len ..], " \t");
             if (rest.len > 0) {
-                const code = try sourceFile(alloc, io, env, rest, depth + 1);
+                var nested_buf: [4096]u8 = undefined;
+                const nested: []const u8 = if (std.fs.path.isAbsolute(rest))
+                    rest
+                else blk: {
+                    const base = std.fs.path.dirname(path) orelse ".";
+                    break :blk std.fmt.bufPrint(&nested_buf, "{s}/{s}", .{ base, rest }) catch rest;
+                };
+                const code = try sourceFile(alloc, io, env, nested, depth + 1);
                 if (code != 0) return code;
             }
             continue;

@@ -923,6 +923,7 @@ pub const Server = struct {
     }
 
     fn respawnPane(s: *Server, pane: *Pane) !void {
+        pane.cwd_cache_ts = 0; // respawn needs a fresh cwd, not a 2s cache
         const cwd = if (!pane.dead and pane.pid > 0) s.paneCwd(pane) else "";
         var env = std.ArrayList(pty.EnvEntry).empty;
         defer env.deinit(s.alloc);
@@ -3841,7 +3842,7 @@ pub const Server = struct {
                 var pane_out = std.ArrayList(state_mod.Pane).empty;
                 // collect panes in tree order for stable/complete save
                 var ids = std.ArrayList(u32).empty;
-                layout.collectIds(win.tree, &ids, a) catch continue;
+                layout.collectIds(win.tree, &ids, a) catch return;
                 for (ids.items) |id| {
                     const pane = s.findPane(id) orelse continue;
                     var hist_cols: u16 = 0;
@@ -3859,9 +3860,11 @@ pub const Server = struct {
                             }
                         }
                     }
-                    // if history exists but alloc failed mid-way, fall back to empty
+                    // if history exists but alloc failed mid-way, keep complete rows
                     if (hlen > 0 and cells.items.len != hlen * @as(usize, hist_cols)) {
-                        cells.clearRetainingCapacity();
+                        const cols_usize: usize = @as(usize, hist_cols);
+                        const keep_rows = if (cols_usize > 0) cells.items.len / cols_usize else 0;
+                        cells.shrinkRetainingCapacity(keep_rows * cols_usize);
                     }
                     const cwd = s.paneCwd(pane);
                     const cmd = s.paneComm(pane);
@@ -3877,14 +3880,14 @@ pub const Server = struct {
                     }) catch {};
                 }
                 var tree_buf = std.ArrayList(u8).empty;
-                layout.encode(win.tree, &tree_buf, a) catch continue;
+                layout.encode(win.tree, &tree_buf, a) catch return;
                 win_out.append(a, .{
                     .zoomed = win.zoomed,
                     .active_pane = win.active_pane,
                     .tree = tree_buf.items,
                     .panes = pane_out.items,
                     .name = win.name,
-                }) catch {};
+                }) catch return;
             }
             if (win_out.items.len == 0) continue;
             sess_out.append(a, .{
@@ -3894,7 +3897,7 @@ pub const Server = struct {
                 .rows = sess.rows,
                 .active_win = std.math.cast(u16, sess.active_win) orelse 0,
                 .windows = win_out.items,
-            }) catch {};
+            }) catch return;
         }
         if (sess_out.items.len == 0) {
             arena.deinit(); arena_alive = false;
@@ -3941,7 +3944,7 @@ pub const Server = struct {
                     const grid_cols = if (sp.grid_cols == 0) sess.cols else sp.grid_cols;
                     const grid_rows = if (sp.grid_rows == 0) sess.rows else sp.grid_rows;
                     // spawn under the saved id so CLIMUX_PANE matches the restored pane
-                    if (sp.id > 0) s.next_pane = sp.id;
+                    if (sp.id >= s.next_pane) s.next_pane = sp.id;
                     const pane = s.newPaneWithCwd(sess, win, grid_cols, grid_rows, cwd) catch {
                         std.debug.print("climux: restore: could not respawn pane {d}\n", .{sp.id});
                         continue;
@@ -3954,8 +3957,10 @@ pub const Server = struct {
                     }
                     pane.id = sp.id;
                     pane.window = win;
+                    if (sp.id >= s.next_pane) s.next_pane = sp.id + 1;
                     if (sp.id > max_id) max_id = sp.id;
                     // refill history
+                    var restored_hist = false;
                     if (pane.grid.history) |*hh| {
                         if (sp.hist_cols > 0 and sp.hist_cells.len > 0) {
                             hh.resize(sp.hist_cols) catch {};
@@ -3972,7 +3977,13 @@ pub const Server = struct {
                                 hh.push(tmp); // History.push copies the line
                                 s.alloc.free(tmp);
                             }
+                            restored_hist = hlen > 0;
                         }
+                    }
+                    if (!restored_hist and sp.scrollback_text.len > 0) {
+                        var resp = std.ArrayList(u8).empty;
+                        defer resp.deinit(s.alloc);
+                        pane.grid.feed(sp.scrollback_text, &resp) catch {};
                     }
                     if (!any_pane) first_pane_id = pane.id;
                     any_pane = true;
@@ -3992,10 +4003,25 @@ pub const Server = struct {
                     };
                 };
                 win.tree = tree;
-                // ensure active pane exists
+                // ensure all panes referenced by the tree exist (a respawn failure can leave holes)
                 var ids = std.ArrayList(u32).empty;
                 defer ids.deinit(s.alloc);
                 layout.collectIds(win.tree, &ids, s.alloc) catch {};
+                var all_ok = ids.items.len > 0;
+                for (ids.items) |id| {
+                    if (s.findPane(id) == null) { all_ok = false; break; }
+                }
+                if (!all_ok) {
+                    layout.freeTree(s.alloc, win.tree);
+                    win.tree = layout.Node.leaf(s.alloc, first_pane_id) catch {
+                        s.discardWindowPanes(win);
+                        s.freeWindowState(win);
+                        s.alloc.destroy(win);
+                        continue;
+                    };
+                    ids.clearRetainingCapacity();
+                    layout.collectIds(win.tree, &ids, s.alloc) catch {};
+                }
                 var active_ok = false;
                 for (ids.items) |id| {
                     if (id == win.active_pane) { active_ok = true; break; }
@@ -4039,10 +4065,7 @@ pub const Server = struct {
 
     fn runHook(s: *Server, cmd: []const u8, ctx: HookCtx) void {
         if (cmd.len == 0) return;
-        var buf: [1024]u8 = undefined;
-        const n = @min(cmd.len, buf.len - 1);
-        @memcpy(buf[0..n], cmd[0..n]);
-        buf[n] = 0;
+        const cmd_z = s.alloc.dupeZ(u8, cmd) catch return;
 
         var sess_buf: [320]u8 = undefined;
         var pane_buf: [64]u8 = undefined;
@@ -4057,7 +4080,15 @@ pub const Server = struct {
         var env_list = std.ArrayList(?[*:0]const u8).empty;
         defer env_list.deinit(s.alloc);
         var it: usize = 0;
-        while (environ[it]) |e| : (it += 1) env_list.append(s.alloc, @ptrCast(e)) catch return;
+        while (environ[it]) |e| : (it += 1) {
+            const es: [*:0]const u8 = @ptrCast(e);
+            const estr = std.mem.span(es);
+            if (std.mem.startsWith(u8, estr, "CLIMUX_SESSION=") or
+                std.mem.startsWith(u8, estr, "CLIMUX_PANE_ID=") or
+                std.mem.startsWith(u8, estr, "CLIMUX_EXIT_CODE=") or
+                std.mem.startsWith(u8, estr, "CLIMUX_HOOK=")) continue;
+            env_list.append(s.alloc, @ptrCast(e)) catch return;
+        }
         if (sess_env) |v| env_list.append(s.alloc, @ptrCast(v.ptr)) catch return;
         if (pane_env) |v| env_list.append(s.alloc, @ptrCast(v.ptr)) catch return;
         if (exit_env) |v| env_list.append(s.alloc, @ptrCast(v.ptr)) catch return;
@@ -4065,9 +4096,12 @@ pub const Server = struct {
         env_list.append(s.alloc, null) catch return;
 
         const pid = c.fork();
-        if (pid != 0) return; // parent or error; SIGCHLD will reap
+        if (pid != 0) {
+            s.alloc.free(cmd_z);
+            return; // parent or error; SIGCHLD will reap
+        }
         _ = std.c.alarm(30); // bounded hook runtime
-        const argv = [_:null]?[*:0]const u8{ "/bin/sh", "-c", @ptrCast(&buf), null };
+        const argv = [_:null]?[*:0]const u8{ "/bin/sh", "-c", cmd_z.ptr, null };
         _ = std.c.execve("/bin/sh", @ptrCast(&argv), @ptrCast(env_list.items.ptr));
         std.c._exit(127);
     }

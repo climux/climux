@@ -677,6 +677,10 @@ fn runIfShell(ctx: *cli.Context) !u8 {
         return 1;
     }
     const res = std.process.run(a.alloc, a.init.io, .{
+        .argv = &.{ "timeout", "2", "/bin/sh", "-c", ctx.positionals[0] },
+        .stdout_limit = .limited(4096),
+        .stderr_limit = .limited(4096),
+    }) catch std.process.run(a.alloc, a.init.io, .{
         .argv = &.{ "/bin/sh", "-c", ctx.positionals[0] },
         .stdout_limit = .limited(4096),
         .stderr_limit = .limited(4096),
@@ -727,7 +731,11 @@ fn runShell(ctx: *cli.Context) !u8 {
         std.debug.print("climux: run-shell [-b] CMD...\n", .{});
         return 1;
     }
-    var child = std.process.spawn(a.init.io, .{ .argv = &.{ "/bin/sh", "-c", cmd.items } }) catch return 1;
+    var child = if (background)
+        std.process.spawn(a.init.io, .{ .argv = &.{ "/bin/sh", "-c", cmd.items } }) catch return 1
+    else
+        std.process.spawn(a.init.io, .{ .argv = &.{ "timeout", "30", "/bin/sh", "-c", cmd.items } }) catch
+            std.process.spawn(a.init.io, .{ .argv = &.{ "/bin/sh", "-c", cmd.items } }) catch return 1;
     if (background) return 0; // reparented to init when we exit
     const term = child.wait(a.init.io) catch return 1;
     return switch (term) {
@@ -758,7 +766,10 @@ fn runProject(ctx: *cli.Context) !u8 {
         return 1;
     };
     defer a.alloc.free(name);
-    return try runAttachLoopWithDir(a, name, root_path, false, false);
+    if (ctx.flagBool("detached")) {
+        return try client.runCommandWithDir(a.alloc, a.sock_path, .new_session, name, root_path);
+    }
+    return try runAttachLoopWithDir(a, name, root_path, ctx.flagBool("detach-others"), ctx.flagBool("readonly"));
 }
 
 fn runAttach(ctx: *cli.Context) !u8 {
@@ -979,6 +990,8 @@ fn runWindowNew(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
     var t: []const u8 = a.default_target;
     var cwd: []const u8 = "";
+    var cwd_owned: ?[]u8 = null;
+    defer if (cwd_owned) |b| a.alloc.free(b);
     var wname: []const u8 = "";
     var i: usize = 0;
     const pos = ctx.positionals;
@@ -988,6 +1001,13 @@ fn runWindowNew(ctx: *cli.Context) !u8 {
         else if (std.mem.eql(u8, p, "-c") and i + 1 < pos.len) { i += 1; cwd = pos[i]; }
         else if (std.mem.eql(u8, p, "-t") and i + 1 < pos.len) { i += 1; t = pos[i]; }
         else if (p.len > 0 and p[0] != '-') t = p;
+    }
+    if (cwd.len > 0) {
+        cwd_owned = std.Io.Dir.cwd().realPathFileAlloc(a.init.io, cwd, a.alloc) catch |e| {
+            std.debug.print("climux: bad directory '{s}': {s}\n", .{ cwd, @errorName(e) });
+            return 1;
+        };
+        cwd = cwd_owned.?;
     }
     if (wname.len > 0) {
         if (!validLabel(wname)) { std.debug.print("climux: invalid window name (<=64 chars, no control bytes)\n", .{}); return 1; }
@@ -1258,6 +1278,8 @@ fn runPaneSplit(ctx: *cli.Context) !u8 {
     var full = false;
     var pct: u8 = 0;
     var cwd: ?[]const u8 = null;
+    var cwd_owned: ?[]u8 = null;
+    defer if (cwd_owned) |b| a.alloc.free(b);
     var i: usize = 0;
     const pos = ctx.positionals;
     while (i < pos.len) : (i += 1) {
@@ -1301,7 +1323,13 @@ fn runPaneSplit(ctx: *cli.Context) !u8 {
     if (pct > 0) flags |= 4;
     try buf.append(a.alloc, flags);
     if (pct > 0) try buf.append(a.alloc, pct);
-    if (cwd) |c| try buf.appendSlice(a.alloc, c);
+    if (cwd) |c| {
+        cwd_owned = std.Io.Dir.cwd().realPathFileAlloc(a.init.io, c, a.alloc) catch |e| {
+            std.debug.print("climux: bad directory '{s}': {s}\n", .{ c, @errorName(e) });
+            return 1;
+        };
+        try buf.appendSlice(a.alloc, cwd_owned.?);
+    }
     return try client.runAction(a.alloc, a.sock_path, t, buf.items);
 }
 fn runPaneBreak(ctx: *cli.Context) !u8 {
@@ -1597,6 +1625,11 @@ const project_cmd = cli.Command{
     .name = "project",
     .about = "Attach/create session for project directory",
     .run = runProject,
+    .flags = &.{
+        .{ .name = "detach-others", .short = 'd', .kind = .bool, .about = "Detach other attached clients" },
+        .{ .name = "readonly", .short = 'r', .kind = .bool, .about = "Attach read-only (no input/control)" },
+        .{ .name = "detached", .kind = .bool, .about = "Create/ensure session without attaching" },
+    },
 };
 
 const server_kill = cli.Command{ .name = "kill", .about = "Stop server", .run = runServerKill };
