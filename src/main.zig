@@ -1031,6 +1031,12 @@ fn runSessionList(ctx: *cli.Context) !u8 {
     }
     if (ctx.positionals.len == 1) {
         if (client.parseSshTarget(ctx.positionals[0])) |t| {
+            // Unified view: show local sessions first, then remote.
+            std.debug.print("== local ==\n", .{});
+            _ = client.runCommand(a.alloc, a.sock_path, .list_sessions, "") catch |e| {
+                std.debug.print("(local unavailable: {s})\n", .{@errorName(e)});
+            };
+            std.debug.print("== remote {s} ==\n", .{ctx.positionals[0]});
             var host_buf: [512:0]u8 = undefined;
             const host_z: [*:0]const u8 = if (t.user) |u|
                 (std.fmt.bufPrintZ(&host_buf, "{s}@{s}", .{ u, t.host }) catch return 1)
