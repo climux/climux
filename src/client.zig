@@ -450,9 +450,11 @@ fn shortenHome(alloc: std.mem.Allocator, path: []const u8) ![]u8 {
 
 fn statusSgr(theme: []const u8) []const u8 {
     if (std.mem.eql(u8, theme, "light")) return "\x1b[0;30;47m";
+    if (std.mem.eql(u8, theme, "high-contrast")) return "\x1b[0;1;97;44m";
     return "\x1b[0;7m"; // dark/default
 }
 fn borderAccent(theme: []const u8, active: bool) []const u8 {
+    if (std.mem.eql(u8, theme, "high-contrast")) return if (active) "\x1b[0;1;96m" else "\x1b[0;37m";
     if (!active) return "\x1b[0;90m";
     if (std.mem.eql(u8, theme, "light")) return "\x1b[0;35m";
     return "\x1b[0;35m";

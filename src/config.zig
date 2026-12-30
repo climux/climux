@@ -936,7 +936,7 @@ fn knownKey(key: []const u8) bool {
 }
 
 pub fn validTheme(v: []const u8) bool {
-    return std.mem.eql(u8, v, "dark") or std.mem.eql(u8, v, "light");
+    return std.mem.eql(u8, v, "dark") or std.mem.eql(u8, v, "light") or std.mem.eql(u8, v, "high-contrast");
 }
 
 fn validValue(key: []const u8, v: []const u8) bool {
