@@ -44,6 +44,15 @@ jobs:
           else
             shasum -a 256 climux-${{ matrix.target }}.tar.gz > climux-${{ matrix.target }}.tar.gz.sha256
           fi
+      - name: SBOM
+        run: |
+          {
+            echo "name=climux"
+            echo "version=${{ github.ref_name }}"
+            echo "target=${{ matrix.target }}"
+            echo "artifact=climux-${{ matrix.target }}.tar.gz"
+            echo "sha256=$(cut -d' ' -f1 climux-${{ matrix.target }}.tar.gz.sha256)"
+          } > climux-${{ matrix.target }}.sbom.txt
       - name: Ensure release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -53,7 +62,7 @@ jobs:
       - name: Upload
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "${{ github.ref_name }}" "climux-${{ matrix.target }}.tar.gz" "climux-${{ matrix.target }}.tar.gz.sha256" --clobber
+        run: gh release upload "${{ github.ref_name }}" "climux-${{ matrix.target }}.tar.gz" "climux-${{ matrix.target }}.tar.gz.sha256" "climux-${{ matrix.target }}.sbom.txt" --clobber
 
   publish:
     needs: build
