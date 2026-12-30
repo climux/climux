@@ -36,6 +36,7 @@ pub const Config = struct {
     hook_bell: []const u8 = "",
     resize_policy: u8 = 0, // 0 smallest, 1 largest, 2 latest
     follow_focus: bool = true, // independent client viewports when false
+    accessible: bool = false, // plain-text low-noise render hints
     reconnect_on_drop: bool = false, // retry attach after transport drop
     binds: [256]?BindAction = [_]?BindAction{null} ** 256, // prefix table
     root_binds: [256]?BindAction = [_]?BindAction{null} ** 256, // root table (-n)
@@ -463,6 +464,8 @@ fn applyKv(cfg: *Config, key: []const u8, v: []const u8) void {
         cfg.resize_policy = if (std.mem.eql(u8, v, "largest")) 1 else if (std.mem.eql(u8, v, "latest")) 2 else 0;
     } else if (std.mem.eql(u8, key, "follow-focus")) {
         cfg.follow_focus = parseBool(v) orelse cfg.follow_focus;
+    } else if (std.mem.eql(u8, key, "accessible")) {
+        cfg.accessible = parseBool(v) orelse cfg.accessible;
     } else if (std.mem.eql(u8, key, "reconnect-on-drop")) {
         cfg.reconnect_on_drop = parseBool(v) orelse cfg.reconnect_on_drop;
     }
@@ -2257,6 +2260,14 @@ test "parse follow-focus config" {
     try std.testing.expect(!cfg.follow_focus);
     applyKv(&cfg, "follow-focus", "on");
     try std.testing.expect(cfg.follow_focus);
+}
+
+test "parse accessible config" {
+    var cfg = Config{};
+    applyKv(&cfg, "accessible", "on");
+    try std.testing.expect(cfg.accessible);
+    applyKv(&cfg, "accessible", "off");
+    try std.testing.expect(!cfg.accessible);
 }
 
 test "parse reconnect-on-drop config" {

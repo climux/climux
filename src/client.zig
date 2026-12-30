@@ -3201,6 +3201,7 @@ const Client = struct {
     outer_images: ?bool = null, // outer terminal speaks kitty graphics (lazy)
     outer_sixel: ?bool = null, // outer terminal speaks sixel (lazy)
     mouse: bool = true,
+    accessible: bool = false,
     theme: []const u8 = "dark",
     pane_border_status: u8 = 1,
     status_top: bool = false,
@@ -4068,6 +4069,7 @@ fn statusPad(avail: usize, label_len: usize, show: usize) usize {
         try drawImages(self, &out, yoff, outer_images, outer_sixel);
         // borders in uncovered gaps (pane-border-lines/style + indicators)
         var tmp: [32]u8 = undefined;
+        if (!self.accessible) {
         const bchars = struct {
             fn get(style: u8) struct { h: []const u8, v: []const u8, x: []const u8 } {
                 return switch (style) {
@@ -4107,8 +4109,9 @@ fn statusPad(avail: usize, label_len: usize, show: usize) usize {
                 try out.appendSlice(self.alloc, ch.?);
             }
         }
+        }
         // pane titles on border gap (pane-border-status)
-        if (self.pane_border_status != 0) {
+        if (self.pane_border_status != 0 and !self.accessible) {
             for (self.panes.items) |p| {
                 if (p.w == 0 or p.h == 0) continue;
                 const by: u16 = if (self.pane_border_status == 2)
@@ -5023,7 +5026,7 @@ pub fn runAttachWithDir(io: std.Io, alloc: std.mem.Allocator, sock_path: []const
     // Drop kitty image placements so they don't outlive the client.
     defer if (outerKittyImages()) pty.writeAllRaw(1, "\x1b_Ga=d,d=A\x1b\\") catch {};
 
-    var cl = Client{ .alloc = alloc, .name = try alloc.dupe(u8, ""), .prefix_byte = cfg.prefix, .mouse = cfg.mouse, .base_index = cfg.base_index, .theme = cfg.theme, .pane_border_status = cfg.pane_border_status, .status_top = cfg.status_position == 1, .status_left = cfg.status_left, .status_right = cfg.status_right, .status_interval = cfg.status_interval, .visual_bell = cfg.visual_bell, .binds = cfg.binds, .root_binds = cfg.root_binds, .copy_binds = cfg.copy_binds };
+    var cl = Client{ .alloc = alloc, .name = try alloc.dupe(u8, ""), .prefix_byte = cfg.prefix, .mouse = cfg.mouse, .base_index = cfg.base_index, .theme = cfg.theme, .pane_border_status = cfg.pane_border_status, .status_top = cfg.status_position == 1, .status_left = cfg.status_left, .status_right = cfg.status_right, .status_interval = cfg.status_interval, .visual_bell = cfg.visual_bell, .accessible = cfg.accessible, .binds = cfg.binds, .root_binds = cfg.root_binds, .copy_binds = cfg.copy_binds };
     cl.readonly = readonly;
     defer {
         for (cl.panes.items) |p| { if (p.title.len > 0) alloc.free(p.title); p.grid.deinit(); }
