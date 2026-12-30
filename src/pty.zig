@@ -439,11 +439,12 @@ pub fn probeSocket(path: []const u8) SocketState {
     if (path.len >= un_path_max) return .other;
     const fd = openSocket() catch return .other;
     var sa = sockaddr(path);
-    if (connect(fd, &sa, sockLen(path)) == 0) {
+    const rc = connect(fd, &sa, sockLen(path));
+    if (rc == 0) {
         _ = c.close(fd);
         return .live;
     }
-    const e = std.c.errno(-1);
+    const e = std.c.errno(rc);
     _ = c.close(fd);
     return switch (e) {
         .CONNREFUSED => .stale,
@@ -457,8 +458,9 @@ pub fn connectUnix(path: []const u8) !i32 {
     if (path.len >= un_path_max) return error.SocketPathTooLong;
     const fd = try openSocket();
     var sa = sockaddr(path);
-    if (connect(fd, &sa, sockLen(path)) != 0) {
-        const e = std.c.errno(-1);
+    const rc = connect(fd, &sa, sockLen(path));
+    if (rc != 0) {
+        const e = std.c.errno(rc);
         _ = c.close(fd);
         return switch (e) {
             .CONNREFUSED => error.ConnectionRefused,
