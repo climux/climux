@@ -13,6 +13,7 @@ extern "c" fn signal(signum: c_int, handler: usize) usize;
 extern "c" fn kill(pid: c_int, sig: c_int) c_int;
 extern "c" fn getpid() c_int;
 extern "c" fn chdir(path: [*:0]const u8) c_int;
+extern "c" fn setpgid(pid: c_int, pgid: c_int) c_int;
 
 // socket(2) via libc (fallback route chosen in Phase 0 spike: raw fds poll cleanly)
 const AF_UNIX: c_int = 1;
@@ -133,8 +134,8 @@ pub fn spawnPane(alloc: std.mem.Allocator, shell: []const u8, cols: u16, rows: u
     if (pid == 0) {
         // async-signal-safe only: unblock all signals, reset SIGPIPE, chdir, exec.
         var empty = std.posix.sigemptyset();
-        _ = sigprocmask(1, &empty, null); // SIG_UNBLOCK
-        _ = signal(@intFromEnum(std.posix.SIG.PIPE), 0); // SIGPIPE -> SIG_DFL
+        _ = sigprocmask(std.posix.SIG.UNBLOCK, &empty, null);
+        _ = signal(@intFromEnum(std.posix.SIG.PIPE), @intFromPtr(std.posix.SIG.DFL));
         if (cwd_z) |cz| _ = chdir(cz.ptr); // ignore failure; bogus cwd => start in server cwd
         _ = execve(shell_z.ptr, @ptrCast(argv.ptr), @ptrCast(envp.ptr));
         c._exit(127);
@@ -185,7 +186,7 @@ pub fn waitPidNoHang(pid: i32) bool {
 
 extern "c" fn fork() c_int;
 pub fn forkProcess() c_int { return fork(); }
-pub fn ignoreSigpipe() void { _ = signal(@intFromEnum(std.posix.SIG.PIPE), 1); } // SIGPIPE -> SIG_IGN
+pub fn ignoreSigpipe() void { _ = signal(@intFromEnum(std.posix.SIG.PIPE), @intFromPtr(std.posix.SIG.IGN)); }
 pub fn envGet(name: [:0]const u8) ?[]const u8 {
     const v = getenv(name.ptr) orelse return null;
     return std.mem.span(v);
@@ -211,6 +212,7 @@ pub fn runShellCaptured(alloc: std.mem.Allocator, cmd: []const u8, timeout_ms: u
         _ = c.dup2(write_fd, 1);
         _ = c.dup2(write_fd, 2);
         if (write_fd > 2) _ = c.close(write_fd);
+        _ = setpgid(0, 0);
         const argv = [_:null]?[*:0]const u8{ "/bin/sh", "-c", cmd_z.ptr, null };
         _ = std.c.execve("/bin/sh", @ptrCast(&argv), @ptrCast(std.c.environ));
         std.c._exit(127);
@@ -231,10 +233,19 @@ pub fn runShellCaptured(alloc: std.mem.Allocator, cmd: []const u8, timeout_ms: u
         const n = std.c.read(read_fd, &buf, buf.len);
         if (n > 0) {
             const take: usize = @min(@as(usize, @intCast(n)), max_output -| out.items.len);
-            if (take > 0) out.appendSlice(alloc, buf[0..take]) catch {};
+            if (take > 0) {
+                out.appendSlice(alloc, buf[0..take]) catch {};
+            } else {
+                // cap reached: keep draining to avoid blocking the child, but don't spin
+                sleepMs(10);
+                waited +|= 10;
+            }
             continue;
         }
         if (n == 0) break;
+        const e = std.c.errno(n);
+        if (e == .INTR) continue;
+        if (e != .AGAIN) break;
         var status: c_int = 0;
         const wr = c.waitpid(pid, &status, c.W.NOHANG);
         if (wr == pid) {
@@ -248,9 +259,9 @@ pub fn runShellCaptured(alloc: std.mem.Allocator, cmd: []const u8, timeout_ms: u
             break;
         }
         if (waited >= timeout_ms) {
-            killPid(@intCast(pid), @intCast(@intFromEnum(std.posix.SIG.TERM)));
+            killPid(@intCast(-pid), @intCast(@intFromEnum(std.posix.SIG.TERM)));
             sleepMs(100);
-            killPid(@intCast(pid), @intCast(@intFromEnum(std.posix.SIG.KILL)));
+            killPid(@intCast(-pid), @intCast(@intFromEnum(std.posix.SIG.KILL)));
             var st2: c_int = 0;
             _ = c.waitpid(pid, &st2, 0);
             reaped = true;
@@ -262,8 +273,10 @@ pub fn runShellCaptured(alloc: std.mem.Allocator, cmd: []const u8, timeout_ms: u
             }
             break;
         }
-        sleepMs(20);
-        waited += 20;
+        var pfd = [_]std.posix.pollfd{.{ .fd = read_fd, .events = std.posix.POLL.IN, .revents = 0 }};
+        const slice: i32 = @intCast(@min(timeout_ms - waited, 20));
+        const ready = std.posix.poll(&pfd, slice) catch 0;
+        if (ready == 0) waited +|= @as(u32, @intCast(slice));
     }
     _ = c.close(read_fd);
     if (!reaped) {
@@ -279,9 +292,9 @@ pub fn runShellCaptured(alloc: std.mem.Allocator, cmd: []const u8, timeout_ms: u
             sleepMs(20);
         }
         if (!reaped) {
-            killPid(@intCast(pid), @intCast(@intFromEnum(std.posix.SIG.TERM)));
+            killPid(@intCast(-pid), @intCast(@intFromEnum(std.posix.SIG.TERM)));
             sleepMs(100);
-            killPid(@intCast(pid), @intCast(@intFromEnum(std.posix.SIG.KILL)));
+            killPid(@intCast(-pid), @intCast(@intFromEnum(std.posix.SIG.KILL)));
             var st2: c_int = 0;
             _ = c.waitpid(pid, &st2, 0);
         }
@@ -295,6 +308,7 @@ pub fn runShellStatus(alloc: std.mem.Allocator, cmd: []const u8, timeout_ms: u32
     defer alloc.free(cmd_z);
     const pid = c.fork();
     if (pid == 0) {
+        _ = setpgid(0, 0);
         const argv = [_:null]?[*:0]const u8{ "/bin/sh", "-c", cmd_z.ptr, null };
         _ = std.c.execve("/bin/sh", @ptrCast(&argv), @ptrCast(std.c.environ));
         std.c._exit(127);
@@ -312,9 +326,21 @@ pub fn runShellStatus(alloc: std.mem.Allocator, cmd: []const u8, timeout_ms: u32
         sleepMs(20);
         waited += 20;
     }
-    killPid(@intCast(pid), @intCast(@intFromEnum(std.posix.SIG.TERM)));
+    killPid(@intCast(-pid), @intCast(@intFromEnum(std.posix.SIG.TERM)));
     var status: c_int = 0;
-    _ = c.waitpid(pid, &status, 0);
+    var waited_term: u32 = 0;
+    var killed = false;
+    while (waited_term < 500) : (waited_term += 20) {
+        if (c.waitpid(pid, &status, c.W.NOHANG) == pid) {
+            killed = true;
+            break;
+        }
+        sleepMs(20);
+    }
+    if (!killed) {
+        killPid(@intCast(-pid), @intCast(@intFromEnum(std.posix.SIG.KILL)));
+        _ = c.waitpid(pid, &status, 0);
+    }
     const st: u32 = @bitCast(status);
     if (std.posix.W.IFEXITED(st)) return std.posix.W.EXITSTATUS(st);
     return 1;
