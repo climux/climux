@@ -203,10 +203,10 @@ fn pasteBuffer(s: *Server, sess: *Session, buf: []const u8) void {
         if (p.dead or p.fd < 0) return;
         if (p.grid.bracketed_paste) {
             pty.writeAllRaw(p.fd, "\x1b[200~") catch {};
-            pty.writeAllWait(p.fd, buf, 100);
+            _ = pty.writeAllWait(p.fd, buf, 100);
             pty.writeAllRaw(p.fd, "\x1b[201~") catch {};
         } else {
-            pty.writeAllWait(p.fd, buf, 100);
+            _ = pty.writeAllWait(p.fd, buf, 100);
         }
     }
 }
@@ -3014,7 +3014,7 @@ pub const Server = struct {
                     .send_keys => {
                         const t = s.resolveTarget(h.name) orelse { s.sendText(cl.fd, .err, "no such target"); cl.close_after = true; return; };
                         const p = t.pane orelse { s.sendText(cl.fd, .err, "no such pane"); cl.close_after = true; return; };
-                        if (!p.dead and h.dir.len > 0) { pty.writeAllWait(p.fd, h.dir, 100); p.last_output_ms = nowMs(); }
+                        if (!p.dead and h.dir.len > 0) { _ = pty.writeAllWait(p.fd, h.dir, 100); p.last_output_ms = nowMs(); }
                         s.sendText(cl.fd, .result, "ok");
                         cl.close_after = true;
                     },
@@ -3501,10 +3501,10 @@ pub const Server = struct {
                         if (activeWindow(sess)) |win| {
                             if (win.sync) {
                                 for (s.panes.items) |p| {
-                                    if (p.session == sess and p.window == win and !p.dead and p.fd >= 0) pty.writeAllWait(p.fd, payload, 100);
+                                    if (p.session == sess and p.window == win and !p.dead and p.fd >= 0) _ = pty.writeAllWait(p.fd, payload, 100);
                                 }
                             } else if (s.activePane(sess)) |p| {
-                                if (!p.dead and p.fd >= 0) pty.writeAllWait(p.fd, payload, 100);
+                                if (!p.dead and p.fd >= 0) _ = pty.writeAllWait(p.fd, payload, 100);
                             }
                         }
                     }

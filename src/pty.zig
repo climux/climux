@@ -62,10 +62,26 @@ pub const Spawned = struct { pid: i32, fd: i32 };
 
 pub const EnvEntry = struct { name: []const u8, value: []const u8, unset: bool = false };
 
+extern "c" fn access(pathname: [*:0]const u8, mode: c_int) c_int;
+
+fn resolveShellPath(alloc: std.mem.Allocator, shell: []const u8) ![:0]u8 {
+    if (std.mem.indexOfScalar(u8, shell, '/') != null) return try alloc.dupeZ(u8, shell);
+    const path_z = std.c.getenv("PATH") orelse return try alloc.dupeZ(u8, shell);
+    const path = std.mem.span(path_z);
+    var it = std.mem.tokenizeScalar(u8, path, ':');
+    while (it.next()) |dir| {
+        if (dir.len == 0) continue;
+        const cand = try std.fmt.allocPrintSentinel(alloc, "{s}/{s}", .{ dir, shell }, 0);
+        if (access(cand.ptr, 1) == 0) return cand; // X_OK
+        alloc.free(cand);
+    }
+    return try alloc.dupeZ(u8, shell);
+}
+
 /// forkpty + exec shell. argv/envp/cwd built BEFORE fork; child touches only
 /// async-signal-safe calls between fork and exec (plan §Pane spawn).
 pub fn spawnPane(alloc: std.mem.Allocator, shell: []const u8, cols: u16, rows: u16, cwd: ?[]const u8, extra_env: []const EnvEntry) !Spawned {
-    const shell_z = try alloc.dupeZ(u8, shell);
+    const shell_z = try resolveShellPath(alloc, shell);
     defer alloc.free(shell_z);
     const cwd_z: ?[:0]u8 = if (cwd) |d| (if (d.len > 0) try alloc.dupeZ(u8, d) else null) else null;
     defer if (cwd_z) |cz| alloc.free(cz);
@@ -519,22 +535,24 @@ pub fn readFd(fd: i32, buf: []u8) !usize {
 }
 /// Best-effort write to a non-blocking fd: wait up to timeout_ms for room,
 /// then drop the rest so a pane that stops reading cannot wedge the server.
-pub fn writeAllWait(fd: i32, data: []const u8, timeout_ms: i32) void {
+/// Returns bytes written (may be less than data.len on timeout/error).
+pub fn writeAllWait(fd: i32, data: []const u8, timeout_ms: i32) usize {
     var off: usize = 0;
     while (off < data.len) {
         const n = c.write(fd, data.ptr + off, data.len - off);
         if (n < 0) {
             const e = std.c.errno(n);
             if (e == .INTR) continue;
-            if (e != .AGAIN) return;
+            if (e != .AGAIN) return off;
             var pfd = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.OUT, .revents = 0 }};
-            const ready = std.posix.poll(&pfd, timeout_ms) catch return;
-            if (ready == 0) return;
+            const ready = std.posix.poll(&pfd, timeout_ms) catch return off;
+            if (ready == 0) return off;
             continue;
         }
-        if (n == 0) return;
+        if (n == 0) return off;
         off += @intCast(n);
     }
+    return off;
 }
 
 pub fn unlinkPath(path: []const u8) void {
@@ -683,6 +701,18 @@ pub fn sleepMs(ms: i32) void {
     _ = std.posix.poll(&fds, ms) catch {};
 }
 
+test "resolveShellPath resolves PATH and preserves absolute paths" {
+    const alloc = std.testing.allocator;
+    const abs = try resolveShellPath(alloc, "/bin/sh");
+    defer alloc.free(abs);
+    try std.testing.expectEqualStrings("/bin/sh", abs);
+
+    const rel = try resolveShellPath(alloc, "sh");
+    defer alloc.free(rel);
+    try std.testing.expect(std.mem.indexOfScalar(u8, rel, '/') != null);
+    try std.testing.expect(std.fs.path.isAbsolute(rel));
+}
+
 test "selfExePath returns current executable on supported platforms" {
     if (builtin.os.tag != .linux and builtin.os.tag != .macos and builtin.os.tag != .freebsd) return;
     var buf: [4096]u8 = undefined;
@@ -802,7 +832,8 @@ test "writeAllWait drops the rest when a pipe is full; readFd reports WouldBlock
         filled += @intCast(n);
     }
     try std.testing.expect(filled > 0);
-    writeAllWait(fds[1], &chunk, 0); // must give up, not block
+    const wrote = writeAllWait(fds[1], &chunk, 0); // must give up, not block
+    try std.testing.expect(wrote < chunk.len);
     setNonblock(fds[0]);
     var drain: [8192]u8 = undefined;
     var got: usize = 0;
