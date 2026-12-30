@@ -904,9 +904,8 @@ fn outerKittyImages() bool {
 }
 
 /// Re-emit one stored image at the cursor, chunked at kitty's 4096-byte limit.
-fn emitKittyImage(out: *std.ArrayList(u8), alloc: std.mem.Allocator, d: vt.ImageData, cols: u16, rows: u16, pid: u32, crop_y: u32, crop_h: u32) !void {
+fn emitKittyImage(out: *std.ArrayList(u8), alloc: std.mem.Allocator, d: vt.ImageData, cols: u16, rows: u16, pid: u32, crop_y: u32, crop_h: u32, iid: u32) !void {
     if (d.data.len == 0) return;
-    const iid: u32 = if (d.id != 0) d.id else 1; // shortcut: id-less images share one slot
     var off: usize = 0;
     var first = true;
     while (off < d.data.len) {
@@ -967,6 +966,7 @@ fn drawImages(cl: *Client, out: *std.ArrayList(u8), yoff: u16, kitty: bool, sixe
         return;
     }
     if (kitty) try out.appendSlice(alloc, "\x1b_Ga=d,d=A\x1b\\"); // drop the previous frame's placements
+    var anon_iid: u32 = 0x40000000;
     for (cl.panes.items) |p| {
         for (p.grid.images.items) |im| {
             if (im.line >= p.h or im.col >= p.w) continue;
@@ -981,7 +981,20 @@ fn drawImages(cl: *Client, out: *std.ArrayList(u8), yoff: u16, kitty: bool, sixe
             const ps = std.fmt.bufPrint(&pos, "\x1b[{d};{d}H", .{ p.y + @as(u16, @intCast(im.line)) + 1 + yoff, p.x + im.col + 1 }) catch continue;
             if (data.format == vt.sixel_format) {
                 if (!sixel or im.hidden > 0) continue;
-                // shortcut: sixel paints over cells and has no delete; a redraw may smear until cleared
+                // Sixel has no delete protocol: clear covered cells before painting to avoid smear.
+                const row: u16 = @intCast(im.line);
+                const cols = @min(im.cols, p.w - im.col);
+                const rows = @min(im.rows - im.hidden, p.h - row);
+                if (cols == 0 or rows == 0) continue;
+                try out.appendSlice(alloc, "\x1b[0m");
+                var rr: u16 = 0;
+                while (rr < rows) : (rr += 1) {
+                    var cpos: [32]u8 = undefined;
+                    const cps = std.fmt.bufPrint(&cpos, "\x1b[{d};{d}H", .{ p.y + row + rr + 1 + yoff, p.x + im.col + 1 }) catch continue;
+                    try out.appendSlice(alloc, cps);
+                    var cc: u16 = 0;
+                    while (cc < cols) : (cc += 1) try out.append(alloc, ' ');
+                }
                 try out.appendSlice(alloc, ps);
                 try out.appendSlice(alloc, "\x1bPq");
                 try out.appendSlice(alloc, data.data);
@@ -1006,8 +1019,10 @@ fn drawImages(cl: *Client, out: *std.ArrayList(u8), yoff: u16, kitty: bool, sixe
                     crop_y = im.hidden * row_px;
                     crop_h = rows * row_px;
                 }
+                const pid: u32 = if (im.placement != 0) im.placement else 1;
+                const iid: u32 = if (data.id != 0) data.id else blk: { anon_iid +%= 1; break :blk anon_iid; };
                 try out.appendSlice(alloc, ps);
-                try emitKittyImage(out, alloc, data, cols, rows, if (im.placement != 0) im.placement else 1, crop_y, crop_h);
+                try emitKittyImage(out, alloc, data, cols, rows, pid, crop_y, crop_h, iid);
             }
         }
     }
@@ -1068,6 +1083,33 @@ test "drawImages clips to the pane and chunks the payload" {
     try std.testing.expect(std.mem.indexOf(u8, out.items, "\x1b_G") == null);
 }
 
+test "drawImages gives id-less images unique kitty ids" {
+    const a = std.testing.allocator;
+    const g = try vt.Grid.init(a, 8, 4);
+    defer g.deinit();
+    const data = try a.dupe(u8, "AAAA");
+    try g.image_data.append(a, .{ .id = 0, .format = 100, .src_w = 8, .src_h = 16, .data = data });
+    try g.images.append(a, .{ .id = 0, .line = 0, .col = 0, .cols = 1, .rows = 1 });
+    try g.images.append(a, .{ .id = 0, .line = 1, .col = 0, .cols = 1, .rows = 1 });
+    var cl = Client{ .alloc = a };
+    defer cl.panes.deinit(a);
+    try cl.panes.append(a, .{ .id = 1, .x = 0, .y = 0, .w = 8, .h = 4, .active = true, .grid = g });
+    var out = std.ArrayList(u8).empty;
+    defer out.deinit(a);
+    try drawImages(&cl, &out, 0, true, false);
+    // two placements must not share the same kitty image id slot
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, out.items, "\x1b_Ga=T"));
+    const first = std.mem.indexOf(u8, out.items, ",i=") orelse return error.TestExpectedEqual;
+    const tail = out.items[first + 3 ..];
+    const second_rel = std.mem.indexOf(u8, tail, ",i=") orelse return error.TestExpectedEqual;
+    const id1_end = std.mem.indexOfScalar(u8, out.items[first + 3 ..], ',') orelse return error.TestExpectedEqual;
+    const id1 = out.items[first + 3 .. first + 3 + id1_end];
+    const second = first + 3 + second_rel;
+    const id2_end = std.mem.indexOfScalar(u8, out.items[second + 3 ..], ',') orelse return error.TestExpectedEqual;
+    const id2 = out.items[second + 3 .. second + 3 + id2_end];
+    try std.testing.expect(!std.mem.eql(u8, id1, id2));
+}
+
 test "drawImages emits sixel payloads only when supported" {
     const a = std.testing.allocator;
     const g = try vt.Grid.init(a, 4, 2);
@@ -1081,7 +1123,8 @@ test "drawImages emits sixel payloads only when supported" {
     var out = std.ArrayList(u8).empty;
     defer out.deinit(a);
     try drawImages(&cl, &out, 0, false, true);
-    try std.testing.expect(std.mem.indexOf(u8, out.items, "\x1b[1;1H\x1bPq\"1;1;8;16#0;2;0;0;0#0~~\x1b\\") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "\x1b[1;1H") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "\x1bPq\"1;1;8;16#0;2;0;0;0#0~~\x1b\\") != null);
     out.clearRetainingCapacity();
     try drawImages(&cl, &out, 0, true, false); // kitty only: sixel payload is not written
     try std.testing.expect(std.mem.indexOf(u8, out.items, "\x1bPq") == null);
