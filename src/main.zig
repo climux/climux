@@ -766,6 +766,11 @@ fn runProject(ctx: *cli.Context) !u8 {
     return try runAttachLoopWithDir(a, name, root_path, ctx.flagBool("detach-others"), ctx.flagBool("readonly"));
 }
 
+extern "c" fn fork() c_int;
+extern "c" fn execvp(file: [*:0]const u8, argv: [*:null]const ?[*:0]const u8) c_int;
+extern "c" fn waitpid(pid: c_int, status: *c_int, options: c_int) c_int;
+extern "c" fn _exit(status: c_int) noreturn;
+
 fn runAttach(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
     if (ctx.positionals.len > 1) {
@@ -774,21 +779,40 @@ fn runAttach(ctx: *cli.Context) !u8 {
     }
     const n = if (ctx.positionals.len == 1) ctx.positionals[0] else "default";
     if (client.parseSshTarget(n)) |t| {
-        const host = t.host;
-        const user = t.user orelse "";
-        if (t.port) |p| {
-            if (user.len > 0)
-                std.debug.print("climux: remote attach: ssh -p {d} {s}@{s} -t climux attach default\n", .{ p, user, host })
-            else
-                std.debug.print("climux: remote attach: ssh -p {d} {s} -t climux attach default\n", .{ p, host });
-        } else {
-            if (user.len > 0)
-                std.debug.print("climux: remote attach: ssh {s}@{s} -t climux attach default\n", .{ user, host })
-            else
-                std.debug.print("climux: remote attach: ssh {s} -t climux attach default\n", .{host});
+        var host_buf: [512:0]u8 = undefined;
+        const host_z: [*:0]const u8 = if (t.user) |u|
+            (std.fmt.bufPrintZ(&host_buf, "{s}@{s}", .{ u, t.host }) catch { std.debug.print("climux: bad ssh target\n", .{}); return 1; })
+        else
+            (std.fmt.bufPrintZ(&host_buf, "{s}", .{t.host}) catch { std.debug.print("climux: bad ssh target\n", .{}); return 1; });
+        var port_buf: [16:0]u8 = undefined;
+        const port_z: ?[*:0]const u8 = if (t.port) |p| (std.fmt.bufPrintZ(&port_buf, "{d}", .{p}) catch null) else null;
+        const session_z: [*:0]const u8 = "default";
+        var argv: [12:null]?[*:0]const u8 = [_:null]?[*:0]const u8{null} ** 12;
+        var ai: usize = 0;
+        argv[ai] = "ssh"; ai += 1;
+        if (port_z) |pz| { argv[ai] = "-p"; ai += 1; argv[ai] = pz; ai += 1; }
+        argv[ai] = host_z; ai += 1;
+        argv[ai] = "-t"; ai += 1;
+        argv[ai] = "climux"; ai += 1;
+        argv[ai] = "attach"; ai += 1;
+        if (ctx.flagBool("detach-others")) { argv[ai] = "--detach-others"; ai += 1; }
+        if (ctx.flagBool("readonly")) { argv[ai] = "--readonly"; ai += 1; }
+        argv[ai] = session_z; ai += 1;
+        argv[ai] = null;
+        const pid = fork();
+        if (pid == 0) {
+            _ = execvp("ssh", @ptrCast(&argv));
+            _exit(127);
         }
-        std.debug.print("climux: built-in ssh transport is not enabled in this build; use the command above\n", .{});
-        return 2;
+        if (pid < 0) {
+            std.debug.print("climux: ssh fork failed\n", .{});
+            return 1;
+        }
+        var st: c_int = 0;
+        _ = waitpid(pid, &st, 0);
+        const u: u32 = @bitCast(st);
+        if ((u & 0x7f) == 0) return @intCast((u >> 8) & 0xff);
+        return 1;
     }
     if (!validName(n)) {
         std.debug.print("climux: bad session name\n", .{});
