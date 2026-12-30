@@ -5077,7 +5077,10 @@ pub fn runAttachWithDir(io: std.Io, alloc: std.mem.Allocator, sock_path: []const
         if (prc == 0) {
             if (cl.prefix and cl.prefix_repeat) { cl.prefix = false; cl.prefix_repeat = false; }
             if (cl.status_interval != 0) cl.refreshStatusCmds(io);
-            if (cl.got_snapshot) cl.drawAll() catch {};
+            if (cl.got_snapshot) {
+                cl.drawAll() catch {};
+                sendFrame(alloc, fd, .ping, "") catch {};
+            }
             continue;
         }
         // WINCH
@@ -6537,6 +6540,7 @@ pub fn runAttachWithDir(io: std.Io, alloc: std.mem.Allocator, sock_path: []const
                 try inbuf.replaceRange(alloc, 0, consumed, &.{});
                 if (inbuf.items.len == 0 and inbuf.capacity > 64 * 1024) inbuf.clearAndFree(alloc);
                 switch (tag) {
+                    .pong => {},
                     .snapshot => cl.applySnapshot(payload) catch {},
                     .pane_output => {
                         if (payload.len >= 4) {
