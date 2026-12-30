@@ -158,6 +158,31 @@ pub fn forkPty(cols: u16, rows: u16) !Spawned {
 
 pub fn killPid(pid: i32, sig: i32) void { _ = kill(pid, sig); }
 
+/// Reap a child we own. Best-effort: returns when reaped or on non-EINTR error.
+pub fn waitPid(pid: i32) void {
+    if (pid <= 0) return;
+    var st: c_int = 0;
+    while (true) {
+        const r = c.waitpid(pid, &st, 0);
+        if (r == pid) return;
+        if (r < 0) {
+            const e = std.c.errno(r);
+            if (e == .INTR) continue;
+            return;
+        }
+    }
+}
+
+/// Non-blocking reap attempt. Returns true if reaped (or already gone).
+pub fn waitPidNoHang(pid: i32) bool {
+    if (pid <= 0) return true;
+    var st: c_int = 0;
+    const r = c.waitpid(pid, &st, c.W.NOHANG);
+    if (r == pid) return true;
+    if (r < 0) return true;
+    return false;
+}
+
 extern "c" fn fork() c_int;
 pub fn forkProcess() c_int { return fork(); }
 pub fn ignoreSigpipe() void { _ = signal(@intFromEnum(std.posix.SIG.PIPE), 1); } // SIGPIPE -> SIG_IGN

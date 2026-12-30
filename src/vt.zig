@@ -960,9 +960,13 @@ pub const Grid = struct {
         g.rows = new_rows;
         g.cx = new_cx;
         g.cy = new_cy;
-        g.scroll_top = 0;
-        g.scroll_bottom = new_rows - 1;
-        g.origin_mode = false;
+        g.scroll_top = @min(g.scroll_top, new_rows - 1);
+        g.scroll_bottom = @min(g.scroll_bottom, new_rows - 1);
+        if (g.scroll_top >= g.scroll_bottom) {
+            g.scroll_top = 0;
+            g.scroll_bottom = new_rows - 1;
+        }
+        if (g.origin_mode) g.cy = @min(@max(g.cy, g.scroll_top), g.scroll_bottom);
         g.pending_wrap = false;
     }
 
@@ -1367,6 +1371,9 @@ pub const Grid = struct {
     }
 
     fn sgr(g: *Grid, params: []const i32) void {
+        const ul_line_mask: u8 = 0x07;
+        const ul_blink: u8 = 0x40;
+        const ul_conceal: u8 = 0x80;
         var ps: [32]i32 = [_]i32{0} ** 32;
         const n = @min(params.len, ps.len);
         @memcpy(ps[0..n], params[0..n]);
@@ -1385,21 +1392,25 @@ pub const Grid = struct {
                         i += 1;
                         if (st == 0) {
                             g.cur_attrs &= ~attr_underline;
-                            g.cur_ul_style = 0;
+                            g.cur_ul_style &= ~ul_line_mask;
                         } else {
                             g.cur_attrs |= attr_underline;
-                            g.cur_ul_style = @intCast(@max(1, @min(5, st)));
+                            g.cur_ul_style = (g.cur_ul_style & ~ul_line_mask) | @as(u8, @intCast(@max(1, @min(5, st))));
                         }
                     } else g.cur_attrs |= attr_underline;
                 },
+                5, 6 => g.cur_ul_style |= ul_blink,
                 7 => g.cur_attrs |= attr_reverse,
+                8 => g.cur_ul_style |= ul_conceal,
                 9 => g.cur_attrs |= attr_strike,
-                21 => { g.cur_attrs |= attr_underline; g.cur_ul_style = 2; }, // double-underline compat
+                21 => { g.cur_attrs |= attr_underline; g.cur_ul_style = (g.cur_ul_style & ~ul_line_mask) | 2; }, // double-underline compat
                 53 => g.cur_attrs |= attr_overline,
                 22 => g.cur_attrs &= ~(attr_bold | attr_dim),
                 23 => g.cur_attrs &= ~attr_italic,
-                24 => { g.cur_attrs &= ~attr_underline; g.cur_ul_style = 0; },
+                24 => { g.cur_attrs &= ~attr_underline; g.cur_ul_style &= ~ul_line_mask; },
+                25 => g.cur_ul_style &= ~ul_blink,
                 27 => g.cur_attrs &= ~attr_reverse,
+                28 => g.cur_ul_style &= ~ul_conceal,
                 29 => g.cur_attrs &= ~attr_strike,
                 55 => g.cur_attrs &= ~attr_overline,
                 30...37 => g.cur_fg = @intCast(v - 30),
@@ -2394,8 +2405,14 @@ pub const Grid = struct {
                         0x0F => g.g1_active = false,
                         0...0x07, 0x10...0x1A, 0x1C...0x1F, 0x7F => {},
                         else => {
-                            const need: usize = if (b < 0x80) 1 else if (b & 0xE0 == 0xC0) 2 else if (b & 0xF0 == 0xE0) 3 else if (b & 0xF8 == 0xF0) 4 else 1;
-                            if (need == 1) g.putCp(g.mapCharset(b)) else { g.utf8_buf[0] = b; g.utf8_len = 1; g.utf8_need = need; }
+                            const need: usize = if (b < 0x80) 1 else if (b & 0xE0 == 0xC0) 2 else if (b & 0xF0 == 0xE0) 3 else if (b & 0xF8 == 0xF0) 4 else 0;
+                            if (need == 1) g.putCp(g.mapCharset(b)) else if (need == 0) {
+                                g.putCp(0xFFFD); // invalid UTF-8 lead/continuation byte
+                            } else {
+                                g.utf8_buf[0] = b;
+                                g.utf8_len = 1;
+                                g.utf8_need = need;
+                            }
                         },
                     }
                 },
@@ -5040,6 +5057,351 @@ test "fuzz: random bytes and resizes do not panic" {
     }
 }
 
+test "CR LF NEL and LNM behavior" {
+    const g = try Grid.init(std.testing.allocator, 5, 3);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(std.testing.allocator);
+    try g.feed("ABCDE\rZ", &resp);
+    try std.testing.expectEqual(@as(u21, 'Z'), g.cellAt(0, 0).cp);
+    try std.testing.expectEqual(@as(u21, 'B'), g.cellAt(1, 0).cp);
+    try g.feed("\n", &resp);
+    try std.testing.expectEqual(@as(usize, 1), g.cy);
+    try std.testing.expectEqual(@as(usize, 1), g.cx); // LF only: column preserved
+    try g.feed("\x1b[20h", &resp); // LNM on
+    try g.feed("X\n", &resp);
+    try std.testing.expectEqual(@as(usize, 2), g.cy);
+    try std.testing.expectEqual(@as(usize, 0), g.cx); // LF acts as CRLF
+    try g.feed("\x1b[20l", &resp); // LNM off
+    try g.feed("\x1bE", &resp); // NEL
+    try std.testing.expectEqual(@as(usize, 0), g.cx);
+}
+
+test "scroll region top/bottom combos and in/out region scrolling" {
+    const g = try Grid.init(std.testing.allocator, 4, 5);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(std.testing.allocator);
+    try g.feed("1\r\n2\r\n3\r\n4\r\n5", &resp);
+    try g.feed("\x1b[2;4r", &resp); // region rows 2-4
+    try g.feed("\x1b[4;1H", &resp); // bottom of region
+    try g.feed("\n", &resp); // scroll inside region
+    try std.testing.expectEqual(@as(u21, '1'), g.cellAt(0, 0).cp);
+    try std.testing.expectEqual(@as(u21, '3'), g.cellAt(0, 1).cp);
+    try std.testing.expectEqual(@as(u21, '4'), g.cellAt(0, 2).cp);
+    try std.testing.expectEqual(@as(u21, '5'), g.cellAt(0, 4).cp);
+    try g.feed("\x1b[2;1H\x1bM", &resp); // reverse index at top of region
+    try std.testing.expectEqual(@as(u21, ' '), g.cellAt(0, 1).cp);
+    try std.testing.expectEqual(@as(u21, '3'), g.cellAt(0, 2).cp);
+}
+
+test "insert/delete chars lines erase chars and erase display" {
+    const g = try Grid.init(std.testing.allocator, 5, 3);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(std.testing.allocator);
+    try g.feed("ABCDE\r\nFGHIJ\r\nKLMNO", &resp);
+    try g.feed("\x1b[2;2H\x1b[2@", &resp); // ICH
+    try std.testing.expectEqual(@as(u21, 'F'), g.cellAt(0, 1).cp);
+    try std.testing.expectEqual(@as(u21, 'G'), g.cellAt(3, 1).cp);
+    try g.feed("\x1b[2;2H\x1b[2P", &resp); // DCH
+    try std.testing.expectEqual(@as(u21, 'G'), g.cellAt(1, 1).cp);
+    try g.feed("\x1b[2;1H\x1b[1L", &resp); // IL
+    try std.testing.expectEqual(@as(u21, 'A'), g.cellAt(0, 0).cp);
+    try std.testing.expectEqual(@as(u21, ' '), g.cellAt(0, 1).cp);
+    try g.feed("\x1b[2;1H\x1b[1M", &resp); // DL
+    try std.testing.expectEqual(@as(u21, 'F'), g.cellAt(0, 1).cp);
+    try g.feed("\x1b[1;2H\x1b[2X", &resp); // ECH
+    try std.testing.expectEqual(@as(u21, 'A'), g.cellAt(0, 0).cp);
+    try std.testing.expectEqual(@as(u21, ' '), g.cellAt(1, 0).cp);
+    try std.testing.expectEqual(@as(u21, 'D'), g.cellAt(3, 0).cp);
+    try g.feed("\x1b[2J", &resp); // ED 2
+    try std.testing.expectEqual(@as(u21, ' '), g.cellAt(0, 0).cp);
+}
+
+test "DECSC DECRC save restore cursor SGR origin charset wrap" {
+    const g = try Grid.init(std.testing.allocator, 8, 5);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(std.testing.allocator);
+    try g.feed("\x1b[2;4r\x1b[?6h", &resp); // origin mode in region
+    try g.feed("\x1b(0", &resp); // G0 line drawing
+    try g.feed("\x1b[1;4;33m", &resp);
+    try g.feed("\x1b[2;3H", &resp); // row 2 of region
+    try g.feed("\x1b7", &resp); // DECSC
+    try g.feed("\x1b[?6l\x1b(B\x1b[0m\x1b[1;1H", &resp);
+    try g.feed("\x1b8", &resp); // DECRC
+    try std.testing.expect(g.origin_mode);
+    try std.testing.expect(g.g0_line_drawing);
+    try std.testing.expect((g.cur_attrs & attr_bold) != 0);
+    try std.testing.expectEqual(@as(u32, 3), g.cur_fg);
+    try std.testing.expectEqual(@as(usize, 2), g.cy); // scroll_top(1) + (2-1)
+    try std.testing.expectEqual(@as(usize, 2), g.cx);
+}
+
+test "resize preserves cursor attrs wrap origin charset and reflows visible/history" {
+    const g = try Grid.init(std.testing.allocator, 4, 3);
+    defer g.deinit();
+    try g.enableHistory();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(std.testing.allocator);
+    try g.feed("\x1b(0", &resp);
+    try g.feed("\x1b[1;31m", &resp);
+    try g.feed("ABCD", &resp); // soft wrap
+    try g.feed("EF", &resp);
+    try std.testing.expect(g.row_wrap[0]);
+    try g.resize(6, 3);
+    try std.testing.expect(g.g0_line_drawing);
+    try std.testing.expect((g.cur_attrs & attr_bold) != 0);
+    try std.testing.expectEqual(@as(u32, 1), g.cur_fg);
+    // after reflow "ABCDEF" fits on one row
+    try std.testing.expectEqual(@as(u21, 'A'), g.cellAt(0, 0).cp);
+    try std.testing.expectEqual(@as(u21, 'F'), g.cellAt(5, 0).cp);
+}
+
+test "normal screen height shrink preserves top rows into scrollback" {
+    const g = try Grid.init(std.testing.allocator, 4, 4);
+    defer g.deinit();
+    try g.enableHistory();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(std.testing.allocator);
+    try g.feed("1\r\n2\r\n3\r\n4", &resp); // cursor on row 4 (index 3)
+    try g.resize(4, 2);
+    try std.testing.expect(g.history != null);
+    try std.testing.expect(g.history.?.len >= 2);
+    try std.testing.expectEqual(@as(u21, '1'), g.history.?.line(0)[0].cp);
+    try std.testing.expectEqual(@as(u21, '2'), g.history.?.line(1)[0].cp);
+    try std.testing.expectEqual(@as(u21, '3'), g.cellAt(0, 0).cp);
+    try std.testing.expectEqual(@as(u21, '4'), g.cellAt(0, 1).cp);
+}
+
+test "width reflow keeps soft wraps as wrapped rows not hard breaks" {
+    const g = try Grid.init(std.testing.allocator, 5, 3);
+    defer g.deinit();
+    try g.enableHistory();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(std.testing.allocator);
+    try g.feed("HELLO", &resp); // fills and wraps softly
+    try g.feed("WORLD", &resp);
+    try std.testing.expect(g.row_wrap[0]);
+    try g.resize(10, 3);
+    // wrapped HELLO+WORLD should reflow back into one merged line
+    try std.testing.expectEqual(@as(u21, 'H'), g.cellAt(0, 1).cp);
+    try std.testing.expectEqual(@as(u21, 'D'), g.cellAt(9, 1).cp);
+    try std.testing.expect(!g.row_wrap[1]);
+}
+
+test "alt screen resize is stable and independent from scrollback" {
+    const g = try Grid.init(std.testing.allocator, 4, 2);
+    defer g.deinit();
+    try g.enableHistory();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(std.testing.allocator);
+    try g.feed("A\r\nB", &resp);
+    try g.feed("\x1b[?1049h", &resp);
+    try g.feed("XY", &resp);
+    try g.resize(6, 3);
+    try std.testing.expect(g.alt);
+    try std.testing.expectEqual(@as(u21, 'X'), g.cellAt(0, 0).cp);
+    try std.testing.expectEqual(@as(u21, 'Y'), g.cellAt(1, 0).cp);
+    try g.feed("\x1b[?1049l", &resp);
+    try std.testing.expect(!g.alt);
+    try std.testing.expectEqual(@as(u21, 'A'), g.cellAt(0, 0).cp);
+}
+
+test "wide chars combining emoji null bytes and invalid utf8" {
+    const g = try Grid.init(std.testing.allocator, 6, 2);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(std.testing.allocator);
+    try g.feed("\x00A", &resp); // NUL ignored
+    try std.testing.expectEqual(@as(u21, 'A'), g.cellAt(0, 0).cp);
+    try g.feed("界", &resp); // CJK wide
+    try std.testing.expectEqual(@as(u21, 0x754C), g.cellAt(1, 0).cp);
+    try std.testing.expectEqual(@as(u21, 0), g.cellAt(2, 0).cp);
+    try g.feed("e\u{0301}", &resp); // combining accent dropped (no combining support)
+    try std.testing.expectEqual(@as(u21, 'e'), g.cellAt(3, 0).cp);
+    try g.feed("😀", &resp); // emoji wide
+    try std.testing.expectEqual(@as(u21, 0x1F600), g.cellAt(4, 0).cp);
+    // invalid UTF-8 bytes become replacement behavior without hang/crash
+    try g.feed("\xFFZ", &resp);
+    try std.testing.expectEqual(@as(u21, 0xFFFD), g.cellAt(0, 1).cp);
+    try std.testing.expectEqual(@as(u21, 'Z'), g.cellAt(1, 1).cp);
+}
+
+test "SGR 8/256/truecolor inverse bold italic underline blink conceal" {
+    const g = try Grid.init(std.testing.allocator, 10, 1);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(std.testing.allocator);
+    try g.feed("\x1b[1;3;4;5;7;8;31;42mA", &resp);
+    const c = g.cellAt(0, 0);
+    try std.testing.expect((c.attrs & attr_bold) != 0);
+    try std.testing.expect((c.attrs & attr_italic) != 0);
+    try std.testing.expect((c.attrs & attr_underline) != 0);
+    try std.testing.expect((c.attrs & attr_reverse) != 0);
+    try std.testing.expect((c.ul_style & 0x40) != 0); // blink
+    try std.testing.expect((c.ul_style & 0x80) != 0); // conceal
+    try std.testing.expectEqual(@as(u32, 1), c.fg);
+    try std.testing.expectEqual(@as(u32, 2), c.bg);
+    try g.feed("\x1b[0m\x1b[38;5;196;48;5;21mB", &resp);
+    const c2 = g.cellAt(1, 0);
+    try std.testing.expectEqual(@as(u32, 196), c2.fg);
+    try std.testing.expectEqual(@as(u32, 21), c2.bg);
+    try g.feed("\x1b[0m\x1b[38;2;1;2;3;48;2;4;5;6mC", &resp);
+    const c3 = g.cellAt(2, 0);
+    try std.testing.expect(isRgb(c3.fg));
+    try std.testing.expect(isRgb(c3.bg));
+    try std.testing.expectEqual(@as(u8, 1), rgbR(c3.fg));
+    try std.testing.expectEqual(@as(u8, 2), rgbG(c3.fg));
+    try std.testing.expectEqual(@as(u8, 3), rgbB(c3.fg));
+    try g.feed("\x1b[25;28mD", &resp);
+    const c4 = g.cellAt(3, 0);
+    try std.testing.expect((c4.ul_style & 0x40) == 0);
+    try std.testing.expect((c4.ul_style & 0x80) == 0);
+}
+
+test "DEC special graphics and charset switching" {
+    const g = try Grid.init(std.testing.allocator, 4, 1);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(std.testing.allocator);
+    try g.feed("\x1b(0lqk\x1b(Bx", &resp);
+    try std.testing.expectEqual(@as(u21, 0x250C), g.cellAt(0, 0).cp);
+    try std.testing.expectEqual(@as(u21, 0x2500), g.cellAt(1, 0).cp);
+    try std.testing.expectEqual(@as(u21, 0x2510), g.cellAt(2, 0).cp);
+    try std.testing.expectEqual(@as(u21, 'x'), g.cellAt(3, 0).cp);
+}
+
+test "OSC 52 clipboard OSC 8 hyperlinks and title reporting" {
+    const g = try Grid.init(std.testing.allocator, 10, 2);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(std.testing.allocator);
+    try g.feed("\x1b]0;hello\x07", &resp);
+    try std.testing.expectEqualStrings("hello", g.title);
+    try g.feed("\x1b]52;c;YWJj\x07", &resp); // base64 abc
+    try std.testing.expect(g.clipboard != null);
+    try std.testing.expectEqualStrings("abc", g.clipboard.?);
+    // OSC 8 hyperlink
+    try g.feed("\x1b]8;;https://example.com\x07L\x1b]8;;\x07", &resp);
+    try std.testing.expect(g.cellAt(0, 0).link != 0);
+    const link = g.links.items[g.cellAt(0, 0).link - 1];
+    try std.testing.expect(std.mem.endsWith(u8, link, "https://example.com"));
+    // title report XTWINOPS 21
+    resp.clearRetainingCapacity();
+    try g.feed("\x1b[21t", &resp);
+    try std.testing.expect(std.mem.indexOf(u8, resp.items, "hello") != null);
+}
+
+test "DSR CPR DA and XTWINOPS responses" {
+    const g = try Grid.init(std.testing.allocator, 10, 5);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(std.testing.allocator);
+    try g.feed("\x1b[2;3H", &resp);
+    resp.clearRetainingCapacity();
+    try g.feed("\x1b[6n", &resp);
+    try std.testing.expectEqualStrings("\x1b[2;3R", resp.items);
+    resp.clearRetainingCapacity();
+    try g.feed("\x1b[5n", &resp);
+    try std.testing.expectEqualStrings("\x1b[0n", resp.items);
+    resp.clearRetainingCapacity();
+    try g.feed("\x1b[?6n", &resp);
+    try std.testing.expectEqualStrings("\x1b[?2;3R", resp.items);
+    resp.clearRetainingCapacity();
+    try g.feed("\x1b[c", &resp);
+    try std.testing.expect(std.mem.indexOf(u8, resp.items, "\x1b[?1;2c") != null);
+    resp.clearRetainingCapacity();
+    try g.feed("\x1b[>c", &resp);
+    try std.testing.expect(std.mem.indexOf(u8, resp.items, "\x1b[>0;10;0c") != null);
+    resp.clearRetainingCapacity();
+    try g.feed("\x1b[18t", &resp);
+    try std.testing.expect(std.mem.indexOf(u8, resp.items, "\x1b[8;5;10t") != null);
+}
+
+test "partial escape sequences and bursts preserve bytes" {
+    const g = try Grid.init(std.testing.allocator, 5, 2);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(std.testing.allocator);
+    // split CSI SGR across feeds
+    try g.feed("\x1b", &resp);
+    try g.feed("[", &resp);
+    try g.feed("1", &resp);
+    try g.feed(";", &resp);
+    try g.feed("3", &resp);
+    try g.feed("1", &resp);
+    try g.feed("m", &resp);
+    try g.feed("X", &resp);
+    const c = g.cellAt(0, 0);
+    try std.testing.expectEqual(@as(u21, 'X'), c.cp);
+    try std.testing.expect((c.attrs & attr_bold) != 0);
+    try std.testing.expectEqual(@as(u32, 1), c.fg);
+    // split UTF-8
+    try g.feed("\xE7", &resp);
+    try g.feed("\x95", &resp);
+    try g.feed("\x8C", &resp); // 界
+    try std.testing.expectEqual(@as(u21, 0x754C), g.cellAt(1, 0).cp);
+}
+
+test "large scrollback survives repeated resize/reflow" {
+    const g = try Grid.init(std.testing.allocator, 8, 3);
+    defer g.deinit();
+    try g.enableHistory();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(std.testing.allocator);
+    var i: usize = 0;
+    while (i < 400) : (i += 1) {
+        var buf: [16]u8 = undefined;
+        const line = std.fmt.bufPrint(&buf, "L{d:0>3}", .{i}) catch unreachable;
+        try g.feed(line, &resp);
+        try g.feed("\r\n", &resp);
+    }
+    try std.testing.expect(g.history.?.len > 0);
+    try g.resize(6, 4);
+    try g.resize(12, 2);
+    try g.resize(5, 5);
+    try g.resize(8, 3);
+    try std.testing.expect(g.cx < g.cols);
+    try std.testing.expect(g.cy < g.rows);
+    // history still contains early content
+    var saw = false;
+    if (g.history) |*h| {
+        var idx: usize = 0;
+        while (idx < h.len) : (idx += 1) {
+            const line = h.line(idx);
+            if (line.len > 0 and line[0].cp == 'L') { saw = true; break; }
+        }
+    }
+    try std.testing.expect(saw);
+}
+
+test "normal alt scrollback copy-mode interaction" {
+    const g = try Grid.init(std.testing.allocator, 3, 2);
+    defer g.deinit();
+    try g.enableHistory();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(std.testing.allocator);
+    try g.feed("1\r\n2\r\n3\r\n4", &resp); // pushes into scrollback
+    try std.testing.expect(g.history.?.len > 0);
+    const last = g.history.?.len - 1;
+    try std.testing.expectEqual(@as(u21, '1'), g.history.?.cellAt(last - 1, 0).cp);
+    try std.testing.expectEqual(@as(u21, '2'), g.history.?.cellAt(last, 0).cp);
+    // viewCell sees history when offset > 0
+    try std.testing.expectEqual(@as(u21, '2'), g.viewCell(0, 0, 1).cp);
+    // enter alt screen: no history capture, view stays live
+    try g.feed("\x1b[?1049h", &resp);
+    try g.feed("A\r\nB\r\nC", &resp);
+    try std.testing.expect(g.alt);
+    try std.testing.expectEqual(@as(u21, 'B'), g.viewCell(0, 0, 1).cp); // alt ignores offset (live grid top)
+    try g.feed("\x1b[?1049l", &resp);
+    try std.testing.expect(!g.alt);
+    // main screen restored, history preserved
+    try std.testing.expectEqual(@as(u21, '2'), g.viewCell(0, 0, 1).cp);
+}
+
+
 pub fn sgrFor(out: *std.ArrayList(u8), alloc: std.mem.Allocator, cell: Cell, last: *?Cell) !void {
     if (last.*) |l| {
         if (l.fg == cell.fg and l.bg == cell.bg and l.ul == cell.ul and l.attrs == cell.attrs and l.ul_style == cell.ul_style) return;
@@ -5070,12 +5432,15 @@ pub fn sgrFor(out: *std.ArrayList(u8), alloc: std.mem.Allocator, cell: Cell, las
     if (cell.attrs & attr_dim != 0) add(&codes, &cl, ";2");
     if (cell.attrs & attr_italic != 0) add(&codes, &cl, ";3");
     if (cell.attrs & attr_underline != 0) {
-        if (cell.ul_style > 1) {
+        const ul_style_line = cell.ul_style & 0x07;
+        if (ul_style_line > 1) {
             var ub: [8]u8 = undefined;
-            add(&codes, &cl, std.fmt.bufPrint(&ub, ";4:{d}", .{cell.ul_style}) catch ";4");
+            add(&codes, &cl, std.fmt.bufPrint(&ub, ";4:{d}", .{ul_style_line}) catch ";4");
         } else add(&codes, &cl, ";4");
     }
+    if (cell.ul_style & 0x40 != 0) add(&codes, &cl, ";5");
     if (cell.attrs & attr_reverse != 0) add(&codes, &cl, ";7");
+    if (cell.ul_style & 0x80 != 0) add(&codes, &cl, ";8");
     if (cell.attrs & attr_strike != 0) add(&codes, &cl, ";9");
     if (cell.attrs & attr_overline != 0) add(&codes, &cl, ";53");
     addColor(&codes, &cl, 38, cell.fg);

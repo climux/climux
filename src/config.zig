@@ -702,6 +702,23 @@ pub fn runHookPath(alloc: std.mem.Allocator, io: std.Io, env: *const std.process
     return switch (res.term) { .exited => |c| c, else => 255 };
 }
 
+fn warnInvalidLines(cfg_path: []const u8, content: []const u8) void {
+    var it = std.mem.splitScalar(u8, content, '\n');
+    var line_no: usize = 0;
+    while (it.next()) |line| {
+        line_no += 1;
+        if (line.len == 0 or line[0] == '#') continue;
+        if (std.mem.startsWith(u8, line, "source-file ") or std.mem.startsWith(u8, line, "source ")) continue;
+        if (std.mem.startsWith(u8, line, "source-file=") or std.mem.startsWith(u8, line, "source=")) continue;
+        const eq = std.mem.indexOfScalar(u8, line, '=') orelse continue;
+        const key = line[0..eq];
+        const val = line[eq + 1 ..];
+        if (!knownKey(key)) continue;
+        if (val.len == 0) continue;
+        if (!validValue(key, val)) invalidValueAt(cfg_path, line_no, key, val);
+    }
+}
+
 /// Read known key=value lines from the config file. No hook execution.
 pub fn read(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map) Config {
     const found = configPath(alloc, env) catch return .{};
@@ -709,6 +726,7 @@ pub fn read(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Enviro
     defer alloc.free(cfg_path);
     const content = std.Io.Dir.cwd().readFileAlloc(io, cfg_path, alloc, .limited(1 << 20)) catch return .{};
     defer alloc.free(content);
+    warnInvalidLines(cfg_path, content);
     const merged = mergedContent(alloc, io, content, 4);
     defer alloc.free(merged);
     var cfg = parseOutputAlloc(alloc, merged);
@@ -958,30 +976,42 @@ fn unknownKey(key: []const u8) u8 {
     return 1;
 }
 
-fn invalidValue(key: []const u8, v: []const u8) void {
+fn invalidValueMsg(key: []const u8, v: []const u8) void {
     if (std.mem.eql(u8, key, "prefix")) {
-        std.debug.print("climux: config: invalid 'prefix' value '{s}' (expected C-<letter>)\n", .{v});
+        std.debug.print("invalid 'prefix' value '{s}' (expected C-<letter>)", .{v});
     } else if (std.mem.eql(u8, key, "history-limit")) {
-        std.debug.print("climux: config: invalid 'history-limit' value '{s}' (expected 100-100000)\n", .{v});
+        std.debug.print("invalid 'history-limit' value '{s}' (expected 100-100000)", .{v});
     } else if (std.mem.eql(u8, key, "mouse") or std.mem.eql(u8, key, "copy-on-select") or std.mem.eql(u8, key, "visual-bell")) {
-        std.debug.print("climux: config: invalid '{s}' value '{s}' (expected on|off)\n", .{ key, v });
+        std.debug.print("invalid '{s}' value '{s}' (expected on|off)", .{ key, v });
     } else if (std.mem.eql(u8, key, "base-index")) {
-        std.debug.print("climux: config: invalid 'base-index' value '{s}' (expected 0-99)\n", .{v});
+        std.debug.print("invalid 'base-index' value '{s}' (expected 0-99)", .{v});
     } else if (std.mem.eql(u8, key, "theme")) {
-        std.debug.print("climux: config: invalid 'theme' value '{s}' (expected dark|light)\n", .{v});
+        std.debug.print("invalid 'theme' value '{s}' (expected dark|light)", .{v});
     } else if (std.mem.eql(u8, key, "status-position")) {
-        std.debug.print("climux: config: invalid 'status-position' value '{s}' (expected top|bottom)\n", .{v});
+        std.debug.print("invalid 'status-position' value '{s}' (expected top|bottom)", .{v});
     } else if (std.mem.eql(u8, key, "status-interval") or std.mem.eql(u8, key, "state-interval")) {
-        std.debug.print("climux: config: invalid '{s}' value '{s}' (expected 0-3600)\n", .{ key, v });
+        std.debug.print("invalid '{s}' value '{s}' (expected 0-3600)", .{ key, v });
     } else if (std.mem.eql(u8, key, "status-left") or std.mem.eql(u8, key, "status-right")) {
-        std.debug.print("climux: config: invalid '{s}' value (control characters are not allowed)\n", .{key});
+        std.debug.print("invalid '{s}' value (control characters are not allowed)", .{key});
     } else if (std.mem.startsWith(u8, key, "bind_") or std.mem.startsWith(u8, key, "bind-")) {
-        std.debug.print("climux: config: invalid bind action '{s}' for '{s}' (or 'none')\n", .{ v, key });
+        std.debug.print("invalid bind action '{s}' for '{s}' (or 'none')", .{ v, key });
     } else if (isEnvKey(key)) {
-        std.debug.print("climux: config: invalid env value for '{s}'\n", .{key});
+        std.debug.print("invalid env value for '{s}'", .{key});
     } else {
-        std.debug.print("climux: config: invalid 'shell' value '{s}' (absolute path, no whitespace or shell metacharacters)\n", .{v});
+        std.debug.print("invalid 'shell' value '{s}' (absolute path, no whitespace or shell metacharacters)", .{v});
     }
+}
+
+fn invalidValue(key: []const u8, v: []const u8) void {
+    std.debug.print("climux: config: ", .{});
+    invalidValueMsg(key, v);
+    std.debug.print("\n", .{});
+}
+
+fn invalidValueAt(path: []const u8, line_no: usize, key: []const u8, v: []const u8) void {
+    std.debug.print("climux: config: {s}:{d}: ", .{ path, line_no });
+    invalidValueMsg(key, v);
+    std.debug.print("\n", .{});
 }
 
 const config_usage = "usage: climux config set|unset|get|list | source-file <path> | bind|unbind <key> [action]\n";
@@ -1202,7 +1232,9 @@ fn sourceFile(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Envi
     };
     defer alloc.free(content);
     var lines = std.mem.splitScalar(u8, content, '\n');
+    var line_no: usize = 0;
     while (lines.next()) |line| {
+        line_no += 1;
         if (line.len == 0 or line[0] == '#') continue;
         if (std.mem.startsWith(u8, line, "source-file ") or std.mem.startsWith(u8, line, "source ")) {
             const rest = std.mem.trim(u8, line[if (std.mem.startsWith(u8, line, "source-file ")) "source-file ".len else "source ".len ..], " \t");
@@ -1228,7 +1260,7 @@ fn sourceFile(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Envi
             try editKey(alloc, io, env, key, null)
         else blk: {
             if (!validValue(key, val)) {
-                invalidValue(key, val);
+                invalidValueAt(path, line_no, key, val);
                 return 1;
             }
             break :blk try editKey(alloc, io, env, key, val);
@@ -1950,6 +1982,40 @@ test "runCommand: invalid value prints the documented message" {
     const msg = try tmp.dir.readFileAlloc(io, "stderr", a, .limited(1 << 20));
     try std.testing.expectEqualStrings("climux: config: invalid 'prefix' value 'xyz' (expected C-<letter>)\n", msg);
     try std.testing.expectEqualStrings(before, try tmp.dir.readFileAlloc(io, "settings", a, .limited(1 << 20)));
+}
+
+test "source-file: invalid value reports file and line context" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const plen = try tmp.dir.realPath(io, &pbuf);
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put("CLIMUX_CONFIG", try std.fmt.allocPrint(a, "{s}/settings", .{pbuf[0..plen]}));
+    try tmp.dir.writeFile(io, .{ .sub_path = "settings", .data = "prefix=C-b\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "bad.conf", .data = "# comment\n\nprefix=xyz\n" });
+
+    const err_file = try tmp.dir.createFile(io, "stderr2", .{});
+    defer err_file.close(io);
+    const saved = std.c.dup(std.Io.File.stderr().handle);
+    try std.testing.expect(saved >= 0);
+    const saved_file = std.Io.File{ .handle = saved, .flags = .{ .nonblocking = false } };
+    defer saved_file.close(io);
+    try std.testing.expect(std.c.dup2(err_file.handle, std.posix.STDERR_FILENO) >= 0);
+    defer _ = std.c.dup2(saved, std.posix.STDERR_FILENO);
+
+    const code = try runCommand(a, io, &env, &.{ "source-file", try std.fmt.allocPrint(a, "{s}/bad.conf", .{pbuf[0..plen]}) });
+    _ = std.c.dup2(saved, std.posix.STDERR_FILENO);
+
+    try std.testing.expectEqual(@as(u8, 1), code);
+    const msg = try tmp.dir.readFileAlloc(io, "stderr2", a, .limited(1 << 20));
+    const expected = try std.fmt.allocPrint(a, "climux: config: {s}/bad.conf:3: invalid 'prefix' value 'xyz' (expected C-<letter>)\n", .{pbuf[0..plen]});
+    try std.testing.expectEqualStrings(expected, msg);
 }
 
 test "runCommand: no path in env: set fails, get/list print defaults" {
