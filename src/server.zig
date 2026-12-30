@@ -5987,10 +5987,9 @@ test "integration: search match yank preserves wide char" {
     try sendHello(alloc, fd, "swide", 80, 24);
     var snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
     freeSnapshot(alloc, snap);
-    try sendTag(alloc, fd, .input, "printf 'A\\xe7\\x95\\x8cB\\n'\n");
-    // Wait for the *output* bytes (raw UTF-8 wide char), not the ASCII echo
-    // of the command line; searching before 界 is printed causes no match and
-    // therefore no clipboard frame on slow CI hosts.
+    // Send the wide char as raw UTF-8 bytes: /bin/sh on CI (dash) does not
+    // interpret \xHH escapes in printf, so the char must not depend on that.
+    try sendTag(alloc, fd, .input, "printf 'A\xe7\x95\x8cB\\n'\n");
     try expectPaneOutput(alloc, fd, &buf, "A\xe7\x95\x8cB");
     drainFrames(alloc, fd, &buf);
     try sendAction(alloc, fd, .copy_mode);
