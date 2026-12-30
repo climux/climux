@@ -172,6 +172,129 @@ pub fn socketPath(alloc: std.mem.Allocator) ![]u8 {
 
 /// Resolve socket path. `socket_path` (-S) wins as a full path; `socket_name` (-L)
 /// selects `<runtime>/climux-<name>-<uid>.sock`; then CLIMUX_SOCKET; then default.
+/// Run /bin/sh -c cmd with timeout and bounded stdout+stderr capture.
+pub fn runShellCaptured(alloc: std.mem.Allocator, cmd: []const u8, timeout_ms: u32, max_output: usize) ![]u8 {
+    const cmd_z = try alloc.dupeZ(u8, cmd);
+    defer alloc.free(cmd_z);
+    var fds: [2]c_int = undefined;
+    if (c.pipe(&fds) != 0) return error.PipeFailed;
+    const read_fd = fds[0];
+    const write_fd = fds[1];
+    const pid = c.fork();
+    if (pid == 0) {
+        _ = c.close(read_fd);
+        _ = c.dup2(write_fd, 1);
+        _ = c.dup2(write_fd, 2);
+        if (write_fd > 2) _ = c.close(write_fd);
+        const argv = [_:null]?[*:0]const u8{ "/bin/sh", "-c", cmd_z.ptr, null };
+        _ = std.c.execve("/bin/sh", @ptrCast(&argv), @ptrCast(std.c.environ));
+        std.c._exit(127);
+    }
+    _ = c.close(write_fd);
+    if (pid < 0) {
+        _ = c.close(read_fd);
+        return error.ForkFailed;
+    }
+    setNonblock(read_fd);
+
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(alloc);
+    var buf: [1024]u8 = undefined;
+    var waited: u32 = 0;
+    var reaped = false;
+    while (true) {
+        const n = std.c.read(read_fd, &buf, buf.len);
+        if (n > 0) {
+            const take: usize = @min(@as(usize, @intCast(n)), max_output -| out.items.len);
+            if (take > 0) out.appendSlice(alloc, buf[0..take]) catch {};
+            continue;
+        }
+        if (n == 0) break;
+        var status: c_int = 0;
+        const wr = c.waitpid(pid, &status, c.W.NOHANG);
+        if (wr == pid) {
+            reaped = true;
+            while (true) {
+                const n2 = std.c.read(read_fd, &buf, buf.len);
+                if (n2 <= 0) break;
+                const take: usize = @min(@as(usize, @intCast(n2)), max_output -| out.items.len);
+                if (take > 0) out.appendSlice(alloc, buf[0..take]) catch {};
+            }
+            break;
+        }
+        if (waited >= timeout_ms) {
+            killPid(@intCast(pid), @intCast(@intFromEnum(std.posix.SIG.TERM)));
+            sleepMs(100);
+            killPid(@intCast(pid), @intCast(@intFromEnum(std.posix.SIG.KILL)));
+            var st2: c_int = 0;
+            _ = c.waitpid(pid, &st2, 0);
+            reaped = true;
+            while (true) {
+                const n2 = std.c.read(read_fd, &buf, buf.len);
+                if (n2 <= 0) break;
+                const take: usize = @min(@as(usize, @intCast(n2)), max_output -| out.items.len);
+                if (take > 0) out.appendSlice(alloc, buf[0..take]) catch {};
+            }
+            break;
+        }
+        sleepMs(20);
+        waited += 20;
+    }
+    _ = c.close(read_fd);
+    if (!reaped) {
+        var waited2: u32 = 0;
+        const grace_ms: u32 = 1000;
+        while (waited2 < grace_ms) : (waited2 += 20) {
+            var status: c_int = 0;
+            const wr = c.waitpid(pid, &status, c.W.NOHANG);
+            if (wr == pid) {
+                reaped = true;
+                break;
+            }
+            sleepMs(20);
+        }
+        if (!reaped) {
+            killPid(@intCast(pid), @intCast(@intFromEnum(std.posix.SIG.TERM)));
+            sleepMs(100);
+            killPid(@intCast(pid), @intCast(@intFromEnum(std.posix.SIG.KILL)));
+            var st2: c_int = 0;
+            _ = c.waitpid(pid, &st2, 0);
+        }
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+/// Run /bin/sh -c cmd with a timeout. No stdout capture. Returns exit code (or 1).
+pub fn runShellStatus(alloc: std.mem.Allocator, cmd: []const u8, timeout_ms: u32) !u8 {
+    const cmd_z = try alloc.dupeZ(u8, cmd);
+    defer alloc.free(cmd_z);
+    const pid = c.fork();
+    if (pid == 0) {
+        const argv = [_:null]?[*:0]const u8{ "/bin/sh", "-c", cmd_z.ptr, null };
+        _ = std.c.execve("/bin/sh", @ptrCast(&argv), @ptrCast(std.c.environ));
+        std.c._exit(127);
+    }
+    if (pid < 0) return error.ForkFailed;
+    var waited: u32 = 0;
+    while (waited < timeout_ms) {
+        var status: c_int = 0;
+        const wr = c.waitpid(pid, &status, c.W.NOHANG);
+        if (wr == pid) {
+            const st: u32 = @bitCast(status);
+            if (std.posix.W.IFEXITED(st)) return std.posix.W.EXITSTATUS(st);
+            return 1;
+        }
+        sleepMs(20);
+        waited += 20;
+    }
+    killPid(@intCast(pid), @intCast(@intFromEnum(std.posix.SIG.TERM)));
+    var status: c_int = 0;
+    _ = c.waitpid(pid, &status, 0);
+    const st: u32 = @bitCast(status);
+    if (std.posix.W.IFEXITED(st)) return std.posix.W.EXITSTATUS(st);
+    return 1;
+}
+
 pub fn socketPathNamed(alloc: std.mem.Allocator, socket_name: ?[]const u8, socket_path: ?[]const u8) ![]u8 {
     const p = try socketPathNamedInner(alloc, socket_name, socket_path);
     errdefer alloc.free(p);

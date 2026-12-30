@@ -48,7 +48,7 @@ Multiple clients can attach to the same session (shared view/input; sized to the
 - `attach [NAME] [-d|-r]`
 - `window new|list|kill|select|rename|monitor|remain|sync|rotate|layout|move|swap|respawn`
 - `pane split|list|kill|select|send|capture|rename|resize|zoom|swap|join|break|pipe|respawn|copy-mode|paste|wait-idle`
-- `buffer list|show|save|load|clear`, `client list`, `server start|status|info|path|kill|restart`
+- `buffer list|show|save|load|clear`, `client list`, `server start|status|info|path|kill|restart` (`restart` respawns pane processes; layout/history/visible grid is restored)
 - `service install|uninstall|status` (systemd user unit), `events` (JSON event stream)
 - `layout new|use|list`, `config set|get|list|unset|reset|which|edit|bind|unbind|source-file|path`
 - `env list|set|unset`, `set KEY VALUE`, `show [KEY...]`, `wait-for NAME [lock|unlock]`

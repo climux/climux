@@ -245,7 +245,8 @@ pub fn parseFrame(buf: []const u8) !?Parsed {
         return error.BadFrame;
     }
     if (buf.len < 4 + len) return null;
-    const tag = std.enums.fromInt(Tag, buf[4]) orelse return error.BadFrame;
+    const tag: Tag = @enumFromInt(buf[4]);
+    if (std.enums.tagName(Tag, tag) == null) return error.BadFrame;
     return .{ .tag = tag, .payload = buf[5 .. 4 + len], .consumed = 4 + len };
 }
 
@@ -786,6 +787,16 @@ test "parseFrame never trusts a mutated length field" {
             try std.testing.expect(f.payload.len + 5 == f.consumed);
         }
     }
+}
+
+test "parseFrame rejects unknown tag" {
+    var b = std.ArrayList(u8).empty;
+    defer b.deinit(std.testing.allocator);
+    try appendFrame(std.testing.allocator, &b, .snapshot, "hello");
+    var buf: [64]u8 = undefined;
+    @memcpy(buf[0..b.items.len], b.items);
+    buf[4] = 0xff;
+    try std.testing.expectError(error.BadFrame, parseFrame(buf[0..b.items.len]));
 }
 
 test "max_frame fits a multi-megabyte snapshot" {

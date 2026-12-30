@@ -676,23 +676,8 @@ fn runIfShell(ctx: *cli.Context) !u8 {
         std.debug.print("climux: if-shell nested too deep\n", .{});
         return 1;
     }
-    const res = std.process.run(a.alloc, a.init.io, .{
-        .argv = &.{ "timeout", "2", "/bin/sh", "-c", ctx.positionals[0] },
-        .stdout_limit = .limited(4096),
-        .stderr_limit = .limited(4096),
-    }) catch std.process.run(a.alloc, a.init.io, .{
-        .argv = &.{ "/bin/sh", "-c", ctx.positionals[0] },
-        .stdout_limit = .limited(4096),
-        .stderr_limit = .limited(4096),
-    }) catch return 1;
-    defer {
-        a.alloc.free(res.stdout);
-        a.alloc.free(res.stderr);
-    }
-    const ok = switch (res.term) {
-        .exited => |code| code == 0,
-        else => false,
-    };
+    const status = pty.runShellStatus(a.alloc, ctx.positionals[0], 2000) catch 1;
+    const ok = status == 0;
     const branch: []const u8 = if (ok) ctx.positionals[1] else if (ctx.positionals.len == 3) ctx.positionals[2] else return 0;
     var toks: [32][]const u8 = undefined;
     var truncated = false;
@@ -731,17 +716,12 @@ fn runShell(ctx: *cli.Context) !u8 {
         std.debug.print("climux: run-shell [-b] CMD...\n", .{});
         return 1;
     }
-    var child = if (background)
-        std.process.spawn(a.init.io, .{ .argv = &.{ "/bin/sh", "-c", cmd.items } }) catch return 1
-    else
-        std.process.spawn(a.init.io, .{ .argv = &.{ "timeout", "30", "/bin/sh", "-c", cmd.items } }) catch
-            std.process.spawn(a.init.io, .{ .argv = &.{ "/bin/sh", "-c", cmd.items } }) catch return 1;
-    if (background) return 0; // reparented to init when we exit
-    const term = child.wait(a.init.io) catch return 1;
-    return switch (term) {
-        .exited => |code| @intCast(@min(code, 255)),
-        else => 1,
-    };
+    if (background) {
+        _ = std.process.spawn(a.init.io, .{ .argv = &.{ "/bin/sh", "-c", cmd.items } }) catch return 1;
+        return 0;
+    }
+    const status = pty.runShellStatus(a.alloc, cmd.items, 30_000) catch 1;
+    return status;
 }
 
 fn runProject(ctx: *cli.Context) !u8 {
@@ -914,6 +894,7 @@ fn runServerRestart(ctx: *cli.Context) !u8 {
         return 1;
     }
     if (client.serverRunning(a.sock_path)) {
+        std.debug.print("climux: restart: respawning server (running pane processes restart; layout/history/grid restored)\n", .{});
         client.stopServer(a.alloc, a.sock_path);
         var i: usize = 0;
         while (i < 80) : (i += 1) {

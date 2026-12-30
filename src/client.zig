@@ -3649,6 +3649,7 @@ fn utf8Cols(s: []const u8) usize {
     /// Run (or re-run) every `#(...)` command in the status templates. Drawing
     /// only reads the cache, so a slow command can never block the UI mid-frame.
     fn refreshStatusCmds(self: *Client, io: std.Io) void {
+        _ = io;
         for ([_][]const u8{ self.status_left, self.status_right }) |tpl| {
             var i: usize = 0;
             while (i + 1 < tpl.len) : (i += 1) {
@@ -3664,18 +3665,9 @@ fn utf8Cols(s: []const u8) usize {
             }
         }
         for (self.status_cmds.items) |*e| {
-            const res = std.process.run(self.alloc, io, .{
-                .argv = &.{ "timeout", "2", "/bin/sh", "-c", e.cmd },
-                .stdout_limit = .limited(4096),
-                .stderr_limit = .limited(1024),
-            }) catch std.process.run(self.alloc, io, .{
-                .argv = &.{ "/bin/sh", "-c", e.cmd },
-                .stdout_limit = .limited(4096),
-                .stderr_limit = .limited(1024),
-            }) catch continue;
-            defer self.alloc.free(res.stdout);
-            defer self.alloc.free(res.stderr);
-            const copy = self.alloc.dupe(u8, statusFirstLine(res.stdout)) catch continue;
+            const raw = pty.runShellCaptured(self.alloc, e.cmd, 2000, 4096) catch continue;
+            defer self.alloc.free(raw);
+            const copy = self.alloc.dupe(u8, statusFirstLine(raw)) catch continue;
             self.alloc.free(e.out);
             e.out = copy;
         }

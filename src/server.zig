@@ -2718,6 +2718,13 @@ pub const Server = struct {
                             s.sendText(cl.fd, .result, "warning: session exists");
                         } else {
                             const cwd: ?[]const u8 = if (h.dir.len > 0) h.dir else null;
+                            if (cwd) |d| {
+                                std.Io.Dir.cwd().access(s.io, d, .{}) catch {
+                                    s.sendText(cl.fd, .err, "bad cwd");
+                                    cl.close_after = true;
+                                    return;
+                                };
+                            }
                             _ = try s.newSession(h.name, cols, rows, cwd, null);
                             s.sendText(cl.fd, .result, "created");
                         }
@@ -2734,6 +2741,13 @@ pub const Server = struct {
                             } else {
                                 cwd = h.dir;
                             }
+                        }
+                        if (cwd) |d| {
+                            std.Io.Dir.cwd().access(s.io, d, .{}) catch {
+                                s.sendText(cl.fd, .err, "bad cwd");
+                                cl.close_after = true;
+                                return;
+                            };
                         }
                         const win = s.newWindow(t.sess, std.math.cast(u16, t.sess.cols) orelse 80, std.math.cast(u16, t.sess.rows) orelse 24, cwd) catch { s.sendText(cl.fd, .err, "failed"); cl.close_after = true; return; };
                         if (wname.len > 0) {
@@ -3233,6 +3247,13 @@ pub const Server = struct {
                             const pct: u8 = if (has_pct) adir[2] else 0;
                             const cwd_off: usize = if (has_pct) 3 else 2;
                             const cwd: ?[]const u8 = if (adir.len > cwd_off and adir[cwd_off..].len > 0) adir[cwd_off..] else null;
+                            if (cwd) |d| {
+                                std.Io.Dir.cwd().access(s.io, d, .{}) catch {
+                                    s.sendText(cl.fd, .err, "bad cwd");
+                                    cl.close_after = true;
+                                    return;
+                                };
+                            }
                             s.doSplit(t.sess, act == .split_vertical, before, full, pct, cwd);
                         } else {
                             s.doAction(t.sess, act);
@@ -3694,6 +3715,12 @@ pub const Server = struct {
                             const pct: u8 = if (has_pct) payload[2] else 0;
                             const cwd_off: usize = if (has_pct) 3 else 2;
                             const cwd: ?[]const u8 = if (payload.len > cwd_off and payload[cwd_off..].len > 0) payload[cwd_off..] else null;
+                            if (cwd) |d| {
+                                std.Io.Dir.cwd().access(s.io, d, .{}) catch {
+                                    s.sendText(cl.fd, .err, "bad cwd");
+                                    return;
+                                };
+                            }
                             s.doSplit(sess, act == .split_vertical, before, full, pct, cwd);
                         } else {
                             s.doAction(sess, act);
@@ -3868,6 +3895,13 @@ pub const Server = struct {
                     }
                     const cwd = s.paneCwd(pane);
                     const cmd = s.paneComm(pane);
+                    var grid_cells = std.ArrayList(state_mod.Cell).empty;
+                    const gc = pane.grid.cols * pane.grid.rows;
+                    for (0..gc) |gi| {
+                        const cell = pane.grid.cells[gi];
+                        grid_cells.append(a, .{ .cp = cell.cp, .fg = cell.fg, .bg = cell.bg, .ul = cell.ul, .attrs = cell.attrs, .ul_style = cell.ul_style }) catch break;
+                    }
+                    const grid_cells_slice: []const state_mod.Cell = if (grid_cells.items.len == gc) grid_cells.items else &.{};
                     pane_out.append(a, .{
                         .id = pane.id,
                         .grid_cols = @intCast(pane.grid.cols),
@@ -3877,6 +3911,9 @@ pub const Server = struct {
                         .scrollback_text = paneScrollbackText(a, pane, 256 * 1024),
                         .hist_cols = if (cells.items.len == 0) 0 else hist_cols,
                         .hist_cells = if (cells.items.len == 0) &.{} else cells.items,
+                        .grid_cells = grid_cells_slice,
+                        .cursor_x = @intCast(@min(pane.grid.cx, std.math.maxInt(u16))),
+                        .cursor_y = @intCast(@min(pane.grid.cy, std.math.maxInt(u16))),
                     }) catch {};
                 }
                 var tree_buf = std.ArrayList(u8).empty;
@@ -3980,7 +4017,16 @@ pub const Server = struct {
                             restored_hist = hlen > 0;
                         }
                     }
-                    if (!restored_hist and sp.scrollback_text.len > 0) {
+                    var restored_grid = false;
+                    if (sp.grid_cells.len == pane.grid.cols * pane.grid.rows and sp.grid_cells.len > 0) {
+                        for (sp.grid_cells, 0..) |cell, i| {
+                            pane.grid.cells[i] = .{ .cp = @intCast(cell.cp), .fg = @intCast(cell.fg), .bg = @intCast(cell.bg), .ul = @intCast(cell.ul), .attrs = cell.attrs, .ul_style = cell.ul_style };
+                        }
+                        pane.grid.cx = @min(@as(usize, sp.cursor_x), if (pane.grid.cols > 0) pane.grid.cols - 1 else 0);
+                        pane.grid.cy = @min(@as(usize, sp.cursor_y), if (pane.grid.rows > 0) pane.grid.rows - 1 else 0);
+                        restored_grid = true;
+                    }
+                    if (!restored_hist and !restored_grid and sp.scrollback_text.len > 0) {
                         var resp = std.ArrayList(u8).empty;
                         defer resp.deinit(s.alloc);
                         pane.grid.feed(sp.scrollback_text, &resp) catch {};
@@ -6977,6 +7023,232 @@ test "restore clamps out-of-range active window and pane" {
     const restored = s.sessions.items[0];
     try std.testing.expectEqual(@as(usize, 0), restored.active_win);
     try std.testing.expectEqual(@as(u32, 5), restored.windows.items[0].active_pane);
+}
+
+test "restore restores visible grid cells and cursor" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const plen = try tmp.dir.realPath(std.testing.io, &pbuf);
+    const state_path = try std.fmt.allocPrint(aa, "{s}/state.bin", .{pbuf[0..plen]});
+
+    var tree_buf = std.ArrayList(u8).empty;
+    defer tree_buf.deinit(aa);
+    const tree = try layout.Node.leaf(aa, 9);
+    try layout.encode(tree, &tree_buf, aa);
+
+    var grid_cells: [20 * 5]state_mod.Cell = [_]state_mod.Cell{.{ .cp = ' ', .fg = vt.default_color, .bg = vt.default_color, .ul = vt.default_color, .attrs = 0, .ul_style = 0 }} ** (20 * 5);
+    grid_cells[0] = .{ .cp = 'H', .fg = vt.default_color, .bg = vt.default_color, .ul = vt.default_color, .attrs = 0, .ul_style = 0 };
+    grid_cells[1] = .{ .cp = 'I', .fg = vt.default_color, .bg = vt.default_color, .ul = vt.default_color, .attrs = 0, .ul_style = 0 };
+    var panes = [_]state_mod.Pane{
+        .{ .id = 9, .grid_cols = 20, .grid_rows = 5, .cwd = "", .hist_cols = 0, .hist_cells = &.{}, .grid_cells = &grid_cells, .cursor_x = 2, .cursor_y = 0 },
+    };
+    const win = state_mod.Window{ .zoomed = false, .active_pane = 9, .tree = tree_buf.items, .panes = &panes, .name = "" };
+    const wins = [_]state_mod.Window{win};
+    const sess = state_mod.Session{ .name = "vis", .cols = 20, .rows = 5, .active_win = 0, .windows = &wins };
+    const sessions = [_]state_mod.Session{sess};
+    const bytes = try state_mod.encode(aa, .{ .sessions = &sessions });
+    try state_mod.save(std.testing.io, state_path, bytes);
+
+    var s = Server{ .alloc = aa, .shell = "/bin/sh", .state_path = state_path, .io = std.testing.io };
+    s.restoreState();
+    defer while (s.panes.items.len > 0) s.discardPane(s.panes.items[0]);
+    try std.testing.expectEqual(@as(usize, 1), s.panes.items.len);
+    const p = s.panes.items[0];
+    try std.testing.expectEqual(@as(u21, 'H'), p.grid.cellAt(0, 0).cp);
+    try std.testing.expectEqual(@as(u21, 'I'), p.grid.cellAt(1, 0).cp);
+    try std.testing.expectEqual(@as(usize, 2), p.grid.cx);
+    try std.testing.expectEqual(@as(usize, 0), p.grid.cy);
+}
+
+test "restore preserves zoomed window layout" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const plen = try tmp.dir.realPath(std.testing.io, &pbuf);
+    const state_path = try std.fmt.allocPrint(aa, "{s}/state.bin", .{pbuf[0..plen]});
+
+    var tree_buf = std.ArrayList(u8).empty;
+    defer tree_buf.deinit(aa);
+    const t1 = try layout.Node.leaf(aa, 5);
+    const t2 = try layout.Node.leaf(aa, 6);
+    const tree = try aa.create(layout.Node);
+    tree.* = .{ .kind = .{ .split = .{ .vertical = true, .left = t1, .right = t2 } } };
+    try layout.encode(tree, &tree_buf, aa);
+
+    var panes = [_]state_mod.Pane{
+        .{ .id = 5, .grid_cols = 10, .grid_rows = 5, .cwd = "", .hist_cols = 0, .hist_cells = &.{} },
+        .{ .id = 6, .grid_cols = 10, .grid_rows = 5, .cwd = "", .hist_cols = 0, .hist_cells = &.{} },
+    };
+    const win = state_mod.Window{ .zoomed = true, .active_pane = 5, .tree = tree_buf.items, .panes = &panes, .name = "" };
+    const wins = [_]state_mod.Window{win};
+    const sess = state_mod.Session{ .name = "zoomed", .cols = 20, .rows = 5, .active_win = 0, .windows = &wins };
+    const sessions = [_]state_mod.Session{sess};
+    const bytes = try state_mod.encode(aa, .{ .sessions = &sessions });
+    try state_mod.save(std.testing.io, state_path, bytes);
+
+    var s = Server{ .alloc = aa, .shell = "/bin/sh", .state_path = state_path, .io = std.testing.io };
+    s.restoreState();
+    defer while (s.panes.items.len > 0) s.discardPane(s.panes.items[0]);
+    try std.testing.expectEqual(@as(usize, 1), s.sessions.items.len);
+    const restored = s.sessions.items[0];
+    const rw = restored.windows.items[0];
+    try std.testing.expect(rw.zoomed);
+    try std.testing.expectEqual(@as(u32, 5), rw.active_pane);
+    var placed = try s.placedFor(restored);
+    defer placed.deinit(aa);
+    try std.testing.expectEqual(@as(usize, 1), placed.items.len);
+    try std.testing.expectEqual(@as(u32, 5), placed.items[0].id);
+    try std.testing.expectEqual(@as(u16, 20), placed.items[0].rect.w);
+    try std.testing.expectEqual(@as(u16, 5), placed.items[0].rect.h);
+}
+
+test "runHook runs long command without truncation" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const plen = try tmp.dir.realPath(std.testing.io, &pbuf);
+    const out_path = try std.fmt.allocPrint(a, "{s}/out.txt", .{pbuf[0..plen]});
+    defer a.free(out_path);
+
+    var long_cmd = std.ArrayList(u8).empty;
+    defer long_cmd.deinit(a);
+    try long_cmd.appendSlice(a, "printf '%s' '");
+    while (long_cmd.items.len < 320) try long_cmd.append(a, 'A');
+    try long_cmd.appendSlice(a, "' > ");
+    try long_cmd.appendSlice(a, out_path);
+
+    var s = Server{ .alloc = a, .shell = "/bin/sh", .io = std.testing.io };
+    s.runHook(long_cmd.items, .{ .kind = "test" });
+
+    var i: usize = 0;
+    while (i < 100) : (i += 1) {
+        pty.sleepMs(20);
+        const bytes = std.Io.Dir.cwd().readFileAlloc(std.testing.io, out_path, a, .limited(1024)) catch continue;
+        defer a.free(bytes);
+        if (bytes.len >= 300) {
+            try std.testing.expect(bytes.len > 256);
+            return;
+        }
+    }
+    return error.TestUnexpectedResult;
+}
+
+test "restore handles pane id 0 and avoids collision" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const plen = try tmp.dir.realPath(std.testing.io, &pbuf);
+    const state_path = try std.fmt.allocPrint(aa, "{s}/state.bin", .{pbuf[0..plen]});
+
+    var tree_buf = std.ArrayList(u8).empty;
+    defer tree_buf.deinit(aa);
+    const tree = try layout.Node.leaf(aa, 0);
+    try layout.encode(tree, &tree_buf, aa);
+
+    var panes = [_]state_mod.Pane{
+        .{ .id = 0, .grid_cols = 20, .grid_rows = 5, .cwd = "", .hist_cols = 0, .hist_cells = &.{} },
+    };
+    const win = state_mod.Window{ .zoomed = false, .active_pane = 0, .tree = tree_buf.items, .panes = &panes, .name = "" };
+    const wins = [_]state_mod.Window{win};
+    const sess = state_mod.Session{ .name = "zero", .cols = 20, .rows = 5, .active_win = 0, .windows = &wins };
+    const sessions = [_]state_mod.Session{sess};
+    const bytes = try state_mod.encode(aa, .{ .sessions = &sessions });
+    try state_mod.save(std.testing.io, state_path, bytes);
+
+    var s = Server{ .alloc = aa, .shell = "/bin/sh", .state_path = state_path, .io = std.testing.io };
+    s.restoreState();
+    defer while (s.panes.items.len > 0) s.discardPane(s.panes.items[0]);
+    try std.testing.expectEqual(@as(usize, 1), s.panes.items.len);
+    try std.testing.expectEqual(@as(u32, 0), s.panes.items[0].id);
+    try std.testing.expect(s.next_pane >= 1);
+}
+
+test "restore falls back when layout references missing panes" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const plen = try tmp.dir.realPath(std.testing.io, &pbuf);
+    const state_path = try std.fmt.allocPrint(aa, "{s}/state.bin", .{pbuf[0..plen]});
+
+    var tree_buf = std.ArrayList(u8).empty;
+    defer tree_buf.deinit(aa);
+    const t1 = try layout.Node.leaf(aa, 1);
+    const t2 = try layout.Node.leaf(aa, 99);
+    const tree = try aa.create(layout.Node);
+    tree.* = .{ .kind = .{ .split = .{ .vertical = true, .left = t1, .right = t2 } } };
+    try layout.encode(tree, &tree_buf, aa);
+
+    var panes = [_]state_mod.Pane{
+        .{ .id = 1, .grid_cols = 20, .grid_rows = 5, .cwd = "", .hist_cols = 0, .hist_cells = &.{} },
+    };
+    const win = state_mod.Window{ .zoomed = false, .active_pane = 99, .tree = tree_buf.items, .panes = &panes, .name = "" };
+    const wins = [_]state_mod.Window{win};
+    const sess = state_mod.Session{ .name = "hole", .cols = 20, .rows = 5, .active_win = 0, .windows = &wins };
+    const sessions = [_]state_mod.Session{sess};
+    const bytes = try state_mod.encode(aa, .{ .sessions = &sessions });
+    try state_mod.save(std.testing.io, state_path, bytes);
+
+    var s = Server{ .alloc = aa, .shell = "/bin/sh", .state_path = state_path, .io = std.testing.io };
+    s.restoreState();
+    defer while (s.panes.items.len > 0) s.discardPane(s.panes.items[0]);
+    try std.testing.expectEqual(@as(usize, 1), s.sessions.items.len);
+    const rw = s.sessions.items[0].windows.items[0];
+    var ids = std.ArrayList(u32).empty;
+    defer ids.deinit(aa);
+    try layout.collectIds(rw.tree, &ids, aa);
+    try std.testing.expectEqual(@as(usize, 1), ids.items.len);
+    try std.testing.expectEqual(@as(u32, 1), ids.items[0]);
+    try std.testing.expectEqual(@as(u32, 1), rw.active_pane);
+}
+
+test "integration: server start and restart cycle works on custom socket path" {
+    const alloc = std.testing.allocator;
+    var path_buf: [128]u8 = undefined;
+    const path = std.fmt.bufPrint(&path_buf, "/tmp/climux-it-custom-{d}.sock", .{pty.myPid()}) catch unreachable;
+    var pid = try spawnTestServer(path);
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(alloc);
+
+    const fd = try connectRetry(path);
+    defer pty.closeFd(fd);
+    try sendHello(alloc, fd, "s", 80, 24);
+    const snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    freeSnapshot(alloc, snap);
+
+    killServerChild(pid);
+    pty.sleepMs(100);
+    pid = try spawnTestServer(path);
+    defer killServerChild(pid);
+
+    const fd2 = try connectRetry(path);
+    defer pty.closeFd(fd2);
+    var buf2 = std.ArrayList(u8).empty;
+    defer buf2.deinit(alloc);
+    try sendHello(alloc, fd2, "s2", 80, 24);
+    const snap2 = (try waitSnapshot(alloc, fd2, &buf2, 1)) orelse return error.SnapshotTimeout;
+    freeSnapshot(alloc, snap2);
 }
 
 test "expandDisplay honors base_index for window_index" {

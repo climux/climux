@@ -4,7 +4,7 @@ const std = @import("std");
 const vt = @import("vt.zig");
 
 pub const magic = "CLS1";
-pub const version: u8 = 6;
+pub const version: u8 = 7;
 pub const min_version: u8 = 5;
 
 const max_name: usize = 64;
@@ -30,6 +30,9 @@ pub const Pane = struct {
     scrollback_text: []const u8 = "",
     hist_cols: u16,
     hist_cells: []const Cell, // hist_len * hist_cols
+    grid_cells: []const Cell = &.{}, // grid_rows * grid_cols visible screen
+    cursor_x: u16 = 0,
+    cursor_y: u16 = 0,
 };
 
 pub const Window = struct {
@@ -152,6 +155,8 @@ pub fn encode(alloc: std.mem.Allocator, snap: Snapshot) ![]u8 {
                 const hist_len = if (p.hist_cols == 0) 0 else p.hist_cells.len / p.hist_cols;
                 if (hist_len > vt.history_max) return error.TooLarge;
                 if (hist_len > std.math.maxInt(u16)) return error.TooLarge;
+                const grid_count = @as(usize, p.grid_cols) * @as(usize, p.grid_rows);
+                if (p.grid_cells.len != 0 and p.grid_cells.len != grid_count) return error.BadLayout;
                 try putU32(&out, alloc, p.id);
                 try putU16(&out, alloc, p.grid_cols);
                 try putU16(&out, alloc, p.grid_rows);
@@ -170,6 +175,20 @@ pub fn encode(alloc: std.mem.Allocator, snap: Snapshot) ![]u8 {
                     try putU32(&out, alloc, cell.ul);
                     try putU8(&out, alloc, cell.attrs);
                     try putU8(&out, alloc, cell.ul_style);
+                }
+                try putU16(&out, alloc, p.cursor_x);
+                try putU16(&out, alloc, p.cursor_y);
+                const has_grid: u8 = if (p.grid_cells.len == grid_count) 1 else 0;
+                try putU8(&out, alloc, has_grid);
+                if (has_grid == 1) {
+                    for (p.grid_cells) |cell| {
+                        try putU32(&out, alloc, cell.cp);
+                        try putU32(&out, alloc, cell.fg);
+                        try putU32(&out, alloc, cell.bg);
+                        try putU32(&out, alloc, cell.ul);
+                        try putU8(&out, alloc, cell.attrs);
+                        try putU8(&out, alloc, cell.ul_style);
+                    }
                 }
             }
         }
@@ -356,7 +375,73 @@ pub fn decode(alloc: std.mem.Allocator, bytes: []const u8) ?Snapshot {
                     if (scrollback_text.len > 0) alloc.free(scrollback_text);
                     return null;
                 }
-                pane_slot.* = .{ .id = id, .grid_cols = grid_cols, .grid_rows = grid_rows, .cwd = cwd, .command = command, .scrollback_text = scrollback_text, .hist_cols = hist_cols, .hist_cells = cells };
+
+                var grid_cells: []Cell = &[_]Cell{};
+                var cursor_x: u16 = 0;
+                var cursor_y: u16 = 0;
+                if (ver >= 7) {
+                    cursor_x = r.u16v() orelse {
+                        if (cells.len > 0) alloc.free(cells);
+                        alloc.free(cwd);
+                        if (command.len > 0) alloc.free(command);
+                        if (scrollback_text.len > 0) alloc.free(scrollback_text);
+                        return null;
+                    };
+                    cursor_y = r.u16v() orelse {
+                        if (cells.len > 0) alloc.free(cells);
+                        alloc.free(cwd);
+                        if (command.len > 0) alloc.free(command);
+                        if (scrollback_text.len > 0) alloc.free(scrollback_text);
+                        return null;
+                    };
+                    const has_grid = r.u8v() orelse {
+                        if (cells.len > 0) alloc.free(cells);
+                        alloc.free(cwd);
+                        if (command.len > 0) alloc.free(command);
+                        if (scrollback_text.len > 0) alloc.free(scrollback_text);
+                        return null;
+                    };
+                    if (has_grid > 1) {
+                        if (cells.len > 0) alloc.free(cells);
+                        alloc.free(cwd);
+                        if (command.len > 0) alloc.free(command);
+                        if (scrollback_text.len > 0) alloc.free(scrollback_text);
+                        return null;
+                    }
+                    if (has_grid == 1) {
+                        const gc = @as(usize, grid_cols) * @as(usize, grid_rows);
+                        grid_cells = alloc.alloc(Cell, gc) catch {
+                            if (cells.len > 0) alloc.free(cells);
+                            alloc.free(cwd);
+                            if (command.len > 0) alloc.free(command);
+                            if (scrollback_text.len > 0) alloc.free(scrollback_text);
+                            return null;
+                        };
+                        var ok2 = true;
+                        for (0..gc) |ci| {
+                            const cp = r.u32v() orelse { ok2 = false; break; };
+                            if (cp > 0x10FFFF) { ok2 = false; break; }
+                            const fg = r.u32v() orelse { ok2 = false; break; };
+                            const bg = r.u32v() orelse { ok2 = false; break; };
+                            const ul = r.u32v() orelse { ok2 = false; break; };
+                            const attrs = r.u8v() orelse { ok2 = false; break; };
+                            const ul_style = r.u8v() orelse { ok2 = false; break; };
+                            grid_cells[ci] = .{ .cp = cp, .fg = fg, .bg = bg, .ul = ul, .attrs = attrs, .ul_style = ul_style };
+                        }
+                        if (!ok2) {
+                            if (grid_cells.len > 0) alloc.free(grid_cells);
+                            if (cells.len > 0) alloc.free(cells);
+                            alloc.free(cwd);
+                            if (command.len > 0) alloc.free(command);
+                            if (scrollback_text.len > 0) alloc.free(scrollback_text);
+                            return null;
+                        }
+                    }
+                    if (cursor_x >= grid_cols) cursor_x = grid_cols - 1;
+                    if (cursor_y >= grid_rows) cursor_y = grid_rows - 1;
+                }
+
+                pane_slot.* = .{ .id = id, .grid_cols = grid_cols, .grid_rows = grid_rows, .cwd = cwd, .command = command, .scrollback_text = scrollback_text, .hist_cols = hist_cols, .hist_cells = cells, .grid_cells = grid_cells, .cursor_x = cursor_x, .cursor_y = cursor_y };
             }
         }
     }
@@ -370,6 +455,7 @@ fn freePane(alloc: std.mem.Allocator, p: Pane) void {
     if (p.command.len > 0) alloc.free(p.command);
     if (p.scrollback_text.len > 0) alloc.free(p.scrollback_text);
     if (p.hist_cells.len > 0) alloc.free(p.hist_cells);
+    if (p.grid_cells.len > 0) alloc.free(p.grid_cells);
 }
 fn freeWindow(alloc: std.mem.Allocator, win: Window) void {
     for (win.panes) |p| freePane(alloc, p);
