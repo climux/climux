@@ -4938,6 +4938,52 @@ fn filterPaste(cl: *Client, alloc: std.mem.Allocator, fd: i32, chunk: []const u8
     }
 }
 
+pub const SshTarget = struct {
+    user: ?[]const u8 = null,
+    host: []const u8 = "",
+    port: ?u16 = null,
+};
+
+pub fn parseSshTarget(s: []const u8) ?SshTarget {
+    if (!std.mem.startsWith(u8, s, "ssh://")) return null;
+    const rest = s["ssh://".len..];
+    if (rest.len == 0) return null;
+    var user: ?[]const u8 = null;
+    var hostport = rest;
+    if (std.mem.indexOfScalar(u8, rest, '@')) |at| {
+        user = rest[0..at];
+        hostport = rest[at + 1 ..];
+        if (user.?.len == 0) return null;
+    }
+    if (hostport.len == 0) return null;
+    var host = hostport;
+    var port: ?u16 = null;
+    if (std.mem.lastIndexOfScalar(u8, hostport, ':')) |colon| {
+        if (std.mem.indexOfScalar(u8, hostport, ']') == null) {
+            const ps = hostport[colon + 1 ..];
+            if (ps.len > 0) {
+                port = std.fmt.parseInt(u16, ps, 10) catch return null;
+                host = hostport[0..colon];
+            }
+        }
+    }
+    if (host.len == 0) return null;
+    return .{ .user = user, .host = host, .port = port };
+}
+
+test "parseSshTarget parses ssh:// targets" {
+    const t = parseSshTarget("ssh://alice@example.com:2222").?;
+    try std.testing.expectEqualStrings("alice", t.user.?);
+    try std.testing.expectEqualStrings("example.com", t.host);
+    try std.testing.expectEqual(@as(u16, 2222), t.port.?);
+    const t2 = parseSshTarget("ssh://myhost").?;
+    try std.testing.expect(t2.user == null);
+    try std.testing.expectEqualStrings("myhost", t2.host);
+    try std.testing.expect(t2.port == null);
+    try std.testing.expect(parseSshTarget("not-ssh://x") == null);
+    try std.testing.expect(parseSshTarget("ssh://") == null);
+}
+
 pub fn runAttach(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, name: []const u8, cfg: config.Config, env: *const std.process.Environ.Map, detach_others: bool, readonly: bool, switch_to: *?[]u8) !u8 {
     return runAttachWithDir(io, alloc, sock_path, name, "", cfg, env, detach_others, readonly, switch_to);
 }

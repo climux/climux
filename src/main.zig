@@ -759,6 +759,23 @@ fn runAttach(ctx: *cli.Context) !u8 {
         return 1;
     }
     const n = if (ctx.positionals.len == 1) ctx.positionals[0] else "default";
+    if (client.parseSshTarget(n)) |t| {
+        const host = t.host;
+        const user = t.user orelse "";
+        if (t.port) |p| {
+            if (user.len > 0)
+                std.debug.print("climux: remote attach: ssh -p {d} {s}@{s} -t climux attach default\n", .{ p, user, host })
+            else
+                std.debug.print("climux: remote attach: ssh -p {d} {s} -t climux attach default\n", .{ p, host });
+        } else {
+            if (user.len > 0)
+                std.debug.print("climux: remote attach: ssh {s}@{s} -t climux attach default\n", .{ user, host })
+            else
+                std.debug.print("climux: remote attach: ssh {s} -t climux attach default\n", .{host});
+        }
+        std.debug.print("climux: built-in ssh transport is not enabled in this build; use the command above\n", .{});
+        return 2;
+    }
     if (!validName(n)) {
         std.debug.print("climux: bad session name\n", .{});
         return 1;
