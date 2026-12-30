@@ -548,6 +548,11 @@ pub fn closeFd(fd: i32) void {
     if (fd < 0) return;
     _ = c.close(fd);
 }
+extern "c" fn _NSGetExecutablePath(buf: [*]u8, bufsize: *u32) c_int;
+extern "c" fn sysctl(name: [*]const c_int, namelen: c_uint, oldp: ?*anyopaque, oldlenp: ?*usize, newp: ?*const anyopaque, newlen: usize) c_int;
+extern "c" fn proc_name(pid: c_int, buffer: *anyopaque, buffersize: u32) c_int;
+extern "c" fn proc_pidinfo(pid: c_int, flavor: c_int, arg: u64, buffer: *anyopaque, buffersize: c_int) c_int;
+
 pub fn selfExePath(buf: []u8) ?[]u8 {
     switch (builtin.os.tag) {
         .linux => {
@@ -555,7 +560,27 @@ pub fn selfExePath(buf: []u8) ?[]u8 {
             if (n <= 0 or n >= buf.len) return null;
             return buf[0..@intCast(n)];
         },
-        // shortcut: BSD needs sysctl(KERN_PROC_PATHNAME); add when a BSD host exists
+        .macos => {
+            var size: u32 = @intCast(buf.len);
+            if (_NSGetExecutablePath(buf.ptr, &size) != 0) return null;
+            const n: usize = @intCast(size);
+            if (n == 0 or n > buf.len) return null;
+            var z: [4096]u8 = undefined;
+            if (n >= z.len) return buf[0..n];
+            @memcpy(z[0..n], buf[0..n]);
+            z[n] = 0;
+            const rn = c.realpath(@ptrCast(&z), buf.ptr);
+            if (rn != null) return std.mem.sliceTo(buf[0..buf.len], 0);
+            return buf[0..n];
+        },
+        .freebsd => {
+            var mib = [_]c_int{ 1, 14, 12, -1 }; // CTL_KERN, KERN_PROC, KERN_PROC_PATHNAME
+            var len: usize = buf.len;
+            if (sysctl(&mib, mib.len, buf.ptr, &len, null, 0) != 0 or len == 0) return null;
+            const n: usize = if (len > 0 and buf[len - 1] == 0) len - 1 else len;
+            if (n > buf.len) return null;
+            return buf[0..n];
+        },
         else => return null,
     }
 }
@@ -574,7 +599,34 @@ pub fn readCwd(alloc: std.mem.Allocator, pid: i32) ?[]u8 {
             if (n <= 0) return null;
             return alloc.dupe(u8, out[0..@intCast(n)]) catch null;
         },
-        // shortcut: no BSD cwd reader; restored panes start in the server cwd
+        .macos => {
+            var raw: [4096]u8 = [_]u8{0} ** 4096;
+            const PROC_PIDVNODEPATHINFO: c_int = 9;
+            const rc = proc_pidinfo(@intCast(pid), PROC_PIDVNODEPATHINFO, 0, @ptrCast(&raw), @intCast(raw.len));
+            if (rc <= 0) return null;
+            const limit: usize = @min(@as(usize, @intCast(rc)), raw.len);
+            var i: usize = 0;
+            while (i + 2 < limit) : (i += 1) {
+                if (raw[i] == '/' and (i == 0 or raw[i - 1] == 0)) {
+                    const p = std.mem.sliceTo(raw[i..limit], 0);
+                    if (p.len > 1) return alloc.dupe(u8, p) catch null;
+                }
+            }
+            return null;
+        },
+        .freebsd => {
+            // Best effort: procfs may be mounted; otherwise fall back to null.
+            var link_buf: [64]u8 = undefined;
+            const link = std.fmt.bufPrint(&link_buf, "/proc/{d}/cwd", .{pid}) catch return null;
+            var z: [64]u8 = undefined;
+            if (link.len >= z.len) return null;
+            @memcpy(z[0..link.len], link);
+            z[link.len] = 0;
+            var out: [4096]u8 = undefined;
+            const n = c.readlink(@ptrCast(&z), &out, out.len);
+            if (n <= 0) return null;
+            return alloc.dupe(u8, out[0..@intCast(n)]) catch null;
+        },
         else => return null,
     }
 }
@@ -596,7 +648,32 @@ pub fn readComm(pid: i32, buf: []u8) []const u8 {
             while (s.len > 0 and (s[s.len - 1] == '\n' or s[s.len - 1] == 0)) s = s[0 .. s.len - 1];
             return s;
         },
-        // shortcut: non-Linux comm name not read
+        .macos => {
+            var tmp: [256]u8 = undefined;
+            const n = proc_name(@intCast(pid), @ptrCast(&tmp), @intCast(tmp.len));
+            if (n <= 0) return "";
+            const len: usize = @intCast(@min(@as(c_int, @intCast(buf.len)), n));
+            if (len == 0) return "";
+            @memcpy(buf[0..len], tmp[0..len]);
+            return buf[0..len];
+        },
+        .freebsd => {
+            // kern.proc.pid.<pid> returns struct kinfo_proc; ki_comm is at a
+            // stable offset on modern FreeBSD but layout varies. Use sysctl
+            // kern.proc.name.<pid> style not available; fall back to procfs.
+            var path_buf: [64]u8 = undefined;
+            const path = std.fmt.bufPrint(&path_buf, "/proc/{d}/comm", .{pid}) catch return "";
+            var z: [64]u8 = undefined;
+            if (path.len >= z.len) return "";
+            @memcpy(z[0..path.len], path);
+            z[path.len] = 0;
+            const fd = std.posix.openatZ(std.posix.AT.FDCWD, @ptrCast(z[0..path.len :0]), .{ .ACCMODE = .RDONLY }, 0) catch return "";
+            defer closeFd(fd);
+            const n = std.posix.read(fd, buf) catch return "";
+            var s: []const u8 = buf[0..n];
+            while (s.len > 0 and (s[s.len - 1] == '\n' or s[s.len - 1] == 0)) s = s[0 .. s.len - 1];
+            return s;
+        },
         else => return "",
     }
 }
@@ -604,6 +681,14 @@ pub fn myPid() i32 { return getpid(); }
 pub fn sleepMs(ms: i32) void {
     var fds = [_]std.posix.pollfd{.{ .fd = -1, .events = 0, .revents = 0 }};
     _ = std.posix.poll(&fds, ms) catch {};
+}
+
+test "selfExePath returns current executable on supported platforms" {
+    if (builtin.os.tag != .linux and builtin.os.tag != .macos and builtin.os.tag != .freebsd) return;
+    var buf: [4096]u8 = undefined;
+    const p = selfExePath(&buf) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(p.len > 0);
+    try std.testing.expect(std.fs.path.isAbsolute(p));
 }
 
 test "phase0 probe: poll listener+pty master, marker, winsize round-trip" {

@@ -11,7 +11,11 @@ permissions:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v6
       - uses: mlugg/setup-zig@v2
@@ -19,3 +23,5 @@ jobs:
           version: 0.16.0
       - name: Build
         run: zig build
+      - name: Test
+        run: zig build test --summary all

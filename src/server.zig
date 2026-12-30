@@ -4759,16 +4759,21 @@ fn waitChildExit(pid: i32, tries: usize) bool {
 /// Children of `pid` still listed in /proc (live or zombie). A killed pane
 /// shell that was waitpid-reaped disappears from the list; a zombie stays.
 fn childCount(pid: i32) ?usize {
-    var path_buf: [64]u8 = undefined;
-    const p = std.fmt.bufPrint(&path_buf, "/proc/{d}/task/{d}/children", .{ pid, pid }) catch return null;
-    const fd = std.posix.openat(std.posix.AT.FDCWD, p, .{}, 0) catch return null;
-    defer _ = c.close(fd);
-    var data: [4096]u8 = undefined;
-    const n = std.posix.read(fd, &data) catch return null;
-    var count: usize = 0;
-    var it = std.mem.tokenizeAny(u8, data[0..n], " \n");
-    while (it.next()) |_| count += 1;
-    return count;
+    switch (@import("builtin").os.tag) {
+        .linux => {
+            var path_buf: [64]u8 = undefined;
+            const p = std.fmt.bufPrint(&path_buf, "/proc/{d}/task/{d}/children", .{ pid, pid }) catch return null;
+            const fd = std.posix.openat(std.posix.AT.FDCWD, p, .{}, 0) catch return null;
+            defer _ = c.close(fd);
+            var data: [4096]u8 = undefined;
+            const n = std.posix.read(fd, &data) catch return null;
+            var count: usize = 0;
+            var it = std.mem.tokenizeAny(u8, data[0..n], " \n");
+            while (it.next()) |_| count += 1;
+            return count;
+        },
+        else => return null,
+    }
 }
 
 fn waitChildCount(pid: i32, want: usize) bool {
