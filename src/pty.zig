@@ -585,10 +585,7 @@ pub fn closeFd(fd: i32) void {
     if (fd < 0) return;
     _ = c.close(fd);
 }
-extern "c" fn _NSGetExecutablePath(buf: [*]u8, bufsize: *u32) c_int;
 extern "c" fn sysctl(name: [*]const c_int, namelen: c_uint, oldp: ?*anyopaque, oldlenp: ?*usize, newp: ?*const anyopaque, newlen: usize) c_int;
-extern "c" fn proc_name(pid: c_int, buffer: *anyopaque, buffersize: u32) c_int;
-extern "c" fn proc_pidinfo(pid: c_int, flavor: c_int, arg: u64, buffer: *anyopaque, buffersize: c_int) c_int;
 
 pub fn selfExePath(buf: []u8) ?[]u8 {
     switch (builtin.os.tag) {
@@ -596,19 +593,6 @@ pub fn selfExePath(buf: []u8) ?[]u8 {
             const n = c.readlink("/proc/self/exe", buf.ptr, buf.len);
             if (n <= 0 or n >= buf.len) return null;
             return buf[0..@intCast(n)];
-        },
-        .macos => {
-            var size: u32 = @intCast(buf.len);
-            if (_NSGetExecutablePath(buf.ptr, &size) != 0) return null;
-            const n: usize = @intCast(size);
-            if (n == 0 or n > buf.len) return null;
-            var z: [4096]u8 = undefined;
-            if (n >= z.len) return buf[0..n];
-            @memcpy(z[0..n], buf[0..n]);
-            z[n] = 0;
-            const rn = c.realpath(@ptrCast(&z), buf.ptr);
-            if (rn != null) return std.mem.sliceTo(buf[0..buf.len], 0);
-            return buf[0..n];
         },
         .freebsd => {
             var mib = [_]c_int{ 1, 14, 12, -1 }; // CTL_KERN, KERN_PROC, KERN_PROC_PATHNAME
@@ -635,21 +619,6 @@ pub fn readCwd(alloc: std.mem.Allocator, pid: i32) ?[]u8 {
             const n = c.readlink(@ptrCast(&z), &out, out.len);
             if (n <= 0) return null;
             return alloc.dupe(u8, out[0..@intCast(n)]) catch null;
-        },
-        .macos => {
-            var raw: [4096]u8 = [_]u8{0} ** 4096;
-            const PROC_PIDVNODEPATHINFO: c_int = 9;
-            const rc = proc_pidinfo(@intCast(pid), PROC_PIDVNODEPATHINFO, 0, @ptrCast(&raw), @intCast(raw.len));
-            if (rc <= 0) return null;
-            const limit: usize = @min(@as(usize, @intCast(rc)), raw.len);
-            var i: usize = 0;
-            while (i + 2 < limit) : (i += 1) {
-                if (raw[i] == '/' and (i == 0 or raw[i - 1] == 0)) {
-                    const p = std.mem.sliceTo(raw[i..limit], 0);
-                    if (p.len > 1) return alloc.dupe(u8, p) catch null;
-                }
-            }
-            return null;
         },
         .freebsd => {
             // Best effort: procfs may be mounted; otherwise fall back to null.
@@ -684,15 +653,6 @@ pub fn readComm(pid: i32, buf: []u8) []const u8 {
             var s: []const u8 = buf[0..n];
             while (s.len > 0 and (s[s.len - 1] == '\n' or s[s.len - 1] == 0)) s = s[0 .. s.len - 1];
             return s;
-        },
-        .macos => {
-            var tmp: [256]u8 = undefined;
-            const n = proc_name(@intCast(pid), @ptrCast(&tmp), @intCast(tmp.len));
-            if (n <= 0) return "";
-            const len: usize = @intCast(@min(@as(c_int, @intCast(buf.len)), n));
-            if (len == 0) return "";
-            @memcpy(buf[0..len], tmp[0..len]);
-            return buf[0..len];
         },
         .freebsd => {
             // kern.proc.pid.<pid> returns struct kinfo_proc; ki_comm is at a
@@ -733,7 +693,7 @@ test "resolveShellPath resolves PATH and preserves absolute paths" {
 }
 
 test "selfExePath returns current executable on supported platforms" {
-    if (builtin.os.tag != .linux and builtin.os.tag != .macos and builtin.os.tag != .freebsd) return;
+    if (builtin.os.tag != .linux and builtin.os.tag != .freebsd) return;
     var buf: [4096]u8 = undefined;
     const p = selfExePath(&buf) orelse return error.TestUnexpectedResult;
     try std.testing.expect(p.len > 0);
