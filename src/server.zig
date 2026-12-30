@@ -35,13 +35,20 @@ var sig_pipe_w: std.posix.fd_t = -1;
 var sig_exit: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
 var sig_reload: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
 fn onSignal(sig: std.posix.SIG) callconv(.c) void {
-    if (sig == std.posix.SIG.TERM or sig == std.posix.SIG.INT) sig_exit.store(true, .release);
+    if (sig == std.posix.SIG.TERM or sig == std.posix.SIG.INT or sig == std.posix.SIG.HUP) sig_exit.store(true, .release);
     if (sig == std.posix.SIG.USR1) sig_reload.store(true, .release);
     if (sig_pipe_w >= 0) {
         const b = [_]u8{1};
         _ = c.write(sig_pipe_w, &b, 1);
     }
 }
+
+pub const PaneState = enum(u8) {
+    alive, // PTY + process running
+    disconnected, // PTY master disconnected/closed; process disposition pending
+    zombie, // process exited and reaped; final disposition pending
+    dead, // remain-on-exit: process exited, PTY closed, pane kept for respawn
+};
 
 const Pane = struct {
     id: u32,
@@ -51,6 +58,7 @@ const Pane = struct {
     session: *Session,
     window: *Window,
     rect: layout.Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 }, // last laid-out screen box
+    state: PaneState = .alive,
     dead: bool = false,
     border_style: u8 = 0, // 0 = inherit session
     pipe_fd: std.posix.fd_t = -1,
@@ -935,6 +943,7 @@ pub const Server = struct {
         pane.pid = sp.pid;
         pane.fd = sp.fd;
         pane.dead = false;
+        pane.state = .alive;
         pane.window.last_output = time(null);
         if (pane.cwd_cache.len > 0) s.alloc.free(pane.cwd_cache);
         if (pane.comm_cache.len > 0) s.alloc.free(pane.comm_cache);
@@ -1302,6 +1311,8 @@ pub const Server = struct {
             if (!attachedTo(cl, sess)) continue;
             s.sendText(cl.fd, .exit, "session closed");
             cl.attached = false;
+            if (cl.session_name) |sn| { s.alloc.free(sn); cl.session_name = null; }
+            cl.close_after = true;
         }
         for (sess.windows.items) |w| {
             s.freeWindowState(w);
@@ -1360,6 +1371,7 @@ pub const Server = struct {
             s.sendText(cl.fd, .exit, "session killed");
             cl.attached = false;
             if (cl.session_name) |sn| { s.alloc.free(sn); cl.session_name = null; }
+            cl.close_after = true;
         }
         s.alloc.free(sess.name);
         s.alloc.destroy(sess);
@@ -2497,8 +2509,7 @@ pub const Server = struct {
                         if (c2.session_name) |sn| {
                             if (std.mem.eql(u8, sn, sess.name)) {
                                 s.sendText(c2.fd, .exit, "detached");
-                                c2.attached = false;
-                                c2.close_after = true;
+                                c2.close_after = true; // dropClient handles detach cleanup
                             }
                         }
                     }
@@ -3384,7 +3395,8 @@ pub const Server = struct {
             return;
         }
         if (cl.readonly) switch (tag) {
-            .input, .action, .mouse, .search => return,
+            .action => { s.sendText(cl.fd, .err, "read-only"); return; },
+            .input, .mouse, .search => return,
             else => {},
         };
         switch (tag) {
@@ -3730,6 +3742,9 @@ pub const Server = struct {
                     sess.copy = null;
                     s.recomputeSize(sess);
                     s.relayout(sess) catch {};
+                    if (!s.anyAttached(sess)) {
+                        if (s.activePane(sess)) |p| s.sendFocus(p, false);
+                    }
                 }
             }
         }
@@ -4063,6 +4078,7 @@ pub const Server = struct {
             const pid = c.waitpid(-1, &status, c.W.NOHANG);
             if (pid <= 0) break;
             if (s.findPaneByPid(@intCast(pid))) |p| {
+                p.state = .zombie; // exited and reaped
                 const should_remain = switch (p.window.remain_on_exit) {
                     0 => false,
                     1 => true,
@@ -4070,9 +4086,11 @@ pub const Server = struct {
                     else => false,
                 };
                 if (should_remain and !p.dead) {
-                    pty.closeFd(p.fd);
+                    if (p.fd >= 0) pty.closeFd(p.fd);
                     p.fd = -1;
+                    if (p.pipe_fd >= 0) { pty.closeFd(p.pipe_fd); p.pipe_fd = -1; }
                     p.dead = true;
+                    p.state = .dead;
                     setDeadTitle(s.alloc, p.grid, status);
                     p.pid = -1;
                     if (p.session.copy) |cp| { if (cp.pane == p.id) p.session.copy = null; }
@@ -4084,6 +4102,7 @@ pub const Server = struct {
                     const ec = exitCodeOf(status);
                     s.emitEvent("pane-exit", p.session, p, ec);
                     s.runHook(s.hook_pane_exit, .{ .session = p.session.name, .pane_id = p.id, .exit_code = ec, .kind = "pane-exit" });
+                    p.pid = -1; // already reaped; avoid PID-reuse kill
                     s.destroyPane(p, false);
                 }
             }
@@ -4166,10 +4185,31 @@ pub const Server = struct {
         std.posix.sigaction(std.posix.SIG.WINCH, &sa, null);
         std.posix.sigaction(std.posix.SIG.TERM, &sa, null);
         std.posix.sigaction(std.posix.SIG.INT, &sa, null);
+        std.posix.sigaction(std.posix.SIG.HUP, &sa, null);
         std.posix.sigaction(std.posix.SIG.USR1, &sa, null);
 
-        pty.unlinkPath(sock_path);
-        const listener = pty.listenUnix(sock_path) catch |e| return e;
+        switch (pty.probeSocket(sock_path)) {
+            .live => {
+                std.log.err("server: socket already in use by a live server: {s}", .{sock_path});
+                return error.ServerAlreadyRunning;
+            },
+            .stale => {
+                std.log.warn("server: removing stale socket: {s}", .{sock_path});
+                pty.unlinkPath(sock_path);
+            },
+            .missing => {},
+            .denied => {
+                std.log.err("server: socket path not accessible: {s}", .{sock_path});
+                return error.SocketPermissionDenied;
+            },
+            .other => {
+                // Not a stale listener socket; bind below will report the real error.
+            },
+        }
+        const listener = pty.listenUnix(sock_path) catch |e| {
+            std.log.err("server: listen failed on socket {s}: {s}", .{ sock_path, @errorName(e) });
+            return e;
+        };
         pty.chmodSocket(sock_path);
         s.restoreState();
         s.last_state_save = time(null);
@@ -4283,13 +4323,17 @@ pub const Server = struct {
                         const p = pane orelse continue;
                         const nr = pty.readFd(fd, &readbuf) catch |e| {
                             if (e == error.WouldBlock) continue;
-                            pty.closeFd(p.fd);
-                            p.fd = -1; // reap emits pane-exit and destroys
+                            std.log.warn("server: pane {d} (session {s}) pty read error: {s}; marking disconnected", .{ p.id, p.session.name, @errorName(e) });
+                            if (p.fd >= 0) pty.closeFd(p.fd);
+                            p.fd = -1;
+                            p.state = .disconnected; // reap emits pane-exit and finalizes
                             continue;
                         };
                         if (nr == 0) {
-                            pty.closeFd(p.fd);
-                            p.fd = -1; // reap emits pane-exit and destroys
+                            std.log.info("server: pane {d} (session {s}) pty eof; marking disconnected", .{ p.id, p.session.name });
+                            if (p.fd >= 0) pty.closeFd(p.fd);
+                            p.fd = -1;
+                            p.state = .disconnected; // reap emits pane-exit and finalizes
                             continue;
                         }
                         const data = readbuf[0..nr];
@@ -4372,6 +4416,17 @@ pub const Server = struct {
                 }
                 if (s.exit) break;
             }
+            // Drop any clients marked close_after by another client's action
+            // (detach-others, session kill, etc.). The read loop above only drops
+            // the currently-handled client.
+            var ci: usize = 0;
+            while (ci < s.clients.items.len) {
+                if (s.clients.items[ci].close_after) {
+                    s.dropClient(s.clients.items[ci]);
+                } else {
+                    ci += 1;
+                }
+            }
             s.checkIdleWaiters();
             if (s.state_interval_s > 0) {
                 const now = time(null);
@@ -4384,7 +4439,7 @@ pub const Server = struct {
             if (s.sessions.items.len == 0 and s.clients.items.len == 0 and s.served) break;
             if (s.exit) break;
         }
-        // cleanup: close everything, unlink socket
+        // cleanup: close everything, unlink socket. No live orphan PTYs.
         s.saveState();
         for (s.channels.items) |*ch| {
             s.alloc.free(ch.name);
@@ -4392,10 +4447,27 @@ pub const Server = struct {
         }
         s.channels.deinit(s.alloc);
         s.idle_waiters.deinit(s.alloc);
-        for (s.panes.items) |p| { pty.closeFd(p.fd); if (p.pid > 0) pty.killPid(p.pid, 9); }
+        for (s.panes.items) |p| {
+            if (p.fd >= 0) { pty.closeFd(p.fd); p.fd = -1; }
+            if (p.pipe_fd >= 0) { pty.closeFd(p.pipe_fd); p.pipe_fd = -1; }
+            if (p.pid > 0) {
+                std.log.info("server: shutdown killing pane id={d} pid={d} session={s} state={s}", .{ p.id, p.pid, p.session.name, @tagName(p.state) });
+                pty.killPid(p.pid, 9);
+                p.pid = -1;
+                p.state = .disconnected;
+            }
+        }
+        // reap children we just killed (best-effort; process exit also reaps).
+        var reaped: usize = 0;
+        while (reaped < s.panes.items.len + 8) : (reaped += 1) {
+            var status: c_int = 0;
+            const pid = c.waitpid(-1, &status, c.W.NOHANG);
+            if (pid <= 0) break;
+        }
         for (s.clients.items) |cl| pty.closeFd(cl.fd);
         pty.closeFd(listener);
         pty.unlinkPath(sock_path);
+        std.log.info("server: shutdown complete socket={s}", .{sock_path});
     }
 };
 
@@ -4422,17 +4494,42 @@ fn readFrameTimeout(fd: i32, buf: *std.ArrayList(u8), alloc: std.mem.Allocator, 
 
 // --- shared helpers for the headless integration tests below ---
 
-fn freeSnapshot(alloc: std.mem.Allocator, snap: protocol.Snapshot) void {
+fn freeSnapshotOwnedCommon(alloc: std.mem.Allocator, snap: protocol.Snapshot) void {
     for (snap.panes) |p| {
         alloc.free(p.cells);
         if (p.saved_main) |sm| alloc.free(sm);
+        // p.links entries: owned by waitSnapshot result, borrowed in raw parse.
+        if (p.links.len > 0) alloc.free(p.links);
+        if (p.images.len > 0) alloc.free(p.images);
+        for (p.image_data) |imd| alloc.free(imd.data);
+        if (p.image_data.len > 0) alloc.free(p.image_data);
     }
     alloc.free(snap.panes);
+    if (snap.window_flags.len > 0) alloc.free(snap.window_flags);
+    // top-level links are duped by parseSnapshot (always owned).
+    for (snap.links) |lnk| alloc.free(lnk);
+    if (snap.links.len > 0) alloc.free(snap.links);
+}
+
+/// Frees a snapshot returned by waitSnapshot/waitSnapshotAcc (all strings duped/owned).
+fn freeSnapshot(alloc: std.mem.Allocator, snap: protocol.Snapshot) void {
     if (snap.name.len > 0) alloc.free(snap.name);
     if (snap.cwd.len > 0) alloc.free(snap.cwd);
     for (snap.window_names) |wn| if (wn.len > 0) alloc.free(wn);
     if (snap.window_names.len > 0) alloc.free(snap.window_names);
-    if (snap.window_flags.len > 0) alloc.free(snap.window_flags);
+    for (snap.panes) |p| {
+        if (p.title.len > 0) alloc.free(p.title);
+        for (p.links) |lnk| if (lnk.len > 0) alloc.free(lnk);
+    }
+    freeSnapshotOwnedCommon(alloc, snap);
+}
+
+/// Frees a snapshot returned directly by protocol.parseSnapshot where
+/// name/cwd/title/window name entries and per-pane link strings point into the
+/// payload buffer (caller still owns/frees the payload separately).
+fn freeSnapshotRaw(alloc: std.mem.Allocator, snap: protocol.Snapshot) void {
+    if (snap.window_names.len > 0) alloc.free(snap.window_names);
+    freeSnapshotOwnedCommon(alloc, snap);
 }
 
 fn sendTag(alloc: std.mem.Allocator, fd: i32, tag: Tag, payload: []const u8) !void {
@@ -4565,6 +4662,30 @@ fn expectChildCount(pid: i32, want: usize) !void {
     try std.testing.expect(waitChildCount(pid, want));
 }
 
+fn firstChildPid(pid: i32) ?i32 {
+    var path_buf: [64]u8 = undefined;
+    const p = std.fmt.bufPrint(&path_buf, "/proc/{d}/task/{d}/children", .{ pid, pid }) catch return null;
+    const fd = std.posix.openat(std.posix.AT.FDCWD, p, .{}, 0) catch return null;
+    defer _ = c.close(fd);
+    var data: [4096]u8 = undefined;
+    const n = std.posix.read(fd, &data) catch return null;
+    var it = std.mem.tokenizeAny(u8, data[0..n], " \n");
+    const tok = it.next() orelse return null;
+    return std.fmt.parseInt(i32, tok, 10) catch null;
+}
+
+fn pidAlive(pid: i32) bool {
+    return c.kill(pid, @enumFromInt(0)) == 0;
+}
+
+fn waitPidGone(pid: i32, tries: usize) bool {
+    for (0..tries) |_| {
+        if (!pidAlive(pid)) return true;
+        pty.sleepMs(10);
+    }
+    return !pidAlive(pid);
+}
+
 /// Read frames until one with `tag` arrives; others are drained. Caller owns payload.
 fn waitFrameTag(alloc: std.mem.Allocator, fd: i32, buf: *std.ArrayList(u8), tag: Tag, guard: usize) !?protocol.Parsed {
     for (0..guard) |_| {
@@ -4583,33 +4704,34 @@ fn waitSnapshot(alloc: std.mem.Allocator, fd: i32, buf: *std.ArrayList(u8), pane
             alloc.free(f.payload);
             continue;
         }
-        const snap = protocol.parseSnapshot(alloc, f.payload) catch {
+        var snap = protocol.parseSnapshot(alloc, f.payload) catch {
             alloc.free(f.payload);
             continue;
         };
         if (panes == null or snap.panes.len == panes.?) {
-            const name = try alloc.dupe(u8, snap.name);
-            const cwd = try alloc.dupe(u8, snap.cwd);
-            var wnames: []const []const u8 = &.{};
+            snap.name = if (snap.name.len > 0) try alloc.dupe(u8, snap.name) else &.{};
+            snap.cwd = if (snap.cwd.len > 0) try alloc.dupe(u8, snap.cwd) else &.{};
+            for (snap.panes) |*p| {
+                p.title = if (p.title.len > 0) try alloc.dupe(u8, p.title) else &.{};
+                if (p.links.len > 0) {
+                    const mlinks: [][]u8 = @constCast(p.links);
+                    for (mlinks) |*lnk| {
+                        if (lnk.len > 0) lnk.* = try alloc.dupe(u8, lnk.*);
+                    }
+                }
+            }
             if (snap.window_names.len > 0) {
                 const owned = try alloc.alloc([]const u8, snap.window_names.len);
-                for (snap.window_names, 0..) |wn, wi| owned[wi] = try alloc.dupe(u8, wn);
-                wnames = owned;
+                for (snap.window_names, 0..) |wn, wi| owned[wi] = if (wn.len > 0) try alloc.dupe(u8, wn) else &.{};
+                alloc.free(snap.window_names);
+                snap.window_names = owned;
             }
-            const wflags: []const u8 = if (snap.window_flags.len > 0) try alloc.dupe(u8, snap.window_flags) else &.{};
-            if (snap.window_names.len > 0) alloc.free(snap.window_names);
-            if (snap.window_flags.len > 0) alloc.free(snap.window_flags);
+            // window_flags/image_data.data already owned by parseSnapshot.
             alloc.free(f.payload);
-            return .{ .cols = snap.cols, .rows = snap.rows, .active_win = snap.active_win, .win_count = snap.win_count, .name = name, .panes = snap.panes, .cwd = cwd, .window_names = wnames, .window_flags = wflags };
+            return snap;
         }
-        // snap.name/cwd/window name strings point into f.payload (not allocated).
-        for (snap.panes) |p| {
-            alloc.free(p.cells);
-            if (p.saved_main) |sm| alloc.free(sm);
-        }
-        alloc.free(snap.panes);
-        if (snap.window_names.len > 0) alloc.free(snap.window_names);
-        if (snap.window_flags.len > 0) alloc.free(snap.window_flags);
+        // snap.* strings point into f.payload (not allocated); free owned arrays only.
+        freeSnapshotRaw(alloc, snap);
         alloc.free(f.payload);
     }
     return null;
@@ -4627,33 +4749,33 @@ fn waitSnapshotAcc(alloc: std.mem.Allocator, fd: i32, buf: *std.ArrayList(u8), p
             alloc.free(f.payload);
             continue;
         }
-        const snap = protocol.parseSnapshot(alloc, f.payload) catch {
+        var snap = protocol.parseSnapshot(alloc, f.payload) catch {
             alloc.free(f.payload);
             continue;
         };
         if (panes == null or snap.panes.len == panes.?) {
-            const name = try alloc.dupe(u8, snap.name);
-            const cwd = try alloc.dupe(u8, snap.cwd);
-            var wnames: []const []const u8 = &.{};
+            snap.name = if (snap.name.len > 0) try alloc.dupe(u8, snap.name) else &.{};
+            snap.cwd = if (snap.cwd.len > 0) try alloc.dupe(u8, snap.cwd) else &.{};
+            for (snap.panes) |*p| {
+                p.title = if (p.title.len > 0) try alloc.dupe(u8, p.title) else &.{};
+                if (p.links.len > 0) {
+                    const mlinks: [][]u8 = @constCast(p.links);
+                    for (mlinks) |*lnk| {
+                        if (lnk.len > 0) lnk.* = try alloc.dupe(u8, lnk.*);
+                    }
+                }
+            }
             if (snap.window_names.len > 0) {
                 const owned = try alloc.alloc([]const u8, snap.window_names.len);
-                for (snap.window_names, 0..) |wn, wi| owned[wi] = try alloc.dupe(u8, wn);
-                wnames = owned;
+                for (snap.window_names, 0..) |wn, wi| owned[wi] = if (wn.len > 0) try alloc.dupe(u8, wn) else &.{};
+                alloc.free(snap.window_names);
+                snap.window_names = owned;
             }
-            const wflags: []const u8 = if (snap.window_flags.len > 0) try alloc.dupe(u8, snap.window_flags) else &.{};
-            if (snap.window_names.len > 0) alloc.free(snap.window_names);
-            if (snap.window_flags.len > 0) alloc.free(snap.window_flags);
             alloc.free(f.payload);
-            return .{ .cols = snap.cols, .rows = snap.rows, .active_win = snap.active_win, .win_count = snap.win_count, .name = name, .panes = snap.panes, .cwd = cwd, .window_names = wnames, .window_flags = wflags };
+            return snap;
         }
-        // snap.name/cwd/window name strings point into f.payload (not allocated).
-        for (snap.panes) |p| {
-            alloc.free(p.cells);
-            if (p.saved_main) |sm| alloc.free(sm);
-        }
-        alloc.free(snap.panes);
-        if (snap.window_names.len > 0) alloc.free(snap.window_names);
-        if (snap.window_flags.len > 0) alloc.free(snap.window_flags);
+        // snap.* strings point into f.payload (not allocated); free owned arrays only.
+        freeSnapshotRaw(alloc, snap);
         alloc.free(f.payload);
     }
     return null;
@@ -6957,4 +7079,566 @@ test "integration: bad hello env is answered then closed" {
     const err = (try waitFrameTag(alloc, fd, &buf, .err, 40)) orelse return error.ErrTimeout;
     defer alloc.free(err.payload);
     try std.testing.expectError(error.Closed, readFrameTimeout(fd, &buf, alloc, 1000));
+}
+fn sendHelloFlags(alloc: std.mem.Allocator, fd: i32, name: []const u8, cols: u16, rows: u16, detach_others: bool, readonly: bool) !void {
+    const hp = try protocol.helloPayload(alloc, .{
+        .mode = .attach,
+        .cmd = .none,
+        .cols = cols,
+        .rows = rows,
+        .name = name,
+        .detach_others = detach_others,
+        .readonly = readonly,
+    });
+    defer alloc.free(hp);
+    try sendTag(alloc, fd, .hello, hp);
+}
+
+fn sendActionPayload(alloc: std.mem.Allocator, fd: i32, act: protocol.Action, payload: []const u8) !void {
+    var b = std.ArrayList(u8).empty;
+    defer b.deinit(alloc);
+    try b.append(alloc, @intFromEnum(act));
+    try b.appendSlice(alloc, payload);
+    try sendTag(alloc, fd, .action, b.items);
+}
+
+
+test "pty probeSocket classifies missing stale and live" {
+    var path_buf: [128]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "/tmp/climux-probe-{d}.sock", .{pty.myPid()});
+    pty.unlinkPath(path);
+    defer pty.unlinkPath(path);
+
+    try std.testing.expectEqual(pty.SocketState.missing, pty.probeSocket(path));
+
+    const lfd = try pty.listenUnix(path);
+    try std.testing.expectEqual(pty.SocketState.live, pty.probeSocket(path));
+    pty.closeFd(lfd);
+    // listener closed but socket file remains: stale.
+    try std.testing.expectEqual(pty.SocketState.stale, pty.probeSocket(path));
+}
+
+test "server startup replaces stale socket and keeps live socket safe" {
+    const alloc = std.testing.allocator;
+    var path_buf: [128]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "/tmp/climux-stale-{d}.sock", .{pty.myPid()});
+    pty.unlinkPath(path);
+    defer pty.unlinkPath(path);
+
+    // Create stale socket file.
+    const stale_fd = try pty.listenUnix(path);
+    pty.closeFd(stale_fd);
+    try std.testing.expectEqual(pty.SocketState.stale, pty.probeSocket(path));
+
+    const pid = try spawnTestServer(path);
+    defer killServerChild(pid);
+    const fd = try connectRetry(path);
+    defer pty.closeFd(fd);
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(alloc);
+    try sendHello(alloc, fd, "s1", 80, 24);
+    const snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    freeSnapshot(alloc, snap);
+
+    // Live socket must not be clobbered by a second server startup.
+    try std.testing.expectEqual(pty.SocketState.live, pty.probeSocket(path));
+    const pid2 = try spawnTestServer(path);
+    // Second server should fail fast because socket is live.
+    _ = waitChildExit(pid2, 80);
+    const fd2 = try connectRetry(path);
+    defer pty.closeFd(fd2);
+    try sendHello(alloc, fd2, "s1", 80, 24);
+    const snap2 = (try waitSnapshot(alloc, fd2, &buf, 1)) orelse return error.SnapshotTimeout;
+    freeSnapshot(alloc, snap2);
+}
+
+test "duplicate session attach shares same session" {
+    const alloc = std.testing.allocator;
+    var path_buf: [128]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "/tmp/climux-dup-{d}.sock", .{pty.myPid()});
+    const pid = try spawnTestServer(path);
+    defer killServerChild(pid);
+
+    const fd1 = try connectRetry(path);
+    defer pty.closeFd(fd1);
+    const fd2 = try connectRetry(path);
+    defer pty.closeFd(fd2);
+    var b1 = std.ArrayList(u8).empty;
+    defer b1.deinit(alloc);
+    var b2 = std.ArrayList(u8).empty;
+    defer b2.deinit(alloc);
+    try sendHello(alloc, fd1, "same", 100, 30);
+    const s1 = (try waitSnapshot(alloc, fd1, &b1, 1)) orelse return error.SnapshotTimeout;
+    defer freeSnapshot(alloc, s1);
+    try sendHello(alloc, fd2, "same", 100, 30);
+    const s2 = (try waitSnapshot(alloc, fd2, &b2, 1)) orelse return error.SnapshotTimeout;
+    defer freeSnapshot(alloc, s2);
+    try std.testing.expect(std.mem.eql(u8, s1.name, "same"));
+    try std.testing.expect(std.mem.eql(u8, s2.name, "same"));
+    // Same session: window/pane identity should match.
+    try std.testing.expectEqual(s1.panes.len, s2.panes.len);
+    try std.testing.expect(s1.panes.len > 0);
+    try std.testing.expectEqual(s1.panes[0].id, s2.panes[0].id);
+
+    // Rename session from fd2, fd1 should observe it.
+    try sendActionPayload(alloc, fd2, .rename_session, "renamed");
+    var saw: bool = false;
+    var seen: usize = 0;
+    while (seen < 80) : (seen += 1) {
+        const fr = (try readFrameTimeout(fd1, &b1, alloc, 1000)) orelse break;
+        defer if (fr.payload.len > 0) alloc.free(fr.payload);
+        if (fr.tag != .snapshot) continue;
+        const snap = try protocol.parseSnapshot(alloc, fr.payload);
+        defer freeSnapshotRaw(alloc, snap);
+        if (std.mem.eql(u8, snap.name, "renamed")) {
+            saw = true;
+            break;
+        }
+    }
+    try std.testing.expect(saw);
+}
+
+test "dead pane gets dead state after shell exit with remain-on-exit" {
+    const alloc = std.testing.allocator;
+    var path_buf: [128]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "/tmp/climux-dead-{d}.sock", .{pty.myPid()});
+    const pid = try spawnTestServer(path);
+    defer killServerChild(pid);
+    const fd = try connectRetry(path);
+    defer pty.closeFd(fd);
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(alloc);
+    try sendHello(alloc, fd, "dead1", 80, 24);
+    const s0 = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    freeSnapshot(alloc, s0);
+
+    // Enable remain-on-exit then exit the shell.
+    try sendAction(alloc, fd, .toggle_remain_on_exit);
+    const srem = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    freeSnapshot(alloc, srem);
+    try sendTag(alloc, fd, .input, "exit\n");
+
+    var saw_dead: bool = false;
+    var seen: usize = 0;
+    while (seen < 160) : (seen += 1) {
+        const fr = (try readFrameTimeout(fd, &buf, alloc, 1000)) orelse break;
+        defer if (fr.payload.len > 0) alloc.free(fr.payload);
+        if (fr.tag != .snapshot) continue;
+        const snap = try protocol.parseSnapshot(alloc, fr.payload);
+        defer freeSnapshotRaw(alloc, snap);
+        if (snap.panes.len > 0 and snap.panes[0].dead) {
+            saw_dead = true;
+            break;
+        }
+    }
+    try std.testing.expect(saw_dead);
+}
+
+test "missing executable shell path does not hang server" {
+    // spawnPane itself: missing executable should lead to child _exit(127), parent gets pid.
+    // We validate by spawning /nope directly via pty.spawnPane and reaping it.
+    const alloc = std.testing.allocator;
+    const master = try pty.spawnPane(alloc, "/definitely-missing-climux-shell", 80, 24, null, &.{});
+    pty.closeFd(master.fd);
+
+    var status: c_int = 0;
+    var ok = false;
+    for (0..200) |_| {
+        const r = c.waitpid(master.pid, &status, c.W.NOHANG);
+        if (r == master.pid) {
+            ok = true;
+            break;
+        }
+        if (r < 0) return error.WaitpidFailed;
+        pty.sleepMs(10);
+    }
+    try std.testing.expect(ok);
+    const exited = ((status & 0x7f) == 0);
+    try std.testing.expect(exited);
+    const code: u8 = @intCast((status >> 8) & 0xff);
+    try std.testing.expectEqual(@as(u8, 127), code);
+}
+
+test "server shutdown on SIGHUP cleans pane children" {
+    if (@import("builtin").os.tag != .linux) return;
+    const alloc = std.testing.allocator;
+    var path_buf: [128]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "/tmp/climux-hup-{d}.sock", .{pty.myPid()});
+    const pid = try spawnTestServer(path);
+    defer killServerChild(pid);
+    const fd = try connectRetry(path);
+    defer pty.closeFd(fd);
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(alloc);
+    try sendHello(alloc, fd, "hup1", 80, 24);
+    const sh = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    freeSnapshot(alloc, sh);
+    const child = firstChildPid(pid) orelse return error.NoChild;
+
+    _ = c.kill(pid, std.posix.SIG.HUP);
+    try std.testing.expect(waitChildExit(pid, 200));
+    try std.testing.expect(waitPidGone(child, 200));
+    try std.testing.expectEqual(pty.SocketState.missing, pty.probeSocket(path));
+}
+
+test "server shutdown on SIGTERM cleans pane children" {
+    if (@import("builtin").os.tag != .linux) return;
+    const alloc = std.testing.allocator;
+    var path_buf: [128]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "/tmp/climux-term-{d}.sock", .{pty.myPid()});
+    const pid = try spawnTestServer(path);
+    defer killServerChild(pid);
+    const fd = try connectRetry(path);
+    defer pty.closeFd(fd);
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(alloc);
+    try sendHello(alloc, fd, "term1", 80, 24);
+    const st = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    freeSnapshot(alloc, st);
+    const child = firstChildPid(pid) orelse return error.NoChild;
+
+    _ = c.kill(pid, std.posix.SIG.TERM);
+    try std.testing.expect(waitChildExit(pid, 200));
+    try std.testing.expect(waitPidGone(child, 200));
+    try std.testing.expectEqual(pty.SocketState.missing, pty.probeSocket(path));
+}
+
+test "server shutdown on SIGINT cleans pane children" {
+    if (@import("builtin").os.tag != .linux) return;
+    const alloc = std.testing.allocator;
+    var path_buf: [128]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "/tmp/climux-int-{d}.sock", .{pty.myPid()});
+    const pid = try spawnTestServer(path);
+    defer killServerChild(pid);
+    const fd = try connectRetry(path);
+    defer pty.closeFd(fd);
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(alloc);
+    try sendHello(alloc, fd, "int1", 80, 24);
+    const si = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    freeSnapshot(alloc, si);
+    const child = firstChildPid(pid) orelse return error.NoChild;
+
+    _ = c.kill(pid, std.posix.SIG.INT);
+    try std.testing.expect(waitChildExit(pid, 200));
+    try std.testing.expect(waitPidGone(child, 200));
+    try std.testing.expectEqual(pty.SocketState.missing, pty.probeSocket(path));
+}
+
+test "attach reattach with one and multiple clients" {
+    const alloc = std.testing.allocator;
+    var path_buf: [128]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "/tmp/climux-reattach-{d}.sock", .{pty.myPid()});
+    const pid = try spawnTestServer(path);
+    defer killServerChild(pid);
+
+    // One client attach/detach/reattach.
+    {
+        const fd = try connectRetry(path);
+        defer pty.closeFd(fd);
+        var buf = std.ArrayList(u8).empty;
+        defer buf.deinit(alloc);
+        try sendHello(alloc, fd, "sess", 100, 30);
+        const s = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+        freeSnapshot(alloc, s);
+        try sendTag(alloc, fd, .detach, "");
+        var closed = false;
+        for (0..40) |_| {
+            const fr = readFrameTimeout(fd, &buf, alloc, 500) catch |err| {
+                if (err == error.Closed) { closed = true; break; } else return err;
+            };
+            if (fr) |f| {
+                alloc.free(f.payload);
+            } else break; // timeout
+        }
+        try std.testing.expect(closed);
+    }
+    {
+        const fd = try connectRetry(path);
+        defer pty.closeFd(fd);
+        var buf = std.ArrayList(u8).empty;
+        defer buf.deinit(alloc);
+        try sendHello(alloc, fd, "sess", 100, 30);
+        const s = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+        defer freeSnapshot(alloc, s);
+        try std.testing.expect(std.mem.eql(u8, s.name, "sess"));
+    }
+
+    // Multiple simultaneous clients on same session.
+    const a = try connectRetry(path);
+    defer pty.closeFd(a);
+    const b = try connectRetry(path);
+    defer pty.closeFd(b);
+    var ba = std.ArrayList(u8).empty;
+    defer ba.deinit(alloc);
+    var bb = std.ArrayList(u8).empty;
+    defer bb.deinit(alloc);
+    try sendHello(alloc, a, "sess", 100, 30);
+    try sendHello(alloc, b, "sess", 100, 30);
+    const sa = (try waitSnapshot(alloc, a, &ba, 1)) orelse return error.SnapshotTimeout;
+    defer freeSnapshot(alloc, sa);
+    const sb = (try waitSnapshot(alloc, b, &bb, 1)) orelse return error.SnapshotTimeout;
+    defer freeSnapshot(alloc, sb);
+    try std.testing.expectEqual(sa.panes[0].id, sb.panes[0].id);
+}
+
+test "stolen attach detaches other clients and read-only blocks input" {
+    const alloc = std.testing.allocator;
+    var path_buf: [128]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "/tmp/climux-stealro-{d}.sock", .{pty.myPid()});
+    const pid = try spawnTestServer(path);
+    defer killServerChild(pid);
+
+    // Stolen attach (-d).
+    const a = try connectRetry(path);
+    defer pty.closeFd(a);
+    var ba = std.ArrayList(u8).empty;
+    defer ba.deinit(alloc);
+    try sendHello(alloc, a, "s", 80, 24);
+    const sa = (try waitSnapshot(alloc, a, &ba, 1)) orelse return error.SnapshotTimeout;
+    freeSnapshot(alloc, sa);
+
+    const b = try connectRetry(path);
+    defer pty.closeFd(b);
+    var bb = std.ArrayList(u8).empty;
+    defer bb.deinit(alloc);
+    try sendHelloFlags(alloc, b, "s", 80, 24, true, false);
+    const sb = (try waitSnapshot(alloc, b, &bb, 1)) orelse return error.SnapshotTimeout;
+    freeSnapshot(alloc, sb);
+    // a should be closed by detach-others (may receive an exit frame first).
+    var closed = false;
+    for (0..40) |_| {
+        const fr = readFrameTimeout(a, &ba, alloc, 200) catch |err| {
+            if (err == error.Closed) { closed = true; break; } else return err;
+        };
+        if (fr) |f| {
+            if (f.payload.len > 0) alloc.free(f.payload);
+            continue;
+        }
+        break;
+    }
+    // If not observed as Closed yet, a blocking read should fail/EOF.
+    if (!closed) {
+        closed = if (readFrameTimeout(a, &ba, alloc, 1000)) |fr| blk: {
+            if (fr) |f| { if (f.payload.len > 0) alloc.free(f.payload); }
+            break :blk false;
+        } else |err| err == error.Closed;
+    }
+    try std.testing.expect(closed);
+
+    // Read-only attach (-r): should receive snapshot but input should not be accepted.
+    const ro = try connectRetry(path);
+    defer pty.closeFd(ro);
+    var bro = std.ArrayList(u8).empty;
+    defer bro.deinit(alloc);
+    try sendHelloFlags(alloc, ro, "s", 80, 24, false, true);
+    const sro = (try waitSnapshot(alloc, ro, &bro, 1)) orelse return error.SnapshotTimeout;
+    defer freeSnapshot(alloc, sro);
+    // Input from readonly client should be ignored; no crash/disconnect. Send input then an action that readonly cannot do.
+    try sendTag(alloc, ro, .input, "echo NOPE\n");
+    // readonly action should return err
+    try sendAction(alloc, ro, .new_window);
+    const errfr = (try waitFrameTag(alloc, ro, &bro, .err, 80)) orelse return error.ErrTimeout;
+    alloc.free(errfr.payload);
+}
+
+test "concurrent renames do not corrupt session state" {
+    const alloc = std.testing.allocator;
+    var path_buf: [128]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "/tmp/climux-rename-{d}.sock", .{pty.myPid()});
+    const pid = try spawnTestServer(path);
+    defer killServerChild(pid);
+
+    const a = try connectRetry(path);
+    defer pty.closeFd(a);
+    const b = try connectRetry(path);
+    defer pty.closeFd(b);
+    var ba = std.ArrayList(u8).empty;
+    defer ba.deinit(alloc);
+    var bb = std.ArrayList(u8).empty;
+    defer bb.deinit(alloc);
+    try sendHello(alloc, a, "r1", 100, 30);
+    try sendHello(alloc, b, "r1", 100, 30);
+    const sa = (try waitSnapshot(alloc, a, &ba, 1)) orelse return error.SnapshotTimeout;
+    defer freeSnapshot(alloc, sa);
+    const sb = (try waitSnapshot(alloc, b, &bb, 1)) orelse return error.SnapshotTimeout;
+    freeSnapshot(alloc, sb);
+
+    // Renames from attached clients (in-session actions) and command hello.
+    var rw_payload = std.ArrayList(u8).empty;
+    defer rw_payload.deinit(alloc);
+    var widx: [2]u8 = undefined;
+    std.mem.writeInt(u16, &widx, 0, .little);
+    try rw_payload.appendSlice(alloc, &widx);
+    try rw_payload.appendSlice(alloc, "win-a");
+    try sendActionPayload(alloc, a, .rename_window, rw_payload.items);
+    // rename_pane is a one-shot command hello (targets session name, title in dir).
+    {
+        const cfd = try connectRetry(path);
+        defer pty.closeFd(cfd);
+        var cbuf = std.ArrayList(u8).empty;
+        defer cbuf.deinit(alloc);
+        const hp = try protocol.helloPayload(alloc, .{ .mode = .command, .cmd = .rename_pane, .cols = 80, .rows = 24, .name = "r1", .dir = "pane-b" });
+        defer alloc.free(hp);
+        try sendTag(alloc, cfd, .hello, hp);
+        const res = (try waitFrameTag(alloc, cfd, &cbuf, .result, 80)) orelse return error.ErrTimeout;
+        alloc.free(res.payload);
+    }
+    try sendActionPayload(alloc, b, .rename_session, "sess-z");
+
+    var saw_name = false;
+    var saw_win = false;
+    var saw_pane = false;
+    var seen: usize = 0;
+    while (seen < 240 and !(saw_name and saw_win and saw_pane)) : (seen += 1) {
+        // Drain a (non-blocking) so server sendAll() to an unread client never blocks progress.
+        while (true) {
+            const fa = readFrameTimeout(a, &ba, alloc, 0) catch break;
+            const f = fa orelse break;
+            if (f.payload.len > 0) alloc.free(f.payload);
+        }
+        const fr = readFrameTimeout(b, &bb, alloc, 100) catch |err| switch (err) {
+            error.Closed => break,
+            else => return err,
+        };
+        const f = fr orelse continue;
+        defer if (f.payload.len > 0) alloc.free(f.payload);
+        if (f.tag != .snapshot) continue;
+        const snap = try protocol.parseSnapshot(alloc, f.payload);
+        defer freeSnapshotRaw(alloc, snap);
+        if (std.mem.eql(u8, snap.name, "sess-z")) saw_name = true;
+        if (snap.window_names.len > 0 and std.mem.eql(u8, snap.window_names[0], "win-a")) saw_win = true;
+        if (snap.panes.len > 0 and std.mem.eql(u8, snap.panes[0].title, "pane-b")) saw_pane = true;
+    }
+    try std.testing.expect(saw_name);
+    try std.testing.expect(saw_win);
+    try std.testing.expect(saw_pane);
+}
+
+test "end-to-end smoke create attach detach reattach kill restart" {
+    const alloc = std.testing.allocator;
+    var path_buf: [128]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "/tmp/climux-smoke-{d}.sock", .{pty.myPid()});
+    var pid = try spawnTestServer(path);
+    defer killServerChild(pid);
+
+    // create + attach
+    var pane_id: u32 = 0;
+    {
+        const fd = try connectRetry(path);
+        defer pty.closeFd(fd);
+        var buf = std.ArrayList(u8).empty;
+        defer buf.deinit(alloc);
+        try sendHello(alloc, fd, "smoke", 80, 24);
+        const s = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+        defer freeSnapshot(alloc, s);
+        try std.testing.expect(s.panes.len > 0);
+        pane_id = s.panes[0].id;
+        // detach
+        try sendTag(alloc, fd, .detach, "");
+        var closed = false;
+        for (0..40) |_| {
+            const fr = readFrameTimeout(fd, &buf, alloc, 500) catch |err| {
+                if (err == error.Closed) { closed = true; break; } else return err;
+            };
+            if (fr) |f| {
+                alloc.free(f.payload);
+            } else break;
+        }
+        try std.testing.expect(closed);
+    }
+    // reattach
+    {
+        const fd = try connectRetry(path);
+        defer pty.closeFd(fd);
+        var buf = std.ArrayList(u8).empty;
+        defer buf.deinit(alloc);
+        try sendHello(alloc, fd, "smoke", 80, 24);
+        const s = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+        defer freeSnapshot(alloc, s);
+        try std.testing.expectEqual(pane_id, s.panes[0].id);
+        // kill session via one-shot command client
+        const kfd = try connectRetry(path);
+        defer pty.closeFd(kfd);
+        var kbuf = std.ArrayList(u8).empty;
+        defer kbuf.deinit(alloc);
+        const kh = try protocol.helloPayload(alloc, .{ .mode = .command, .cmd = .kill_session, .cols = 80, .rows = 24, .name = "smoke" });
+        defer alloc.free(kh);
+        try sendTag(alloc, kfd, .hello, kh);
+        const kres = (try waitFrameTag(alloc, kfd, &kbuf, .result, 80)) orelse return error.ErrTimeout;
+        alloc.free(kres.payload);
+        // original attached client should be closed when session dies
+        var closed2 = false;
+        for (0..40) |_| {
+            const fr = readFrameTimeout(fd, &buf, alloc, 500) catch |err| {
+                if (err == error.Closed) { closed2 = true; break; } else return err;
+            };
+            if (fr) |f| {
+                if (f.payload.len > 0) alloc.free(f.payload);
+            } else break;
+        }
+        try std.testing.expect(closed2);
+    }
+
+    // Last session killed: server auto-exits cleanly. Restart and create again.
+    try std.testing.expect(waitChildExit(pid, 200));
+    try std.testing.expectEqual(pty.SocketState.missing, pty.probeSocket(path));
+
+    pid = try spawnTestServer(path);
+    {
+        const fd = try connectRetry(path);
+        defer pty.closeFd(fd);
+        var buf = std.ArrayList(u8).empty;
+        defer buf.deinit(alloc);
+        try sendHello(alloc, fd, "smoke2", 80, 24);
+        const s = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+        defer freeSnapshot(alloc, s);
+        try std.testing.expect(std.mem.eql(u8, s.name, "smoke2"));
+    }
+}
+
+test "server restart smoke" {
+    const alloc = std.testing.allocator;
+    var path_buf: [128]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "/tmp/climux-restart-{d}.sock", .{pty.myPid()});
+    var pid = try spawnTestServer(path);
+    defer { killServerChild(pid); }
+
+    {
+        const fd = try connectRetry(path);
+        defer pty.closeFd(fd);
+        var buf = std.ArrayList(u8).empty;
+        defer buf.deinit(alloc);
+        try sendHello(alloc, fd, "rs", 80, 24);
+        const s = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+        freeSnapshot(alloc, s);
+    }
+
+    // kill server
+    {
+        const fd = try connectRetry(path);
+        defer pty.closeFd(fd);
+        var buf = std.ArrayList(u8).empty;
+        defer buf.deinit(alloc);
+        const kh = try protocol.helloPayload(alloc, .{ .mode = .command, .cmd = .kill_server, .cols = 80, .rows = 24, .name = "rs" });
+        defer alloc.free(kh);
+        try sendTag(alloc, fd, .hello, kh);
+        const kres = (try waitFrameTag(alloc, fd, &buf, .result, 80)) orelse return error.ErrTimeout;
+        alloc.free(kres.payload);
+    }
+    try std.testing.expect(waitChildExit(pid, 200));
+    try std.testing.expectEqual(pty.SocketState.missing, pty.probeSocket(path));
+
+    // restart server on same path
+    pid = try spawnTestServer(path);
+    {
+        const fd = try connectRetry(path);
+        defer pty.closeFd(fd);
+        var buf = std.ArrayList(u8).empty;
+        defer buf.deinit(alloc);
+        try sendHello(alloc, fd, "rs2", 80, 24);
+        const s = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+        defer freeSnapshot(alloc, s);
+        try std.testing.expect(std.mem.eql(u8, s.name, "rs2"));
+    }
 }

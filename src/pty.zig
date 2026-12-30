@@ -256,13 +256,42 @@ pub fn acceptUnix(listener: i32) !i32 {
     setCloexec(fd);
     return fd;
 }
+pub const SocketState = enum { live, stale, missing, denied, other };
+
+/// Probe a unix socket path without taking ownership. `live` means a listener
+/// accepted; `stale` means a socket file exists but no listener (ECONNREFUSED);
+/// `missing` means no path; `denied`/`other` are reported but never auto-removed.
+pub fn probeSocket(path: []const u8) SocketState {
+    if (path.len >= un_path_max) return .other;
+    const fd = openSocket() catch return .other;
+    var sa = sockaddr(path);
+    if (connect(fd, &sa, sockLen(path)) == 0) {
+        _ = c.close(fd);
+        return .live;
+    }
+    const e = std.c.errno(-1);
+    _ = c.close(fd);
+    return switch (e) {
+        .CONNREFUSED => .stale,
+        .NOENT, .NOTDIR => .missing,
+        .ACCES, .PERM => .denied,
+        else => .other,
+    };
+}
+
 pub fn connectUnix(path: []const u8) !i32 {
     if (path.len >= un_path_max) return error.SocketPathTooLong;
     const fd = try openSocket();
     var sa = sockaddr(path);
     if (connect(fd, &sa, sockLen(path)) != 0) {
+        const e = std.c.errno(-1);
         _ = c.close(fd);
-        return error.ConnectFailed;
+        return switch (e) {
+            .CONNREFUSED => error.ConnectionRefused,
+            .NOENT, .NOTDIR => error.FileNotFound,
+            .ACCES, .PERM => error.PermissionDenied,
+            else => error.ConnectFailed,
+        };
     }
     return fd;
 }
@@ -339,7 +368,10 @@ pub fn unlinkPath(path: []const u8) void {
     buf[path.len] = 0;
     _ = c.unlink(@ptrCast(&buf));
 }
-pub fn closeFd(fd: i32) void { _ = c.close(fd); }
+pub fn closeFd(fd: i32) void {
+    if (fd < 0) return;
+    _ = c.close(fd);
+}
 pub fn selfExePath(buf: []u8) ?[]u8 {
     switch (builtin.os.tag) {
         .linux => {

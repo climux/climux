@@ -1280,6 +1280,69 @@ test "parseSnapshot clamps cursor and scroll region to the grid" {
     try std.testing.expectEqual(@as(u16, 1), back.panes[0].scroll_bottom);
 }
 
+test "parseSnapshot handles allocation failures without leaking" {
+    const a = std.testing.allocator;
+    var cells = [_]vt.Cell{ .{ .cp = 'x', .fg = 9, .bg = vt.default_color, .attrs = 1 }, .{} };
+    var saved = [_]vt.Cell{ .{ .cp = 'm' }, .{} };
+    var panes = [_]PaneSnap{.{
+        .id = 7, .x = 1, .y = 2, .w = 3, .h = 4, .active = true, .curx = 1, .cury = 1, .grid_cols = 2, .grid_rows = 1, .cells = &cells,
+        .alt = true, .saved_main = &saved,
+    }};
+    const wnames = [_][]const u8{"main"};
+    const wflags = [_]u8{0};
+    const snap = Snapshot{ .cols = 80, .rows = 24, .active_win = 0, .win_count = 1, .name = "s", .panes = &panes, .cwd = "/tmp/x", .window_names = &wnames, .window_flags = &wflags };
+    const payload = try snapshotPayload(a, snap);
+    defer a.free(payload);
+
+    // Find the allocation count for a successful parse, then fail each one.
+    var ok_count: usize = 0;
+    {
+        var probe = std.testing.FailingAllocator.init(a, .{ .fail_index = std.math.maxInt(usize) });
+        const back = try parseSnapshot(probe.allocator(), payload);
+        defer {
+            for (back.panes) |p| {
+                a.free(p.cells);
+                if (p.saved_main) |sm| a.free(sm);
+                for (p.links) |lnk| a.free(lnk);
+                if (p.links.len > 0) a.free(p.links);
+                if (p.images.len > 0) a.free(p.images);
+                for (p.image_data) |imd| a.free(imd.data);
+                if (p.image_data.len > 0) a.free(p.image_data);
+            }
+            a.free(back.panes);
+            if (back.window_names.len > 0) a.free(back.window_names);
+            if (back.window_flags.len > 0) a.free(back.window_flags);
+            for (back.links) |lnk| a.free(lnk);
+            if (back.links.len > 0) a.free(back.links);
+        }
+        ok_count = probe.alloc_index;
+    }
+
+    var fail_at: usize = 0;
+    while (fail_at < ok_count) : (fail_at += 1) {
+        var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = fail_at });
+        if (parseSnapshot(failing.allocator(), payload)) |back| {
+            // Some allocations may be optional/internal; if it succeeds, free it.
+            for (back.panes) |p| {
+                a.free(p.cells);
+                if (p.saved_main) |sm| a.free(sm);
+                for (p.links) |lnk| a.free(lnk);
+                if (p.links.len > 0) a.free(p.links);
+                if (p.images.len > 0) a.free(p.images);
+                for (p.image_data) |imd| a.free(imd.data);
+                if (p.image_data.len > 0) a.free(p.image_data);
+            }
+            a.free(back.panes);
+            if (back.window_names.len > 0) a.free(back.window_names);
+            if (back.window_flags.len > 0) a.free(back.window_flags);
+            for (back.links) |lnk| a.free(lnk);
+            if (back.links.len > 0) a.free(back.links);
+        } else |err| {
+            try std.testing.expect(err == error.OutOfMemory);
+        }
+    }
+}
+
 test "snapshot copy_view linear round-trip" {
     const a = std.testing.allocator;
     var cells = [_]vt.Cell{.{}} ** 2;

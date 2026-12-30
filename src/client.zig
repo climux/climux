@@ -112,20 +112,31 @@ pub fn stopServer(alloc: std.mem.Allocator, sock_path: []const u8) void {
     }
 }
 
-/// Connect, spawning the daemon if needed (stale socket: unlink + respawn once).
+/// Connect, spawning the daemon if needed. Only a proven-stale socket file
+/// (no listener, ECONNREFUSED) is removed; a live server is never unlinked.
 pub fn ensureServer(alloc: std.mem.Allocator, path: []const u8) !void {
     _ = alloc;
     var spawned = false;
     var attempt: usize = 0;
     while (attempt < 40) : (attempt += 1) {
-        if (pty.connectUnix(path)) |fd| {
-            pty.closeFd(fd);
-            return;
-        } else |_| {}
-        if (!spawned) {
-            pty.unlinkPath(path);
-            spawnDetachedServer();
-            spawned = true;
+        switch (pty.probeSocket(path)) {
+            .live => return,
+            .stale => {
+                if (!spawned) {
+                    pty.unlinkPath(path);
+                    spawnDetachedServer();
+                    spawned = true;
+                }
+            },
+            .missing => {
+                if (!spawned) {
+                    spawnDetachedServer();
+                    spawned = true;
+                }
+            },
+            .denied, .other => {
+                if (!spawned) return error.NoServer;
+            },
         }
         pty.sleepMs(50);
     }
@@ -430,6 +441,11 @@ fn resolvePalette(pal: *const [256]u32, col: u32) u32 {
     return if (o != 0) o else col;
 }
 
+/// True for C0 control bytes that have no legacy-key ambiguity (not Tab/BS/LF/CR/ESC).
+fn isUnambiguousCtrl(b: u8) bool {
+    return (b >= 0x01 and b <= 0x07) or b == 0x0b or b == 0x0c or (b >= 0x0e and b <= 0x1a) or (b >= 0x1c and b <= 0x1f);
+}
+
 /// Encode a key for the kitty keyboard protocol when the app enabled
 /// "disambiguate escape codes" (flag 1) or "report all keys as escape codes"
 /// (flag 8). True when `b` was encoded.
@@ -464,6 +480,7 @@ fn kittyKey(out: *std.ArrayList(u8), alloc: std.mem.Allocator, flags: u16, b: u8
         return true;
     }
     if (b >= 0x01 and b <= 0x1a and b != '\t' and b != '\r' and b != '\n' and b != 0x08) { // Ctrl+letter
+        if (!all_keys) return false; // flag 1 only: unambiguous, keep legacy byte
         const s = std.fmt.bufPrint(&tmp, "\x1b[{d};5u", .{@as(u16, b) + 96}) catch return false;
         out.appendSlice(alloc, s) catch return false;
         return true;
@@ -1575,8 +1592,19 @@ test "kittyKey encodes Ctrl and Alt keys only when enabled" {
     var out = std.ArrayList(u8).empty;
     defer out.deinit(a);
     try std.testing.expect(!kittyKey(&out, a, 0, 0x01, null)); // flag off
-    try std.testing.expect(kittyKey(&out, a, 1, 0x01, null)); // Ctrl-a
+    // flag 1 (disambiguate): unambiguous ctrl letters stay as legacy bytes so
+    // non-kitty-aware apps (e.g. lua REPL) keep working when a stale kitty flag
+    // is left on by a shell.
+    try std.testing.expect(!kittyKey(&out, a, 1, 0x01, null)); // Ctrl-a
+    try std.testing.expect(!kittyKey(&out, a, 1, 0x03, null)); // Ctrl-c
+    try std.testing.expect(!kittyKey(&out, a, 1, 0x04, null)); // Ctrl-d
+    try std.testing.expect(!kittyKey(&out, a, 1, 0x1a, null)); // Ctrl-z
+    // flag 8 (report all keys): ctrl letters become CSI u.
+    try std.testing.expect(kittyKey(&out, a, 8, 0x01, null)); // Ctrl-a
     try std.testing.expectEqualStrings("\x1b[97;5u", out.items);
+    out.clearRetainingCapacity();
+    try std.testing.expect(kittyKey(&out, a, 8, 0x03, null)); // Ctrl-c
+    try std.testing.expectEqualStrings("\x1b[99;5u", out.items);
     out.clearRetainingCapacity();
     try std.testing.expect(kittyKey(&out, a, 1, 0x1b, 'x')); // Alt-x
     try std.testing.expectEqualStrings("\x1b[120;3u", out.items);
@@ -5258,7 +5286,7 @@ pub fn runAttachWithDir(io: std.Io, alloc: std.mem.Allocator, sock_path: []const
                     const plen = @min(kb.len, probe.len);
                     @memcpy(probe[0..plen], kb[0..plen]);
                     const pdec = decodeOuterKeys(probe[0..plen]);
-                    if (pdec.n == 1 and pdec.tail == 0 and probe[0] == cl.prefix_byte) {
+                    if (pdec.n == 1 and pdec.tail == 0 and (probe[0] == cl.prefix_byte or isUnambiguousCtrl(probe[0]))) {
                         kb[0] = probe[0];
                         kept = 1;
                         keybuf = kb[0..1];
