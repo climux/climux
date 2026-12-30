@@ -78,9 +78,36 @@ fn toolFail(w: *std.Io.Writer, id: std.json.Value, text: []const u8) !void {
     try w.flush();
 }
 
-fn finishTool(w: *std.Io.Writer, alloc: std.mem.Allocator, id: std.json.Value, r: client.CommandCapture) !void {
+fn redactText(alloc: std.mem.Allocator, text: []const u8, patterns: []const []const u8) ![]u8 {
+    if (patterns.len == 0) return try alloc.dupe(u8, text);
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(alloc);
+    var i: usize = 0;
+    while (i < text.len) {
+        var matched = false;
+        for (patterns) |pat| {
+            if (pat.len == 0) continue;
+            if (i + pat.len <= text.len and std.mem.eql(u8, text[i .. i + pat.len], pat)) {
+                try out.appendSlice(alloc, "[REDACTED]");
+                i += pat.len;
+                matched = true;
+                break;
+            }
+        }
+        if (!matched) {
+            try out.append(alloc, text[i]);
+            i += 1;
+        }
+    }
+    return try out.toOwnedSlice(alloc);
+}
+
+fn finishTool(w: *std.Io.Writer, alloc: std.mem.Allocator, id: std.json.Value, r: client.CommandCapture, redact: []const []const u8) !void {
     defer alloc.free(r.text);
-    if (r.ok) try toolOk(w, id, r.text) else try toolFail(w, id, r.text);
+    const text = redactText(alloc, r.text, redact) catch r.text;
+    const owned = text.ptr != r.text.ptr;
+    defer if (owned) alloc.free(text);
+    if (r.ok) try toolOk(w, id, text) else try toolFail(w, id, text);
 }
 
 fn toolAllowed(allow: ?[]const []const u8, deny: ?[]const []const u8, name: []const u8) bool {
@@ -123,7 +150,7 @@ fn readLine(r: *std.Io.Reader, err_w: *std.Io.Writer) !?[]u8 {
     };
 }
 
-fn runTool(w: *std.Io.Writer, io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, id: std.json.Value, name: []const u8, args: std.json.ObjectMap, read_only: bool, allow: ?[]const []const u8, deny: ?[]const []const u8) !void {
+fn runTool(w: *std.Io.Writer, io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, id: std.json.Value, name: []const u8, args: std.json.ObjectMap, read_only: bool, allow: ?[]const []const u8, deny: ?[]const []const u8, redact: []const []const u8) !void {
     var known = false;
     for (tools) |t| {
         if (std.mem.eql(u8, t.name, name)) {
@@ -138,7 +165,7 @@ fn runTool(w: *std.Io.Writer, io: std.Io, alloc: std.mem.Allocator, sock_path: [
     }
     if (std.mem.eql(u8, name, "list_panes")) {
         const r = client.runCommandCapture(alloc, sock_path, .list_json, "") catch |e| { try toolFail(w, id, @errorName(e)); return; };
-        try finishTool(w, alloc, id, r);
+        try finishTool(w, alloc, id, r, redact);
     } else if (std.mem.eql(u8, name, "create_pane")) {
         const session = getStr(args, "session") orelse "default";
         const dir_in = getStr(args, "cwd") orelse "";
@@ -151,12 +178,12 @@ fn runTool(w: *std.Io.Writer, io: std.Io, alloc: std.mem.Allocator, sock_path: [
         };
         defer if (dir_in.len > 0 and !std.fs.path.isAbsolute(dir_in)) alloc.free(dir);
         const r = client.runCommandCaptureWithDir(alloc, sock_path, .new_window, session, dir) catch |e| { try toolFail(w, id, @errorName(e)); return; };
-        try finishTool(w, alloc, id, r);
+        try finishTool(w, alloc, id, r, redact);
     } else if (std.mem.eql(u8, name, "send_input")) {
         const target = getStr(args, "pane") orelse getStr(args, "session") orelse "default";
         const keys = getStr(args, "keys") orelse getStr(args, "text") orelse "";
         const r = client.runCommandCaptureWithDir(alloc, sock_path, .send_keys, target, keys) catch |e| { try toolFail(w, id, @errorName(e)); return; };
-        try finishTool(w, alloc, id, r);
+        try finishTool(w, alloc, id, r, redact);
     } else if (std.mem.eql(u8, name, "read_pane_output")) {
         const target = getStr(args, "pane") orelse "default";
         var dir_buf: [9]u8 = undefined;
@@ -176,11 +203,11 @@ fn runTool(w: *std.Io.Writer, io: std.Io, alloc: std.mem.Allocator, sock_path: [
         std.mem.writeInt(i32, dir_buf[1..5], start, .little);
         std.mem.writeInt(i32, dir_buf[5..9], -1, .little);
         const r = client.runCommandCaptureWithDir(alloc, sock_path, .capture_pane, target, dir_buf[0..]) catch |e| { try toolFail(w, id, @errorName(e)); return; };
-        try finishTool(w, alloc, id, r);
+        try finishTool(w, alloc, id, r, redact);
     } else if (std.mem.eql(u8, name, "close_pane")) {
         const target = getStr(args, "pane") orelse "default";
         const r = client.runCommandCapture(alloc, sock_path, .kill_pane, target) catch |e| { try toolFail(w, id, @errorName(e)); return; };
-        try finishTool(w, alloc, id, r);
+        try finishTool(w, alloc, id, r, redact);
     } else if (std.mem.eql(u8, name, "wait_for_prompt")) {
         const target = getStr(args, "pane") orelse "default";
         const timeout_ms: i64 = if (args.get("timeout_ms")) |_| blk: {
@@ -206,7 +233,7 @@ fn runTool(w: *std.Io.Writer, io: std.Io, alloc: std.mem.Allocator, sock_path: [
         std.mem.writeInt(i32, dir_buf[1..5], -20, .little);
         std.mem.writeInt(i32, dir_buf[5..9], -1, .little);
         const r = client.runCommandCaptureWithDir(alloc, sock_path, .capture_pane, target, dir_buf[0..]) catch |e| { try toolFail(w, id, @errorName(e)); return; };
-        try finishTool(w, alloc, id, r);
+        try finishTool(w, alloc, id, r, redact);
     } else if (std.mem.eql(u8, name, "split_pane")) {
         const target = getStr(args, "pane") orelse getStr(args, "session") orelse "default";
         const direction = requireStr(args, "direction") catch |e| {
@@ -246,7 +273,7 @@ fn runTool(w: *std.Io.Writer, io: std.Io, alloc: std.mem.Allocator, sock_path: [
         if (percent != 0) try payload.append(alloc, percent);
         if (cwd.len > 0) try payload.appendSlice(alloc, cwd);
         const r = client.runCommandCaptureWithDir(alloc, sock_path, .do_action, target, payload.items) catch |e| { try toolFail(w, id, @errorName(e)); return; };
-        try finishTool(w, alloc, id, r);
+        try finishTool(w, alloc, id, r, redact);
     } else if (std.mem.eql(u8, name, "resize_pane")) {
         const target = getStr(args, "pane") orelse getStr(args, "session") orelse "default";
         const direction = requireStr(args, "direction") catch |e| {
@@ -274,7 +301,7 @@ fn runTool(w: *std.Io.Writer, io: std.Io, alloc: std.mem.Allocator, sock_path: [
         } else 10;
         const payload = [_]u8{ @intFromEnum(protocol.Action.resize_pane), dir, percent };
         const r = client.runCommandCaptureWithDir(alloc, sock_path, .do_action, target, &payload) catch |e| { try toolFail(w, id, @errorName(e)); return; };
-        try finishTool(w, alloc, id, r);
+        try finishTool(w, alloc, id, r, redact);
     } else if (std.mem.eql(u8, name, "rename_pane")) {
         const target = getStr(args, "pane") orelse getStr(args, "session") orelse "default";
         const new_name = requireStr(args, "name") catch |e| {
@@ -286,12 +313,12 @@ fn runTool(w: *std.Io.Writer, io: std.Io, alloc: std.mem.Allocator, sock_path: [
             return;
         }
         const r = client.runCommandCaptureWithDir(alloc, sock_path, .rename_pane, target, new_name) catch |e| { try toolFail(w, id, @errorName(e)); return; };
-        try finishTool(w, alloc, id, r);
+        try finishTool(w, alloc, id, r, redact);
     } else if (std.mem.eql(u8, name, "zoom_pane")) {
         const target = getStr(args, "pane") orelse getStr(args, "session") orelse "default";
         const payload = [_]u8{@intFromEnum(protocol.Action.zoom_toggle)};
         const r = client.runCommandCaptureWithDir(alloc, sock_path, .do_action, target, &payload) catch |e| { try toolFail(w, id, @errorName(e)); return; };
-        try finishTool(w, alloc, id, r);
+        try finishTool(w, alloc, id, r, redact);
     } else if (std.mem.eql(u8, name, "send_signal")) {
         const target = getStr(args, "pane") orelse getStr(args, "session") orelse "default";
         const sig = requireStr(args, "signal") catch |e| {
@@ -300,16 +327,16 @@ fn runTool(w: *std.Io.Writer, io: std.Io, alloc: std.mem.Allocator, sock_path: [
         };
         if (std.mem.eql(u8, sig, "ctrl_c")) {
             const r = client.runCommandCaptureWithDir(alloc, sock_path, .send_keys, target, "\x03") catch |e| { try toolFail(w, id, @errorName(e)); return; };
-            try finishTool(w, alloc, id, r);
+            try finishTool(w, alloc, id, r, redact);
         } else if (std.mem.eql(u8, sig, "ctrl_d")) {
             const r = client.runCommandCaptureWithDir(alloc, sock_path, .send_keys, target, "\x04") catch |e| { try toolFail(w, id, @errorName(e)); return; };
-            try finishTool(w, alloc, id, r);
+            try finishTool(w, alloc, id, r, redact);
         } else if (std.mem.eql(u8, sig, "ctrl_z")) {
             const r = client.runCommandCaptureWithDir(alloc, sock_path, .send_keys, target, "\x1a") catch |e| { try toolFail(w, id, @errorName(e)); return; };
-            try finishTool(w, alloc, id, r);
+            try finishTool(w, alloc, id, r, redact);
         } else if (std.mem.eql(u8, sig, "sigint") or std.mem.eql(u8, sig, "sigterm") or std.mem.eql(u8, sig, "sighup") or std.mem.eql(u8, sig, "sigkill")) {
             const r = client.runCommandCaptureWithDir(alloc, sock_path, .signal_pane, target, sig) catch |e| { try toolFail(w, id, @errorName(e)); return; };
-            try finishTool(w, alloc, id, r);
+            try finishTool(w, alloc, id, r, redact);
         } else {
             try toolFail(w, id, "invalid argument: signal must be one of ctrl_c,ctrl_d,ctrl_z,sigint,sigterm,sighup,sigkill");
             return;
@@ -387,7 +414,8 @@ pub fn run(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, read_onl
             const tname = getStr(params, "name") orelse { try sendErr(w, id, -32602, "missing tool name"); continue; };
             const args_v = params.get("arguments") orelse std.json.Value.null;
             const targs = switch (args_v) { .object => |o| o, else => std.json.ObjectMap{} };
-            try runTool(w, io, alloc, sock_path, id, tname, targs, read_only, allow, deny);
+            const redact_patterns: []const []const u8 = if (token) |t| &[_][]const u8{t} else &.{};
+            try runTool(w, io, alloc, sock_path, id, tname, targs, read_only, allow, deny, redact_patterns);
         } else if (obj.get("id") != null) {
             try sendErr(w, id, -32601, "Method not found");
         }
@@ -456,7 +484,7 @@ test "mcp new tool arg validation returns isError" {
         var out_fw = std.Io.Writer.fixed(&out);
         var args_parsed = try std.json.parseFromSlice(std.json.Value, alloc, tc.args, .{});
         defer args_parsed.deinit();
-        try runTool(&out_fw, std.testing.io, alloc, "/nonexistent", id, tc.name, args_parsed.value.object, false, null, null);
+        try runTool(&out_fw, std.testing.io, alloc, "/nonexistent", id, tc.name, args_parsed.value.object, false, null, null, &.{});
         const got = out_fw.buffered();
         try std.testing.expect(std.mem.indexOf(u8, got, "\"isError\":true") != null);
         try std.testing.expect(std.mem.indexOf(u8, got, tc.needle) != null);
@@ -476,7 +504,7 @@ test "mcp new tool arg validation returns isError" {
         var out_fw = std.Io.Writer.fixed(&out);
         var args_parsed = try std.json.parseFromSlice(std.json.Value, alloc, tc.args, .{});
         defer args_parsed.deinit();
-        try runTool(&out_fw, std.testing.io, alloc, "/nonexistent", id, tc.name, args_parsed.value.object, false, null, null);
+        try runTool(&out_fw, std.testing.io, alloc, "/nonexistent", id, tc.name, args_parsed.value.object, false, null, null, &.{});
         const got = out_fw.buffered();
         try std.testing.expect(std.mem.indexOf(u8, got, "\"isError\":true") != null);
         try std.testing.expect(std.mem.indexOf(u8, got, "invalid argument") == null);
@@ -500,6 +528,6 @@ test "mcp allowlist filters tools and token lookup reads _meta" {
     var out_fw = std.Io.Writer.fixed(&out);
     var args_parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{}", .{});
     defer args_parsed.deinit();
-    try runTool(&out_fw, std.testing.io, std.testing.allocator, "/nonexistent", std.json.Value{ .number_string = "1" }, "close_pane", args_parsed.value.object, true, null, null);
+    try runTool(&out_fw, std.testing.io, std.testing.allocator, "/nonexistent", std.json.Value{ .number_string = "1" }, "close_pane", args_parsed.value.object, true, null, null, &.{});
     try std.testing.expect(std.mem.indexOf(u8, out_fw.buffered(), "\"isError\":true") != null);
 }
