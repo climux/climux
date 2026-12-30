@@ -24,7 +24,8 @@ pub fn compute(node: *Node, rect: Rect, out: *std.ArrayList(Placed), alloc: std.
         .split => |s| {
             if (s.vertical) {
                 if (rect.w < 3) { // cannot border-split; give left all, right 0-width at edge
-                    try compute(s.right, .{ .x = rect.x + rect.w, .y = rect.y, .w = 0, .h = rect.h }, out, alloc);
+                    const rx = if (rect.w == 0) rect.x else rect.x + rect.w - 1;
+                    try compute(s.right, .{ .x = rx, .y = rect.y, .w = 0, .h = rect.h }, out, alloc);
                     try compute(s.left, rect, out, alloc);
                     return;
                 }
@@ -33,7 +34,8 @@ pub fn compute(node: *Node, rect: Rect, out: *std.ArrayList(Placed), alloc: std.
                 try compute(s.right, .{ .x = rect.x + lw + 1, .y = rect.y, .w = rect.w - lw - 1, .h = rect.h }, out, alloc);
             } else {
                 if (rect.h < 3) {
-                    try compute(s.right, .{ .x = rect.x, .y = rect.y + rect.h, .w = rect.w, .h = 0 }, out, alloc);
+                    const ry = if (rect.h == 0) rect.y else rect.y + rect.h - 1;
+                    try compute(s.right, .{ .x = rect.x, .y = ry, .w = rect.w, .h = 0 }, out, alloc);
                     try compute(s.left, rect, out, alloc);
                     return;
                 }

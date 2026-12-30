@@ -95,13 +95,18 @@ pub fn install(alloc: std.mem.Allocator, io: std.Io, env: *const std.process.Env
     try atomic.replace(io);
     std.debug.print("installed {s}\n", .{path});
     if (runSystemctl(alloc, io, &.{ "daemon-reload" })) |code| {
-        if (code != 0) return 1;
+        if (code != 0) {
+            std.debug.print("climux: service: unit written to {s} but daemon-reload failed\n", .{path});
+            return 1;
+        }
     } else {
         std.debug.print("climux: systemctl not found; run `systemctl --user enable --now {s}`\n", .{unit_name});
         return 0;
     }
     if (runSystemctl(alloc, io, &.{ "enable", "--now", unit_name })) |code| {
-        return if (code == 0) 0 else 1;
+        if (code == 0) return 0;
+        std.debug.print("climux: service: unit written to {s} but enable failed\n", .{path});
+        return 1;
     }
     std.debug.print("climux: systemctl not found; run `systemctl --user enable --now {s}`\n", .{unit_name});
     return 0;

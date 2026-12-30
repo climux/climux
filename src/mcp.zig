@@ -96,6 +96,13 @@ fn requestToken(params: ?std.json.ObjectMap) ?[]const u8 {
     return getStr(meta, "token");
 }
 
+fn tokenEql(a: []const u8, b: []const u8) bool {
+    if (a.len != b.len or a.len == 0) return false;
+    var diff: u8 = 0;
+    for (a, b) |x, y| diff |= x ^ y;
+    return diff == 0;
+}
+
 const parse_err_line = "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Parse error\"}}\n";
 
 /// Reads one newline-delimited line (delimiter consumed). Returns null at EOF.
@@ -109,7 +116,7 @@ fn readLine(r: *std.Io.Reader, err_w: *std.Io.Writer) !?[]u8 {
             try err_w.flush();
             return "";
         },
-        error.ReadFailed => return null,
+        error.ReadFailed => return error.ReadFailed,
     };
 }
 
@@ -132,14 +139,14 @@ fn runTool(w: *std.Io.Writer, io: std.Io, alloc: std.mem.Allocator, sock_path: [
     } else if (std.mem.eql(u8, name, "create_pane")) {
         const session = getStr(args, "session") orelse "default";
         const dir_in = getStr(args, "cwd") orelse "";
-        const dir: []const u8 = if (dir_in.len > 0)
-            std.Io.Dir.cwd().realPathFileAlloc(io, dir_in, alloc) catch {
-                try toolFail(w, id, "invalid cwd");
+        const dir: []const u8 = if (dir_in.len == 0) "" else blk: {
+            if (std.fs.path.isAbsolute(dir_in)) break :blk dir_in;
+            break :blk std.Io.Dir.cwd().realPathFileAlloc(io, dir_in, alloc) catch {
+                try toolFail(w, id, "invalid cwd (relative to mcp server cwd); use an absolute path");
                 return;
-            }
-        else
-            "";
-        defer if (dir_in.len > 0) alloc.free(dir);
+            };
+        };
+        defer if (dir_in.len > 0 and !std.fs.path.isAbsolute(dir_in)) alloc.free(dir);
         const r = client.runCommandCaptureWithDir(alloc, sock_path, .new_window, session, dir) catch |e| { try toolFail(w, id, @errorName(e)); return; };
         try finishTool(w, alloc, id, r);
     } else if (std.mem.eql(u8, name, "send_input")) {
@@ -308,6 +315,9 @@ fn runTool(w: *std.Io.Writer, io: std.Io, alloc: std.mem.Allocator, sock_path: [
 }
 
 pub fn run(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, read_only: bool, allow: ?[]const []const u8, token: ?[]const u8) !void {
+    if (token) |t| {
+        if (t.len == 0) return error.InvalidToken;
+    }
     var in_buf: [1024 * 64]u8 = undefined;
     var stdin_r = std.Io.File.stdin().reader(io, &in_buf);
     var out_buf: [1024 * 16]u8 = undefined;
@@ -334,7 +344,7 @@ pub fn run(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, read_onl
         if (token) |want| {
             if (!std.mem.eql(u8, method, "notifications/initialized")) {
                 const got = requestToken(params_obj) orelse "";
-                if (want.len == 0 or got.len == 0 or !std.mem.eql(u8, got, want)) {
+                if (!tokenEql(got, want)) {
                     if (obj.get("id") != null) try sendErr(w, id, -32001, "unauthorized");
                     continue;
                 }

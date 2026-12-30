@@ -416,7 +416,7 @@ pub fn listenUnix(path: []const u8) !i32 {
     return fd;
 }
 pub fn chmodSocket(path: []const u8) void {
-    var buf: [256]u8 = undefined;
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
     if (path.len >= buf.len) return;
     @memcpy(buf[0..path.len], path);
     buf[path.len] = 0;
@@ -538,7 +538,7 @@ pub fn writeAllWait(fd: i32, data: []const u8, timeout_ms: i32) void {
 }
 
 pub fn unlinkPath(path: []const u8) void {
-    var buf: [256]u8 = undefined;
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
     if (path.len >= buf.len) return;
     @memcpy(buf[0..path.len], path);
     buf[path.len] = 0;
