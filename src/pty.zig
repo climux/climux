@@ -446,6 +446,25 @@ pub fn acceptUnix(listener: i32) !i32 {
     setCloexec(fd);
     return fd;
 }
+
+extern "c" fn getsockopt(fd: c_int, level: c_int, optname: c_int, optval: *anyopaque, optlen: *std.posix.socklen_t) c_int;
+
+pub fn peerUid(fd: i32) ?u32 {
+    switch (builtin.os.tag) {
+        .linux => {
+            var cred = extern struct { pid: i32, uid: u32, gid: u32 }{ .pid = 0, .uid = 0, .gid = 0 };
+            var len: std.posix.socklen_t = @sizeOf(@TypeOf(cred));
+            if (getsockopt(fd, std.posix.SOL.SOCKET, 17, @ptrCast(&cred), &len) != 0) return null; // SO_PEERCRED
+            return cred.uid;
+        },
+        else => return null,
+    }
+}
+
+pub fn peerUidAllowed(fd: i32) bool {
+    const uid = peerUid(fd) orelse return true;
+    return uid == getuid();
+}
 pub const SocketState = enum { live, stale, missing, denied, other };
 
 /// Probe a unix socket path without taking ownership. `live` means a listener

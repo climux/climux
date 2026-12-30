@@ -4432,6 +4432,11 @@ pub const Server = struct {
                     },
                     1 => {
                         if (pty.acceptUnix(listener)) |fd| {
+                            if (!pty.peerUidAllowed(fd)) {
+                                std.debug.print("[default] (warn): server: rejected peer with mismatched uid\n", .{});
+                                pty.closeFd(fd);
+                                continue;
+                            }
                             pty.setSendTimeout(fd, 10); // a stalled client must not wedge the poll loop
                             const cl = s.alloc.create(Client) catch { pty.closeFd(fd); continue; };
                             cl.* = .{ .fd = fd };
