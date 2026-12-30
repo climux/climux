@@ -150,7 +150,7 @@ fn readLine(r: *std.Io.Reader, err_w: *std.Io.Writer) !?[]u8 {
     };
 }
 
-fn runTool(w: *std.Io.Writer, io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, id: std.json.Value, name: []const u8, args: std.json.ObjectMap, read_only: bool, allow: ?[]const []const u8, deny: ?[]const []const u8, redact: []const []const u8) !void {
+fn runTool(w: *std.Io.Writer, io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, id: std.json.Value, name: []const u8, args: std.json.ObjectMap, read_only: bool, allow: ?[]const []const u8, deny: ?[]const []const u8, redact: []const []const u8, require_approval: bool, approved: bool) !void {
     var known = false;
     for (tools) |t| {
         if (std.mem.eql(u8, t.name, name)) {
@@ -162,6 +162,12 @@ fn runTool(w: *std.Io.Writer, io: std.Io, alloc: std.mem.Allocator, sock_path: [
     if (!known or !toolAllowed(allow, deny, name)) {
         if (read_only) { try toolFail(w, id, "denied: unknown or disallowed tool in read-only mode"); return; }
         try toolFail(w, id, "denied: unknown or disallowed tool"); return;
+    }
+    for (tools) |t| {
+        if (std.mem.eql(u8, t.name, name)) {
+            if (require_approval and t.mut and !approved) { try toolFail(w, id, "approval required: set _meta.approved=true to run mutating tool"); return; }
+            break;
+        }
     }
     if (std.mem.eql(u8, name, "list_panes")) {
         const r = client.runCommandCapture(alloc, sock_path, .list_json, "") catch |e| { try toolFail(w, id, @errorName(e)); return; };
@@ -344,7 +350,7 @@ fn runTool(w: *std.Io.Writer, io: std.Io, alloc: std.mem.Allocator, sock_path: [
     }
 }
 
-pub fn run(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, read_only: bool, allow: ?[]const []const u8, deny: ?[]const []const u8, token: ?[]const u8) !void {
+pub fn run(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, read_only: bool, allow: ?[]const []const u8, deny: ?[]const []const u8, token: ?[]const u8, require_approval: bool) !void {
     if (token) |t| {
         if (t.len == 0) return error.InvalidToken;
     }
@@ -415,7 +421,13 @@ pub fn run(io: std.Io, alloc: std.mem.Allocator, sock_path: []const u8, read_onl
             const args_v = params.get("arguments") orelse std.json.Value.null;
             const targs = switch (args_v) { .object => |o| o, else => std.json.ObjectMap{} };
             const redact_patterns: []const []const u8 = if (token) |t| &[_][]const u8{t} else &.{};
-            try runTool(w, io, alloc, sock_path, id, tname, targs, read_only, allow, deny, redact_patterns);
+            const approved = blk: {
+                const meta_v = params.get("_meta") orelse break :blk false;
+                const meta = switch (meta_v) { .object => |o| o, else => break :blk false };
+                const av = meta.get("approved") orelse break :blk false;
+                break :blk switch (av) { .bool => |b| b, else => false };
+            };
+            try runTool(w, io, alloc, sock_path, id, tname, targs, read_only, allow, deny, redact_patterns, require_approval, approved);
         } else if (obj.get("id") != null) {
             try sendErr(w, id, -32601, "Method not found");
         }
@@ -484,7 +496,7 @@ test "mcp new tool arg validation returns isError" {
         var out_fw = std.Io.Writer.fixed(&out);
         var args_parsed = try std.json.parseFromSlice(std.json.Value, alloc, tc.args, .{});
         defer args_parsed.deinit();
-        try runTool(&out_fw, std.testing.io, alloc, "/nonexistent", id, tc.name, args_parsed.value.object, false, null, null, &.{});
+        try runTool(&out_fw, std.testing.io, alloc, "/nonexistent", id, tc.name, args_parsed.value.object, false, null, null, &.{}, false, false);
         const got = out_fw.buffered();
         try std.testing.expect(std.mem.indexOf(u8, got, "\"isError\":true") != null);
         try std.testing.expect(std.mem.indexOf(u8, got, tc.needle) != null);
@@ -504,7 +516,7 @@ test "mcp new tool arg validation returns isError" {
         var out_fw = std.Io.Writer.fixed(&out);
         var args_parsed = try std.json.parseFromSlice(std.json.Value, alloc, tc.args, .{});
         defer args_parsed.deinit();
-        try runTool(&out_fw, std.testing.io, alloc, "/nonexistent", id, tc.name, args_parsed.value.object, false, null, null, &.{});
+        try runTool(&out_fw, std.testing.io, alloc, "/nonexistent", id, tc.name, args_parsed.value.object, false, null, null, &.{}, false, false);
         const got = out_fw.buffered();
         try std.testing.expect(std.mem.indexOf(u8, got, "\"isError\":true") != null);
         try std.testing.expect(std.mem.indexOf(u8, got, "invalid argument") == null);
@@ -528,6 +540,6 @@ test "mcp allowlist filters tools and token lookup reads _meta" {
     var out_fw = std.Io.Writer.fixed(&out);
     var args_parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{}", .{});
     defer args_parsed.deinit();
-    try runTool(&out_fw, std.testing.io, std.testing.allocator, "/nonexistent", std.json.Value{ .number_string = "1" }, "close_pane", args_parsed.value.object, true, null, null, &.{});
+    try runTool(&out_fw, std.testing.io, std.testing.allocator, "/nonexistent", std.json.Value{ .number_string = "1" }, "close_pane", args_parsed.value.object, true, null, null, &.{}, false, false);
     try std.testing.expect(std.mem.indexOf(u8, out_fw.buffered(), "\"isError\":true") != null);
 }

@@ -130,6 +130,7 @@ pub fn main(init: std.process.Init) void {
     // version is handled by the command tree; keep it off the server path
     if (items.len > 0 and std.mem.eql(u8, items[0], "mcp")) {
         var read_only = false;
+        var require_approval = false;
         var token: ?[]const u8 = null;
         var allow_list = std.ArrayList([]const u8).empty;
         defer allow_list.deinit(alloc);
@@ -140,6 +141,7 @@ pub fn main(init: std.process.Init) void {
             const arg = items[mi];
             if (std.mem.eql(u8, arg, "--")) continue;
             if (std.mem.eql(u8, arg, "--read-only")) { read_only = true; }
+            else if (std.mem.eql(u8, arg, "--require-approval")) { require_approval = true; }
             else if (std.mem.eql(u8, arg, "--allow-tool") and mi + 1 < items.len) { mi += 1; allow_list.append(alloc, items[mi]) catch oom(); }
             else if (std.mem.startsWith(u8, arg, "--allow-tool=")) { allow_list.append(alloc, arg["--allow-tool=".len..]) catch oom(); }
             else if (std.mem.eql(u8, arg, "--deny-tool") and mi + 1 < items.len) { mi += 1; deny_list.append(alloc, items[mi]) catch oom(); }
@@ -147,7 +149,7 @@ pub fn main(init: std.process.Init) void {
             else if (std.mem.eql(u8, arg, "--token") and mi + 1 < items.len) { mi += 1; token = items[mi]; }
             else if (std.mem.startsWith(u8, arg, "--token=")) { token = arg["--token=".len..]; }
             else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
-                std.debug.print("usage: climux mcp [--read-only] [--allow-tool NAME]... [--deny-tool NAME]... [--token TOKEN]\n", .{});
+                std.debug.print("usage: climux mcp [--read-only] [--require-approval] [--allow-tool NAME]... [--deny-tool NAME]... [--token TOKEN]\n", .{});
                 return;
             } else {
                 std.debug.print("climux: mcp: unknown argument '{s}'\n", .{arg});
@@ -166,7 +168,7 @@ pub fn main(init: std.process.Init) void {
         client.ensureServer(alloc, sock) catch |e| die(e);
         const allow: ?[]const []const u8 = if (allow_list.items.len > 0) allow_list.items else null;
         const deny: ?[]const []const u8 = if (deny_list.items.len > 0) deny_list.items else null;
-        mcp.run(init.io, alloc, sock, read_only, allow, deny, token) catch |e| die(e);
+        mcp.run(init.io, alloc, sock, read_only, allow, deny, token, require_approval) catch |e| die(e);
         return;
     }
     const wants_help = items.len > 0 and (std.mem.eql(u8, items[0], "help") or std.mem.eql(u8, items[0], "--help") or std.mem.eql(u8, items[0], "-h"));
