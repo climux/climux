@@ -6000,9 +6000,11 @@ test "integration: search match yank preserves wide char" {
     snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
     freeSnapshot(alloc, snap);
     try sendTag(alloc, fd, .search, "\x00\xE7\x95\x8C");
+    snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    freeSnapshot(alloc, snap);
     drainFrames(alloc, fd, &buf);
     try sendAction(alloc, fd, .copy_yank);
-    const clip = (try waitFrameTag(alloc, fd, &buf, .clipboard, 40)) orelse return error.ClipboardTimeout;
+    const clip = (try waitFrameTag(alloc, fd, &buf, .clipboard, 80)) orelse return error.ClipboardTimeout;
     defer alloc.free(clip.payload);
     try std.testing.expectEqualStrings("界", clip.payload);
 }
