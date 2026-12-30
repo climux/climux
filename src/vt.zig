@@ -2540,8 +2540,14 @@ pub fn selectionText(g: *Grid, x0: usize, x1: usize, y0: usize, y1: usize, offse
     if (y1 < y0) return list.toOwnedSlice(g.alloc);
     for (y0..y1 + 1) |y| {
         if (y > y0) try list.append(g.alloc, '\n');
-        const sx: usize = if (linear and y == y0) x0 else if (linear) 0 else x0;
-        const ex: usize = if (linear and y == y1) x1 else if (linear) (if (g.cols > 0) g.cols - 1 else 0) else x1;
+        var sx: usize = if (linear and y == y0) x0 else if (linear) 0 else x0;
+        var ex: usize = if (linear and y == y1) x1 else if (linear) (if (g.cols > 0) g.cols - 1 else 0) else x1;
+        // Wide-char boundaries: snap a start on a continuation cell back to its
+        // leading cell, and extend an end on a leading cell over the trailing
+        // continuation cell. The continuation itself is skipped below (cp == 0)
+        // so the glyph is emitted exactly once.
+        if (sx > 0 and sx < g.cols and g.viewCell(sx, y, offset).cp == 0 and cpWidth(g.viewCell(sx - 1, y, offset).cp) == 2) sx -= 1;
+        if (ex + 1 < g.cols and cpWidth(g.viewCell(ex, y, offset).cp) == 2 and g.viewCell(ex + 1, y, offset).cp == 0) ex += 1;
         for (sx..ex + 1) |x| {
             const cp = g.viewCell(x, y, offset).cp;
             if (cp == 0) continue;
@@ -2772,6 +2778,25 @@ test "selectionText skips cp 0 cells" {
     const text = try selectionText(g, 0, 1, 0, 0, 0, false);
     defer a.free(text);
     try std.testing.expectEqualStrings("x", text);
+}
+
+test "selectionText snaps wide-char boundaries" {
+    const a = std.testing.allocator;
+    var g = try Grid.init(a, 4, 1);
+    defer g.deinit();
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    try g.feed("A\xe7\x95\x8cB", &resp);
+    // Leading cell at col 1, continuation at col 2, 'B' at col 3.
+    const from_cont = try selectionText(g, 2, 2, 0, 0, 0, false);
+    defer a.free(from_cont);
+    try std.testing.expectEqualStrings("\xe7\x95\x8c", from_cont);
+    const to_lead = try selectionText(g, 1, 1, 0, 0, 0, false);
+    defer a.free(to_lead);
+    try std.testing.expectEqualStrings("\xe7\x95\x8c", to_lead);
+    const through = try selectionText(g, 2, 3, 0, 0, 0, false);
+    defer a.free(through);
+    try std.testing.expectEqualStrings("\xe7\x95\x8cB", through);
 }
 
 test "selectionText linear flows across lines" {
