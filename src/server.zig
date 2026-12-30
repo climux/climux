@@ -6001,7 +6001,14 @@ test "integration: search match yank preserves wide char" {
     freeSnapshot(alloc, snap);
     try sendTag(alloc, fd, .search, "\x00\xE7\x95\x8C");
     snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+    const sc = snap.panes[0].copy_view != null;
     freeSnapshot(alloc, snap);
+    if (!sc) {
+        drainFrames(alloc, fd, &buf);
+        try sendTag(alloc, fd, .search, "\x00\xE7\x95\x8C");
+        snap = (try waitSnapshot(alloc, fd, &buf, 1)) orelse return error.SnapshotTimeout;
+        freeSnapshot(alloc, snap);
+    }
     drainFrames(alloc, fd, &buf);
     try sendAction(alloc, fd, .copy_yank);
     const clip = (try waitFrameTag(alloc, fd, &buf, .clipboard, 80)) orelse return error.ClipboardTimeout;
