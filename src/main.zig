@@ -886,7 +886,40 @@ fn runSessionNew(ctx: *cli.Context) !u8 {
 
 fn runSessionList(ctx: *cli.Context) !u8 {
     const a = getApp(ctx);
-    if (ctx.positionals.len > 0) {
+    if (ctx.positionals.len > 1) {
+        std.debug.print("climux: unknown argument '{s}'\n", .{ctx.positionals[1]});
+        return 1;
+    }
+    if (ctx.positionals.len == 1) {
+        if (client.parseSshTarget(ctx.positionals[0])) |t| {
+            var host_buf: [512:0]u8 = undefined;
+            const host_z: [*:0]const u8 = if (t.user) |u|
+                (std.fmt.bufPrintZ(&host_buf, "{s}@{s}", .{ u, t.host }) catch return 1)
+            else
+                (std.fmt.bufPrintZ(&host_buf, "{s}", .{t.host}) catch return 1);
+            var port_buf: [16:0]u8 = undefined;
+            const port_z: ?[*:0]const u8 = if (t.port) |p| (std.fmt.bufPrintZ(&port_buf, "{d}", .{p}) catch null) else null;
+            var argv: [8:null]?[*:0]const u8 = [_:null]?[*:0]const u8{null} ** 8;
+            var ai: usize = 0;
+            argv[ai] = "ssh"; ai += 1;
+            if (port_z) |pz| { argv[ai] = "-p"; ai += 1; argv[ai] = pz; ai += 1; }
+            argv[ai] = host_z; ai += 1;
+            argv[ai] = "climux"; ai += 1;
+            argv[ai] = "session"; ai += 1;
+            argv[ai] = "list"; ai += 1;
+            argv[ai] = null;
+            const pid = fork();
+            if (pid == 0) {
+                _ = execvp("ssh", @ptrCast(&argv));
+                _exit(127);
+            }
+            if (pid < 0) return 1;
+            var st: c_int = 0;
+            _ = waitpid(pid, &st, 0);
+            const u: u32 = @bitCast(st);
+            if ((u & 0x7f) == 0) return @intCast((u >> 8) & 0xff);
+            return 1;
+        }
         std.debug.print("climux: unknown argument '{s}'\n", .{ctx.positionals[0]});
         return 1;
     }
