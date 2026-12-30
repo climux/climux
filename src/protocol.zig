@@ -22,6 +22,8 @@ pub const Tag = enum(u8) {
     search = 30, // client->server: [u8 dir][query bytes] dir:0=next 1=prev
     reload_config = 35, // server->client: reload config
     event = 36, // server->client: JSON event line for `climux events`
+    ping = 37, // keepalive ping (either direction); payload opaque/empty
+    pong = 38, // keepalive pong
     _,
 };
 
@@ -1548,4 +1550,10 @@ test "fuzz: parseFrame/parseHello/parseCommand never panic on arbitrary bytes" {
         _ = parseFrame(buf[0..n]) catch {};
         _ = parseHello(buf[0..n]) catch {};
     }
+}
+
+
+test "keepalive ping/pong tags have stable wire values" {
+    try std.testing.expectEqual(@as(u8, 37), @intFromEnum(Tag.ping));
+    try std.testing.expectEqual(@as(u8, 38), @intFromEnum(Tag.pong));
 }

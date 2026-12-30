@@ -3492,6 +3492,9 @@ pub const Server = struct {
             else => {},
         };
         switch (tag) {
+            .ping => {
+                s.sendFrame(cl.fd, .pong, payload);
+            },
             .input => {
                 if (cl.session_name) |name| {
                     if (s.findSession(name)) |sess| {
