@@ -139,6 +139,17 @@ Copy/mouse: mouse is on by default (click focus, drag select, wheel scroll copy 
 
 `~/.config/climux/autostart` is an optional POSIX shell hook run on client/argv invocations (not by `server start`; `CLIMUX_HOOK=1` prevents re-entry). Pane-exit/bell hooks also receive `CLIMUX_SESSION`, `CLIMUX_PANE_ID`, `CLIMUX_HOOK` and (on exit) `CLIMUX_EXIT_CODE`, with a 30s runtime cap.
 
+## Diagnostics / LTS
+
+```bash
+climux doctor --bundle /tmp/climux-doctor.txt
+climux config migrate --dry-run
+climux config migrate
+climux mcp --read-only --deny-tool send_input --require-approval --token "$CLIMUX_MCP_TOKEN"
+```
+
+See `docs/LTS.md` for compatibility policy and release artifacts.
+
 ## Build from source
 
 Requires Zig 0.16.
