@@ -1059,11 +1059,12 @@ pub const Server = struct {
         defer placed.deinit(s.alloc);
         var snaps = std.ArrayList(protocol.PaneSnap).empty;
         defer snaps.deinit(s.alloc);
-        // Visible image placements, rebased to grid rows; kept contiguous so
-        // the slices stay valid while snaps grows.
+        // Visible image placements, rebased to grid rows. Store offsets during the
+        // build; resolve slices only after the loop so appends can't invalidate them.
         var img_store = std.ArrayList(vt.ImagePlacement).empty;
         defer img_store.deinit(s.alloc);
-        try img_store.ensureTotalCapacity(s.alloc, placed.items.len * 32);
+        var img_ranges = std.ArrayList(struct { start: usize, len: usize }).empty;
+        defer img_ranges.deinit(s.alloc);
         if (sess.windows.items.len > 0) {
             const win = sess.windows.items[@min(sess.active_win, sess.windows.items.len - 1)];
             for (placed.items) |pl| {
@@ -1085,8 +1086,9 @@ pub const Server = struct {
                         v.line = im.line - top;
                         if (v.line >= g.rows) continue;
                     }
-                    img_store.appendAssumeCapacity(v);
+                    try img_store.append(s.alloc, v);
                 }
+                try img_ranges.append(s.alloc, .{ .start = img_start, .len = img_store.items.len - img_start });
                 var cells: []vt.Cell = g.cells;
                 if (off > 0) {
                     s.view_scratch.clearRetainingCapacity();
@@ -1149,11 +1151,15 @@ pub const Server = struct {
                     .cursor_blink = g.cursor_blink,
                     .palette = g.palette,
                     .kitty_flags = g.kitty_kbd_flags,
-                    .images = img_store.items[img_start..],
+                    .images = &.{},
                     .image_data = g.image_data.items,
                     .dead = pane.dead,
                 });
             }
+        }
+        for (snaps.items, 0..) |*sn, i| {
+            const r = img_ranges.items[i];
+            sn.images = img_store.items[r.start..][0..r.len];
         }
         const awin: ?*Window = if (sess.windows.items.len > 0) sess.windows.items[@min(sess.active_win, sess.windows.items.len - 1)] else null;
         const active_cwd: []const u8 = if (awin) |win| (if (s.findPane(win.active_pane)) |ap| s.paneCwd(ap) else "") else "";
@@ -6089,6 +6095,75 @@ test "copy cursor follows history ring drops" {
     try std.testing.expectEqual(@as(usize, 0), cp.anchor.?.line);
 }
 
+test "sendSnapshot keeps image slices valid with >32 placements per pane" {
+    const a = std.testing.allocator;
+    var fds: [2]c_int = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &fds));
+    defer _ = std.c.close(fds[0]);
+    defer _ = std.c.close(fds[1]);
+
+    const g = try vt.Grid.init(a, 10, 4);
+    // add >32 image placements to force img_store growth beyond the old estimate
+    var i: u32 = 0;
+    while (i < 40) : (i += 1) {
+        try g.images.append(a, .{ .id = i + 1, .placement = i + 1, .line = @intCast(i % 4), .hidden = 0, .col = 0, .cols = 1, .rows = 1 });
+    }
+
+    var sess = Session{ .name = try a.dupe(u8, "s") };
+    defer {
+        a.free(sess.name);
+        sess.windows.deinit(a);
+    }
+    var win = Window{
+        .tree = try layout.Node.leaf(a, 1),
+        .active_pane = 1,
+        .name = try a.dupe(u8, "w"),
+    };
+    defer {
+        layout.freeTree(a, win.tree);
+        a.free(win.name);
+    }
+    try sess.windows.append(a, &win);
+
+    var pane = Pane{
+        .id = 1,
+        .pid = 0,
+        .fd = -1,
+        .grid = g,
+        .session = &sess,
+        .window = &win,
+    };
+
+    var s = Server{ .alloc = a, .shell = "/bin/sh", .io = std.testing.io };
+    defer {
+        s.sessions.deinit(a);
+        s.panes.deinit(a);
+        s.clients.deinit(a);
+        s.view_scratch.deinit(a);
+        s.resp_scratch.deinit(a);
+        s.snap_scratch.deinit(a);
+        s.channels.deinit(a);
+        s.idle_waiters.deinit(a);
+    }
+    try s.panes.append(a, &pane);
+    try s.sessions.append(a, &sess);
+
+    var cl = Client{ .fd = fds[1], .attached = true, .session_name = try a.dupe(u8, sess.name) };
+    defer a.free(cl.session_name.?);
+    try s.clients.append(a, &cl);
+
+    try s.sendSnapshot(&sess);
+
+    // snapshot was written to the pipe; drain and verify frame header exists
+    var hdr: [5]u8 = undefined;
+    const n = std.c.read(fds[0], &hdr, hdr.len);
+    try std.testing.expect(n == 5);
+    const len = std.mem.readInt(u32, hdr[0..4], .little);
+    try std.testing.expect(len > 1);
+    try std.testing.expectEqual(@as(u8, @intFromEnum(protocol.Tag.snapshot)), hdr[4]);
+
+    pane.grid.deinit();
+}
 test "encodeMouse picks SGR, UTF-8 and X10 per tracked mode" {
     const a = std.testing.allocator;
     const g = try vt.Grid.init(a, 10, 4);
