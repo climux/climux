@@ -164,6 +164,7 @@ pub const CmdKind = enum(u8) {
     list_json = 37, // JSON dump of sessions/windows/panes
     wait_idle = 38, // name = target, dir = timeout_ms; replies when pane is quiet
     events = 39, // stream server events as JSON lines (no result, stays open)
+    signal_pane = 40, // name = target, dir = signal name (sigterm|sigint|sighup|sigkill)
 };
 
 /// Semantic mouse event carried by Tag.mouse:

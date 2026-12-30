@@ -3303,6 +3303,19 @@ pub const Server = struct {
                             return;
                         };
                     },
+                    .signal_pane => {
+                        const t = s.resolveTarget(if (h.name.len > 0) h.name else "default") orelse { s.sendText(cl.fd, .err, "no such target"); cl.close_after = true; return; };
+                        const p = t.pane orelse { s.sendText(cl.fd, .err, "no such pane"); cl.close_after = true; return; };
+                        if (p.dead or p.pid <= 0) { s.sendText(cl.fd, .err, "pane not running"); cl.close_after = true; return; }
+                        const sig: i32 = if (std.mem.eql(u8, h.dir, "sigterm")) @intCast(@intFromEnum(std.posix.SIG.TERM))
+                            else if (std.mem.eql(u8, h.dir, "sigint")) @intCast(@intFromEnum(std.posix.SIG.INT))
+                            else if (std.mem.eql(u8, h.dir, "sighup")) @intCast(@intFromEnum(std.posix.SIG.HUP))
+                            else if (std.mem.eql(u8, h.dir, "sigkill")) @intCast(@intFromEnum(std.posix.SIG.KILL))
+                            else { s.sendText(cl.fd, .err, "bad signal"); cl.close_after = true; return; };
+                        pty.killPid(p.pid, sig);
+                        s.sendText(cl.fd, .result, "ok");
+                        cl.close_after = true;
+                    },
                     .events => {
                         cl.events = true;
                         cl.close_after = false;
